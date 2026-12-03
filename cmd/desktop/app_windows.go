@@ -1,0 +1,359 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+
+	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"testbench/internal/app"
+	"testbench/internal/config"
+)
+
+// RuntimeConfig exposes desktop loopback connection details to the SPA.
+type RuntimeConfig struct {
+	IsDesktop  bool   `json:"isDesktop"`
+	APIBaseURL string `json:"apiBaseUrl"`
+	Token      string `json:"token"`
+	DataDir    string `json:"dataDir"`
+	IsPortable bool   `json:"isPortable"`
+	Version    string `json:"version"`
+}
+
+// SaveResult reports the outcome of a native SaveFileDialog SFTP export.
+type SaveResult struct {
+	Canceled bool   `json:"canceled"`
+	Path     string `json:"path"`
+	Bytes    int64  `json:"bytes"`
+}
+
+// OpenTextResult reports the content chosen from a native OpenFileDialog.
+type OpenTextResult struct {
+	Canceled bool   `json:"canceled"`
+	Path     string `json:"path"`
+	Content  string `json:"content"`
+}
+
+// DesktopApp holds Wails-bound methods exposed to window.go.main.DesktopApp.
+type DesktopApp struct {
+	mu         sync.RWMutex
+	ctx        context.Context
+	core       *app.Core
+	cfg        config.DesktopConfig
+	apiBaseURL string
+	token      string
+	version    string
+}
+
+func newDesktopApp(core *app.Core, cfg config.DesktopConfig, apiBaseURL, token, version string) *DesktopApp {
+	return &DesktopApp{
+		core:       core,
+		cfg:        cfg,
+		apiBaseURL: apiBaseURL,
+		token:      token,
+		version:    version,
+	}
+}
+
+var errDesktopNotReady = errors.New("desktop runtime is not ready")
+
+func (a *DesktopApp) setContext(ctx context.Context) {
+	a.mu.Lock()
+	a.ctx = ctx
+	a.mu.Unlock()
+}
+
+func (a *DesktopApp) context() (context.Context, bool) {
+	a.mu.RLock()
+	ctx := a.ctx
+	a.mu.RUnlock()
+	if ctx == nil {
+		return nil, false
+	}
+	return ctx, true
+}
+
+// GetRuntimeConfig returns loopback server settings for frontend API/WS requests.
+func (a *DesktopApp) GetRuntimeConfig() RuntimeConfig {
+	return RuntimeConfig{
+		IsDesktop:  true,
+		APIBaseURL: a.apiBaseURL,
+		Token:      a.token,
+		DataDir:    a.cfg.DataDir,
+		IsPortable: a.cfg.IsPortable,
+		Version:    a.version,
+	}
+}
+
+// SaveSFTPFile prompts with Windows SaveFileDialog and streams the remote file to disk.
+func (a *DesktopApp) SaveSFTPFile(hostID, remotePath, defaultName string) (SaveResult, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return SaveResult{}, errDesktopNotReady
+	}
+	if defaultName == "" {
+		defaultName = filepath.Base(remotePath)
+	}
+
+	targetPath, err := wailsrt.SaveFileDialog(ctx, wailsrt.SaveDialogOptions{
+		Title:           "另存新檔",
+		DefaultFilename: defaultName,
+	})
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("open save dialog: %w", err)
+	}
+	if targetPath == "" {
+		return SaveResult{Canceled: true}, nil
+	}
+
+	dl, err := a.core.SFTPMgr.OpenDownload(ctx, hostID, remotePath)
+	if err != nil {
+		return SaveResult{}, err
+	}
+
+	var copyErr error
+	defer func() {
+		_ = dl.Close(copyErr)
+	}()
+
+	outFile, err := os.CreateTemp(filepath.Dir(targetPath), ".testbench-dl-*")
+	if err != nil {
+		copyErr = err
+		return SaveResult{}, fmt.Errorf("create temp local file: %w", err)
+	}
+
+	buf := make([]byte, 32*1024)
+	written, dlErr := io.CopyBuffer(outFile, dl.File, buf)
+	if err := finalizeTempDownload(outFile, targetPath, dlErr); err != nil {
+		copyErr = err
+		if dlErr != nil {
+			return SaveResult{}, fmt.Errorf("download file: %w", err)
+		}
+		return SaveResult{}, err
+	}
+
+	return SaveResult{
+		Canceled: false,
+		Path:     targetPath,
+		Bytes:    written,
+	}, nil
+}
+
+// SaveSFTPDirectoryZip prompts with Windows SaveFileDialog and streams a directory archive as .zip.
+func (a *DesktopApp) SaveSFTPDirectoryZip(hostID, remotePath, defaultZipName string) (SaveResult, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return SaveResult{}, errDesktopNotReady
+	}
+	if defaultZipName == "" {
+		defaultZipName = "archive.zip"
+	}
+
+	targetPath, err := wailsrt.SaveFileDialog(ctx, wailsrt.SaveDialogOptions{
+		Title:           "另存目錄壓縮檔",
+		DefaultFilename: defaultZipName,
+		Filters: []wailsrt.FileFilter{
+			{DisplayName: "ZIP 壓縮檔 (*.zip)", Pattern: "*.zip"},
+		},
+	})
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("open save dialog: %w", err)
+	}
+	if targetPath == "" {
+		return SaveResult{Canceled: true}, nil
+	}
+
+	arc, err := a.core.SFTPMgr.OpenZipDirectory(ctx, hostID, remotePath)
+	if err != nil {
+		return SaveResult{}, err
+	}
+
+	var streamErr error
+	defer func() {
+		_ = arc.Close(streamErr)
+	}()
+
+	outFile, err := os.CreateTemp(filepath.Dir(targetPath), ".testbench-dl-*")
+	if err != nil {
+		streamErr = err
+		return SaveResult{}, fmt.Errorf("create temp local zip file: %w", err)
+	}
+
+	cw := &countingWriter{w: outFile}
+	zipErr := arc.Stream(ctx, cw)
+	if err := finalizeTempDownload(outFile, targetPath, zipErr); err != nil {
+		streamErr = err
+		if zipErr != nil {
+			return SaveResult{}, fmt.Errorf("download zip archive: %w", err)
+		}
+		return SaveResult{}, err
+	}
+
+	return SaveResult{
+		Canceled: false,
+		Path:     targetPath,
+		Bytes:    cw.n,
+	}, nil
+}
+
+// OpenDataDir opens the active Testbench data directory in Windows Explorer.
+func (a *DesktopApp) OpenDataDir() error {
+	if a.cfg.DataDir == "" {
+		return errors.New("data directory is not configured")
+	}
+	if err := os.MkdirAll(a.cfg.DataDir, 0o755); err != nil {
+		return fmt.Errorf("ensure data directory: %w", err)
+	}
+	return exec.Command("explorer.exe", a.cfg.DataDir).Start()
+}
+
+// ReadClipboardText provides a native clipboard read fallback for WebView2 paste actions.
+func (a *DesktopApp) ReadClipboardText() (string, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return "", errDesktopNotReady
+	}
+	return wailsrt.ClipboardGetText(ctx)
+}
+
+// SaveBackupFile opens a native SaveFileDialog and writes JSON backup content to disk.
+func (a *DesktopApp) SaveBackupFile(defaultName, content string) (SaveResult, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return SaveResult{}, errDesktopNotReady
+	}
+	if defaultName == "" {
+		defaultName = "testbench-backup.json"
+	}
+
+	targetPath, err := wailsrt.SaveFileDialog(ctx, wailsrt.SaveDialogOptions{
+		Title:           "匯出設定備份",
+		DefaultFilename: defaultName,
+		Filters: []wailsrt.FileFilter{
+			{DisplayName: "JSON 備份檔 (*.json)", Pattern: "*.json"},
+		},
+	})
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("open save dialog: %w", err)
+	}
+	if targetPath == "" {
+		return SaveResult{Canceled: true}, nil
+	}
+
+	data := []byte(content)
+	if err := os.WriteFile(targetPath, data, 0o600); err != nil {
+		return SaveResult{}, fmt.Errorf("write backup file: %w", err)
+	}
+	return SaveResult{
+		Canceled: false,
+		Path:     targetPath,
+		Bytes:    int64(len(data)),
+	}, nil
+}
+
+// OpenBackupFile opens a native OpenFileDialog to read a JSON backup file (up to 10 MiB).
+func (a *DesktopApp) OpenBackupFile() (OpenTextResult, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return OpenTextResult{}, errDesktopNotReady
+	}
+	selectedPath, err := wailsrt.OpenFileDialog(ctx, wailsrt.OpenDialogOptions{
+		Title: "選擇設定備份檔",
+		Filters: []wailsrt.FileFilter{
+			{DisplayName: "JSON 備份檔 (*.json)", Pattern: "*.json"},
+		},
+	})
+	if err != nil {
+		return OpenTextResult{}, fmt.Errorf("open file dialog: %w", err)
+	}
+	if selectedPath == "" {
+		return OpenTextResult{Canceled: true}, nil
+	}
+
+	const maxBackupSize = 10 * 1024 * 1024
+	f, err := os.Open(selectedPath)
+	if err != nil {
+		return OpenTextResult{}, fmt.Errorf("open backup file: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return OpenTextResult{}, fmt.Errorf("stat backup file: %w", err)
+	}
+	if info.IsDir() {
+		return OpenTextResult{}, errors.New("選擇的路徑是目錄而非備份檔")
+	}
+	if info.Size() > maxBackupSize {
+		return OpenTextResult{}, fmt.Errorf("備份檔過大 (%d bytes)，上限為 10 MiB", info.Size())
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBackupSize+1))
+	if err != nil {
+		return OpenTextResult{}, fmt.Errorf("read backup file: %w", err)
+	}
+	if len(raw) > maxBackupSize {
+		return OpenTextResult{}, errors.New("備份檔過大，上限為 10 MiB")
+	}
+	return OpenTextResult{
+		Canceled: false,
+		Path:     selectedPath,
+		Content:  string(raw),
+	}, nil
+}
+
+// PickExternalEditor opens a native Windows OpenFileDialog to select an external editor executable.
+func (a *DesktopApp) PickExternalEditor() (string, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return "", errDesktopNotReady
+	}
+	selectedPath, err := wailsrt.OpenFileDialog(ctx, wailsrt.OpenDialogOptions{
+		Title: "選擇外部編輯器執行檔",
+		Filters: []wailsrt.FileFilter{
+			{DisplayName: "執行檔 (*.exe;*.cmd;*.bat)", Pattern: "*.exe;*.cmd;*.bat"},
+			{DisplayName: "所有檔案 (*.*)", Pattern: "*.*"},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("open editor picker: %w", err)
+	}
+	return selectedPath, nil
+}
+
+func finalizeTempDownload(outFile *os.File, targetPath string, streamErr error) error {
+	tmpPath := outFile.Name()
+	closeErr := outFile.Close()
+	if streamErr != nil {
+		_ = os.Remove(tmpPath)
+		return streamErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("flush local file: %w", closeErr)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace target file: %w", err)
+	}
+	return nil
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}

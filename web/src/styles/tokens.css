@@ -1,0 +1,182 @@
+@import "tailwindcss";
+@import "dockview-react/dist/styles/dockview.css";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  color-scheme: dark;
+  --bg-canvas: #12151a;
+  --bg-terminal: #0e1116;
+  --bg-surface: #181c23;
+  --bg-elevated: #202631;
+  --bg-hover: #262d3b;
+  --border-subtle: #2a3140;
+  --border-strong: #374155;
+  --border-highlight: rgba(255, 255, 255, 0.06);
+  --text-primary: #e4e8f0;
+  --text-secondary: #b1bac9;
+  --text-muted: #8b95a7;
+  --accent: #3b9eff;
+  --accent-hover: #5ab0ff;
+  --protocol-ssh: #3b9eff;
+  --protocol-rdp: #2dd4bf;
+  --protocol-rdp-strong: #0d9488;
+  --protocol-vnc: #a78bfa;
+  --protocol-vnc-strong: #7c3aed;
+  --status-active: #2ecc71;
+  --status-warn: #f5a623;
+  --status-error: #e75a5a;
+
+  --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", "Microsoft JhengHei UI", "PingFang TC", "Noto Sans TC", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  touch-action: manipulation;
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+select,
+option,
+optgroup {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+}
+
+.sftp-row-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
+}
+
+.sftp-row-cv-narrow {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 46px;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #2f3747;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #404b61;
+}
+
+/* Dockview theme overrides matching hardware-lab graphite palette */
+.dockview-theme-testbench {
+  --dv-color-abyss: var(--bg-canvas);
+  --dv-color-abyss-dark: var(--bg-canvas);
+  --dv-group-view-background-color: var(--bg-canvas);
+  --dv-tabs-and-actions-container-background-color: var(--bg-surface);
+  --dv-tabs-and-actions-container-height: 38px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-canvas);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-surface);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-canvas);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-surface);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-tab-divider-color: var(--border-subtle);
+  --dv-separator-border: var(--border-subtle);
+  --dv-paneview-header-border-color: var(--border-subtle);
+  --dv-drag-over-background-color: rgba(59, 158, 255, 0.14);
+  --dv-drag-over-border-color: var(--accent);
+  --dv-tabs-container-scrollbar-color: #374155;
+}
+
+.dockview-theme-testbench .dv-tab {
+  padding: 0;
+  font-size: 13px;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.dockview-theme-testbench .dv-active-tab::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
+/* Xterm container sizing */
+.xterm-mount-root {
+  width: 100%;
+  height: 100%;
+  padding: 6px 8px;
+  background-color: var(--bg-terminal);
+}
+
+.xterm-mount-root .xterm {
+  height: 100%;
+  width: 100%;
+}
+
+/* noVNC container sizing */
+.vnc-canvas-root {
+  width: 100%;
+  height: 100%;
+  background-color: var(--bg-terminal);
+}
+
+.vnc-canvas-root > div {
+  width: 100% !important;
+  height: 100% !important;
+}

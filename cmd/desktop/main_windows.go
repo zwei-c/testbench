@@ -1,0 +1,268 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/windows"
+	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"testbench/internal/app"
+	"testbench/internal/config"
+	"testbench/internal/edit"
+	"testbench/internal/server"
+	"testbench/web"
+)
+
+const (
+	appVersion     = "0.3.0"
+	maxLogFileSize = 5 * 1024 * 1024
+)
+
+func main() {
+	exePath, err := os.Executable()
+	exeDir := "."
+	if err == nil && exePath != "" {
+		exeDir = filepath.Dir(exePath)
+	}
+
+	cfg, err := config.LoadDesktop(exeDir)
+	if err != nil {
+		showFatalError("Testbench 設定錯誤", fmt.Sprintf("無法載入設定：%v", err), "")
+		os.Exit(1)
+	}
+
+	logger, closeLog := setupDesktopLogger(cfg.LogFile)
+	defer closeLog()
+
+	sessionToken, err := generateRandomToken(32)
+	if err != nil {
+		logger.Error("generate loopback session token failed", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法建立安全權杖：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+
+	core, err := app.NewCore(context.Background(), app.CoreConfig{
+		DBPath:       cfg.DBPath,
+		KeyFile:      cfg.KeyFile,
+		MasterKeyHex: cfg.MasterKeyHex,
+		TempDir:      filepath.Join(cfg.DataDir, "tmp"),
+		DetachTTL:    cfg.DetachTTL,
+		SFTPIdleTTL:  cfg.SFTPIdleTTL,
+		ServerOptions: server.Options{
+			AuthToken: sessionToken,
+			AllowedOrigins: []string{
+				"http://wails.localhost",
+				"https://wails.localhost",
+				"wails://wails.localhost",
+			},
+			ExtraWSOriginPatterns: []string{
+				"wails.localhost",
+				"wails.localhost:*",
+			},
+		},
+	}, logger)
+	if err != nil {
+		logger.Error("init core failed", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("初始化資料庫或核心服務失敗：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		core.Close()
+		logger.Error("listen loopback failed", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法啟動本機連接埠：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+
+	apiBaseURL := "http://" + ln.Addr().String()
+	serverBaseCtx, cancelServerBase := context.WithCancel(context.Background())
+	defer cancelServerBase()
+	httpServer := &http.Server{
+		Handler:           core.Server.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return serverBaseCtx
+		},
+	}
+
+	go func() {
+		logger.Info("desktop loopback server listening", "addr", apiBaseURL, "data_dir", cfg.DataDir, "portable", cfg.IsPortable)
+		if serveErr := httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			logger.Error("desktop loopback server error", "err", serveErr)
+		}
+	}()
+
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err != nil {
+		cancelServerBase()
+		_ = httpServer.Close()
+		core.Close()
+		logger.Error("embed web/dist missing", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("找不到內嵌前端資源：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+
+	desktopApp := newDesktopApp(core, cfg, apiBaseURL, sessionToken, appVersion)
+
+	runErr := wails.Run(&options.App{
+		Title:            "Testbench",
+		Width:            1360,
+		Height:           860,
+		MinWidth:         960,
+		MinHeight:        620,
+		BackgroundColour: &options.RGBA{R: 14, G: 17, B: 22, A: 255},
+		AssetServer: &assetserver.Options{
+			Assets: distFS,
+		},
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: singleInstanceID(cfg.DataDir),
+			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
+				ctx, ok := desktopApp.context()
+				if !ok {
+					return
+				}
+				wailsrt.WindowUnminimise(ctx)
+				wailsrt.WindowShow(ctx)
+			},
+		},
+		Windows: &windows.Options{
+			Theme:                windows.Dark,
+			WebviewIsTransparent: false,
+			WebviewUserDataPath:  cfg.WebViewDir,
+		},
+		OnStartup: func(ctx context.Context) {
+			desktopApp.setContext(ctx)
+		},
+		OnBeforeClose: func(ctx context.Context) bool {
+			if core.EditMgr == nil {
+				return false
+			}
+			var unsavedCount int
+			for _, s := range core.EditMgr.List() {
+				switch s.Status {
+				case edit.StatusPending, edit.StatusSyncing, edit.StatusConflict, edit.StatusError:
+					unsavedCount++
+				}
+			}
+			if unsavedCount == 0 {
+				return false
+			}
+			res, dialogErr := wailsrt.MessageDialog(ctx, wailsrt.MessageDialogOptions{
+				Type:          wailsrt.QuestionDialog,
+				Title:         "尚有未上傳的外部編輯變更",
+				Message:       fmt.Sprintf("目前有 %d 個外部編輯工作階段尚未同步或發生錯誤，確定要放棄未上傳的變更並結束 Testbench 嗎？", unsavedCount),
+				DefaultButton: "No",
+			})
+			if dialogErr != nil {
+				logger.Warn("confirm before close dialog failed", "err", dialogErr)
+				return true
+			}
+			return res != "Yes"
+		},
+		OnShutdown: func(_ context.Context) {
+			logger.Info("shutting down testbench desktop")
+			cancelServerBase()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := httpServer.Shutdown(shutdownCtx); err != nil {
+				logger.Warn("graceful loopback shutdown failed", "err", err)
+				_ = httpServer.Close()
+			}
+			core.Close()
+		},
+		Bind: []interface{}{
+			desktopApp,
+		},
+	})
+	if runErr != nil {
+		logger.Error("wails runtime error", "err", runErr)
+		cancelServerBase()
+		_ = httpServer.Close()
+		core.Close()
+		showFatalError("Testbench 視窗啟動失敗", fmt.Sprintf("無法啟動 WebView2 視窗（請確認系統已安裝 Microsoft Edge WebView2 Runtime）：\n%v", runErr), cfg.LogFile)
+		os.Exit(1)
+	}
+}
+
+func setupDesktopLogger(logPath string) (*slog.Logger, func()) {
+	if logPath == "" {
+		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}
+	}
+	if info, err := os.Stat(logPath); err == nil && info.Size() > maxLogFileSize {
+		oldPath := logPath + ".old"
+		_ = os.Remove(oldPath)
+		_ = os.Rename(logPath, oldPath)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}
+	}
+	return slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {
+		_ = f.Close()
+	}
+}
+
+func generateRandomToken(numBytes int) (string, error) {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func singleInstanceID(dataDir string) string {
+	norm := filepath.Clean(dataDir)
+	if abs, err := filepath.Abs(norm); err == nil {
+		norm = abs
+	}
+	sum := sha256.Sum256([]byte("testbench-desktop:" + strings.ToLower(norm)))
+	h := hex.EncodeToString(sum[:16])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+}
+
+func showFatalError(title, msg, logPath string) {
+	if logPath != "" {
+		msg = fmt.Sprintf("%s\n\n日誌檔案：%s", msg, logPath)
+	}
+	user32 := syscall.NewLazyDLL("user32.dll")
+	proc := user32.NewProc("MessageBoxW")
+	titlePtr, err := syscall.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	msgPtr, err := syscall.UTF16PtrFromString(msg)
+	if err != nil {
+		return
+	}
+	const mbOKError = 0x00000010
+	_, _, _ = proc.Call(
+		0,
+		uintptr(unsafe.Pointer(msgPtr)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		uintptr(mbOKError),
+	)
+}

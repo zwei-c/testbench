@@ -1,0 +1,717 @@
+package ssh
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"testbench/internal/crypto"
+	"testbench/internal/store"
+)
+
+func TestPromptClassificationAvoidsHostnameFalsePositives(t *testing.T) {
+	passwordPrompts := []string{
+		"ops@alpine-01's password: ",
+		"root@ping-srv's password:",
+		"user@code-box's password:",
+		"(ops@token-gw) Password: ",
+		"Password for root@otp-host:",
+		"Password: ",
+		"Enter passphrase for key '/home/alice/.ssh/id_ed25519': ",
+	}
+	for _, p := range passwordPrompts {
+		if isTwoFactorPrompt(p) {
+			t.Fatalf("isTwoFactorPrompt(%q) = true, want false", p)
+		}
+		if !isPasswordPrompt(p) {
+			t.Fatalf("isPasswordPrompt(%q) = false, want true", p)
+		}
+	}
+
+	twoFactorPrompts := []string{
+		"Verification code: ",
+		"(ops@alpine-01) Verification code: ",
+		"Enter OTP:",
+		"One-time password (OATH) for ops@alpine-01:",
+		"Duo two-factor login for user@host",
+		"Enter 2FA token:",
+		"Authenticator passcode:",
+		"Enter PIN:",
+	}
+	for _, p := range twoFactorPrompts {
+		if !isTwoFactorPrompt(p) {
+			t.Fatalf("isTwoFactorPrompt(%q) = false, want true", p)
+		}
+		if isPasswordPrompt(p) {
+			t.Fatalf("isPasswordPrompt(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestExpandHomePathSupportsUnixAndWindowsTilde(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"~", home},
+		{"~/.ssh/id_ed25519", filepath.Join(home, ".ssh", "id_ed25519")},
+		{`~\.ssh\id_ed25519`, filepath.Join(home, ".ssh", "id_ed25519")},
+		{"/etc/ssh/key", "/etc/ssh/key"},
+	}
+	for _, tc := range cases {
+		got, err := expandHomePath(tc.in)
+		if err != nil {
+			t.Fatalf("expandHomePath(%q) err=%v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("expandHomePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPasswordPlusTOTPCombinedMethodsAndCascadingInvalidate(t *testing.T) {
+	hostPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate host key: %v", err)
+	}
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	const totpSecret = "JBSWY3DPEHPK3PXP"
+	var jumpPwOK atomic.Bool
+
+	// Jump server requires BOTH password AND keyboard-interactive TOTP (OpenSSH password,keyboard-interactive):
+	// Round 1 advertises only password; PartialSuccessError switches to keyboard-interactive for Round 2.
+	kbiStep := func(conn ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+		if !jumpPwOK.Load() {
+			return nil, errors.New("password step did not run before keyboard-interactive")
+		}
+		ans, err := client(conn.User(), "", []string{"Verification code: "}, []bool{true})
+		if err != nil || len(ans) != 1 {
+			return nil, errors.New("missing totp")
+		}
+		expected, _ := crypto.GenerateTOTP(totpSecret, time.Now())
+		if ans[0] != expected {
+			return nil, errors.New("bad totp")
+		}
+		return &ssh.Permissions{}, nil
+	}
+	jumpCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "jump-pw" {
+				jumpPwOK.Store(true)
+				return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
+					KeyboardInteractiveCallback: kbiStep,
+				}}
+			}
+			return nil, errors.New("bad password")
+		},
+	}
+	jumpCfg.AddHostKey(hostSigner)
+
+	targetCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "target-pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("bad target password")
+		},
+	}
+	targetCfg.AddHostKey(hostSigner)
+
+	jumpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = jumpLn.Close()
+		_ = targetLn.Close()
+		srvWG.Wait()
+	})
+
+	serveSSH := func(ln net.Listener, cfg *ssh.ServerConfig, allowForward bool, dialCount *atomic.Int32) {
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				srvWG.Add(1)
+				go func(nc net.Conn) {
+					defer srvWG.Done()
+					defer nc.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(nc, cfg)
+					if err != nil {
+						return
+					}
+					if dialCount != nil {
+						dialCount.Add(1)
+					}
+					defer sc.Close()
+					go func() {
+						<-ctx.Done()
+						_ = sc.Close()
+					}()
+					go ssh.DiscardRequests(reqs)
+					for newCh := range chans {
+						if allowForward && newCh.ChannelType() == "direct-tcpip" {
+							var d struct {
+								DestAddr string
+								DestPort uint32
+								OrigAddr string
+								OrigPort uint32
+							}
+							if err := ssh.Unmarshal(newCh.ExtraData(), &d); err != nil {
+								_ = newCh.Reject(ssh.ConnectionFailed, err.Error())
+								continue
+							}
+							tc, err := net.DialTimeout("tcp", net.JoinHostPort(d.DestAddr, strconv.Itoa(int(d.DestPort))), 2*time.Second)
+							if err != nil {
+								_ = newCh.Reject(ssh.ConnectionFailed, err.Error())
+								continue
+							}
+							ch, chReqs, err := newCh.Accept()
+							if err != nil {
+								_ = tc.Close()
+								continue
+							}
+							go ssh.DiscardRequests(chReqs)
+							go func() {
+								var wg sync.WaitGroup
+								wg.Add(2)
+								go func() { defer wg.Done(); _, _ = io.Copy(ch, tc); _ = ch.CloseWrite() }()
+								go func() { defer wg.Done(); _, _ = io.Copy(tc, ch); _ = tc.Close() }()
+								wg.Wait()
+								_ = ch.Close()
+							}()
+							continue
+						}
+						_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+					}
+				}(c)
+			}
+		}()
+	}
+
+	var jumpDials, targetDials atomic.Int32
+	serveSSH(jumpLn, jumpCfg, true, &jumpDials)
+	serveSSH(targetLn, targetCfg, false, &targetDials)
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x77}, 32))
+	encJumpPW, _ := cph.Encrypt([]byte("jump-pw"))
+	encTOTP, _ := cph.Encrypt([]byte(totpSecret))
+	jumpCred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:                "jump-cred",
+		AuthType:            store.AuthPassword,
+		SecretEncrypted:     encJumpPW,
+		TOTPSecretEncrypted: encTOTP,
+	})
+	encTargetPW, _ := cph.Encrypt([]byte("target-pw"))
+	targetCred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "target-cred",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encTargetPW,
+	})
+
+	jHost, jPortStr, _ := net.SplitHostPort(jumpLn.Addr().String())
+	jPort, _ := strconv.Atoi(jPortStr)
+	jumpHost, _ := st.CreateHost(ctx, store.HostInput{
+		Name:         "jump",
+		Address:      jHost,
+		Port:         jPort,
+		Username:     "ops",
+		CredentialID: jumpCred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+	})
+
+	tHost, tPortStr, _ := net.SplitHostPort(targetLn.Addr().String())
+	tPort, _ := strconv.Atoi(tPortStr)
+	targetHost, _ := st.CreateHost(ctx, store.HostInput{
+		Name:         "target",
+		Address:      tHost,
+		Port:         tPort,
+		Username:     "root",
+		CredentialID: targetCred.ID,
+		JumpHostIDs:  []string{jumpHost.ID},
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+	})
+
+	mgr := NewConnectionManager(st, cph, slog.New(slog.DiscardHandler))
+	mgr.SetJumpIdleTTL(time.Minute)
+	t.Cleanup(mgr.CloseAll)
+
+	// 1. AcquireTarget succeeds through password,keyboard-interactive jump + target.
+	h1, err := mgr.AcquireTarget(ctx, targetHost.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireTarget 1: %v", err)
+	}
+	if !jumpPwOK.Load() {
+		t.Fatal("expected ssh.Password auth step to succeed before keyboard-interactive TOTP")
+	}
+	h1.Release()
+
+	// 2. InvalidateByCredential(jumpCred.ID) must cascade and evict BOTH jump and jump->target!
+	mgr.InvalidateByCredential(jumpCred.ID)
+
+	mgr.mu.Lock()
+	remaining := len(mgr.conns)
+	mgr.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected cascading InvalidateByCredential to clear all 2 pooled conns, got %d remaining", remaining)
+	}
+
+	// Avoid TOTP replay window collision on immediate re-dial by resetting step tracker for test speed.
+	mgr.mu.Lock()
+	clear(mgr.lastTOTPStep)
+	mgr.mu.Unlock()
+
+	h2, err := mgr.AcquireTarget(ctx, targetHost.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireTarget 2 after invalidation: %v", err)
+	}
+	h2.Release()
+	if jumpDials.Load() != 2 || targetDials.Load() != 2 {
+		t.Fatalf("expected fresh jump & target re-dials after cascading invalidation, got jump=%d target=%d",
+			jumpDials.Load(), targetDials.Load())
+	}
+}
+
+func TestSingleflightCancelIsolationAndInflightInvalidation(t *testing.T) {
+	hostPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	dialReached := make(chan struct{}, 4)
+	releaseAuth := make(chan struct{})
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			select {
+			case dialReached <- struct{}{}:
+			default:
+			}
+			<-releaseAuth
+			if string(pass) == "pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("bad")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(nc net.Conn) {
+				defer srvWG.Done()
+				defer nc.Close()
+				sc, _, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				<-ctx.Done()
+			}(c)
+		}
+	}()
+
+	st, _ := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { _ = st.Close() })
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x88}, 32))
+	encPW, _ := cph.Encrypt([]byte("pw"))
+	cred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "sf-cred",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encPW,
+	})
+	hAddr, hPortStr, _ := net.SplitHostPort(ln.Addr().String())
+	hPort, _ := strconv.Atoi(hPortStr)
+	host, _ := st.CreateHost(ctx, store.HostInput{
+		Name:         "sf-host",
+		Address:      hAddr,
+		Port:         hPort,
+		Username:     "ops",
+		CredentialID: cred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+	})
+
+	mgr := NewConnectionManager(st, cph, slog.New(slog.DiscardHandler))
+	t.Cleanup(mgr.CloseAll)
+
+	// 1. Caller 1 cancels ctx1 while Caller 2 stays alive; Caller 2 must still succeed!
+	ctx1, cancel1 := context.WithCancel(ctx)
+	var err1, err2 error
+	var h2 *TargetHandle
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err1 = mgr.AcquireTarget(ctx1, host.ID, nil)
+	}()
+
+	<-dialReached
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		h2, err2 = mgr.AcquireTarget(ctx, host.ID, nil)
+	}()
+
+	// Wait until Caller 2 is registered as second waiter on inflight singleflight call.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		call := mgr.inflight[host.ID]
+		waiters := 0
+		if call != nil {
+			waiters = call.waiters
+		}
+		mgr.mu.Unlock()
+		if waiters == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel1()
+	// Give Caller 1 a moment to return context.Canceled, then unblock server auth.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseAuth)
+	wg.Wait()
+
+	if !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected Caller 1 to get context.Canceled, got %v", err1)
+	}
+	if err2 != nil || h2 == nil {
+		t.Fatalf("expected Caller 2 to succeed despite Caller 1 cancel, got h2=%v err2=%v", h2, err2)
+	}
+	h2.Release()
+
+	// 2. Test InvalidateHost during an in-flight dial: completed connection must NOT be cached.
+	mgr.InvalidateHost(host.ID)
+	releaseAuth = make(chan struct{})
+	// Drain dialReached
+	for len(dialReached) > 0 {
+		<-dialReached
+	}
+
+	var err3 error
+	var wg3 sync.WaitGroup
+	wg3.Add(1)
+	go func() {
+		defer wg3.Done()
+		_, err3 = mgr.AcquireTarget(ctx, host.ID, nil)
+	}()
+
+	<-dialReached
+	mgr.InvalidateHost(host.ID)
+	close(releaseAuth)
+	wg3.Wait()
+
+	if err3 == nil {
+		t.Fatal("expected error for dial invalidated mid-flight, got nil")
+	}
+	mgr.mu.Lock()
+	cached := len(mgr.conns)
+	mgr.mu.Unlock()
+	if cached != 0 {
+		t.Fatalf("expected invalidated in-flight dial not to be cached, got %d conns", cached)
+	}
+}
+
+func TestBuildAuthMethodsKBIOrderAndLiveDialSingleHop(t *testing.T) {
+	hostPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	const totpSecret = "JBSWY3DPEHPK3PXP"
+	var pwCalled atomic.Bool
+
+	// Server accepts both password and keyboard-interactive; if client tries keyboard-interactive first,
+	// PasswordCallback will never be called.
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			pwCalled.Store(true)
+			return nil, errors.New("unexpected password attempt before kbi")
+		},
+		KeyboardInteractiveCallback: func(conn ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			ans, err := client(conn.User(), "", []string{"Password: ", "Verification code: "}, []bool{false, true})
+			if err != nil || len(ans) != 2 {
+				return nil, errors.New("bad kbi args")
+			}
+			expected, _ := crypto.GenerateTOTP(totpSecret, time.Now())
+			if ans[0] != "my-pw" || ans[1] != expected {
+				return nil, errors.New("bad credentials")
+			}
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(nc net.Conn) {
+				defer srvWG.Done()
+				defer nc.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go func() {
+					<-ctx.Done()
+					_ = sc.Close()
+				}()
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+				}
+			}(c)
+		}
+	}()
+
+	st, _ := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { _ = st.Close() })
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x55}, 32))
+	encPW, _ := cph.Encrypt([]byte("my-pw"))
+	encTOTP, _ := cph.Encrypt([]byte(totpSecret))
+	cred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:                "kbi-first-cred",
+		AuthType:            store.AuthPassword,
+		SecretEncrypted:     encPW,
+		TOTPSecretEncrypted: encTOTP,
+	})
+	addr, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	host, _ := st.CreateHost(ctx, store.HostInput{
+		Name:         "kbi-first-host",
+		Address:      addr,
+		Port:         port,
+		Username:     "ops",
+		CredentialID: cred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+	})
+
+	mgr := NewConnectionManager(st, cph, slog.New(slog.DiscardHandler))
+	t.Cleanup(mgr.CloseAll)
+
+	// Verify dialSingleHop with context.AfterFunc keeps the connection alive after handshake completes.
+	client, err := dialSingleHop(ctx, nil, host, func(authCtx context.Context, extendDeadline func(time.Duration)) ([]ssh.AuthMethod, error) {
+		return mgr.buildAuthMethods(authCtx, host, extendDeadline, nil)
+	})
+	if err != nil {
+		t.Fatalf("dialSingleHop failed: %v", err)
+	}
+	defer client.Close()
+
+	if pwCalled.Load() {
+		t.Fatal("expected keyboard-interactive to be tried before ssh.Password when totpSecret != \"\"")
+	}
+	// Connection must remain live after dialSingleHop returns.
+	if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		t.Fatalf("expected live connection after dialSingleHop, got %v", err)
+	}
+}
+
+func TestConnectionManagerEvictsAbruptlyClosedConnViaWait(t *testing.T) {
+	hostPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("bad")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	var dialCount atomic.Int32
+	var mu sync.Mutex
+	var conns []*ssh.ServerConn
+
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(nc net.Conn) {
+				defer srvWG.Done()
+				defer nc.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				dialCount.Add(1)
+				mu.Lock()
+				conns = append(conns, sc)
+				mu.Unlock()
+				defer sc.Close()
+				go func() {
+					<-ctx.Done()
+					_ = sc.Close()
+				}()
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+				}
+			}(c)
+		}
+	}()
+
+	st, _ := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { _ = st.Close() })
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x66}, 32))
+	encPW, _ := cph.Encrypt([]byte("pw"))
+	cred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "wait-evict-cred",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encPW,
+	})
+	addr, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	host, _ := st.CreateHost(ctx, store.HostInput{
+		Name:         "wait-evict-host",
+		Address:      addr,
+		Port:         port,
+		Username:     "ops",
+		CredentialID: cred.ID,
+		KeepaliveSec: 0, // No keepalive: eviction must happen solely via client.Wait()
+		TimeoutSec:   5,
+	})
+
+	mgr := NewConnectionManager(st, cph, slog.New(slog.DiscardHandler))
+	mgr.SetJumpIdleTTL(time.Minute)
+	t.Cleanup(mgr.CloseAll)
+
+	discCh := make(chan error, 1)
+	h1, err := mgr.AcquireChain(ctx, []store.SSHHost{host}, func(discErr error) {
+		discCh <- discErr
+	})
+	if err != nil {
+		t.Fatalf("AcquireChain 1: %v", err)
+	}
+	// Release into idle jump pool (keepWarm = true), then abruptly drop server conn #1.
+	// Wait: listener is removed on Release, so keep h1 active for listener check OR test both!
+	mu.Lock()
+	sc1 := conns[0]
+	mu.Unlock()
+	_ = sc1.Close()
+
+	select {
+	case err := <-discCh:
+		if err == nil {
+			t.Fatal("expected non-nil error in disconnect listener")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for client.Wait() disconnect listener")
+	}
+
+	h1.Release()
+
+	// Next AcquireChain must dial a fresh live connection (#2) instead of reusing dead #1!
+	h2, err := mgr.AcquireChain(ctx, []store.SSHHost{host}, nil)
+	if err != nil {
+		t.Fatalf("AcquireChain 2: %v", err)
+	}
+	defer h2.Release()
+
+	if dialCount.Load() != 2 {
+		t.Fatalf("expected fresh dial (#2) after abrupt server drop, got dialCount=%d", dialCount.Load())
+	}
+	if _, _, err := h2.Client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		t.Fatalf("expected fresh h2 connection to be alive, got %v", err)
+	}
+}
+

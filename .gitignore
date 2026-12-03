@@ -1,0 +1,13 @@
+data/
+bin/
+web/node_modules/
+web/dist/
+cmd/desktop/*.syso
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.key
+.agents/
+skills-lock.json
+*.tsbuildinfo

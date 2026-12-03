@@ -1,0 +1,92 @@
+package server
+
+import (
+	"net/http"
+
+	"testbench/internal/store"
+)
+
+func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
+	hosts, err := s.store.ListHosts(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": hosts})
+}
+
+func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
+	var in store.HostInput
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	host, err := s.store.CreateHost(r.Context(), in)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, host)
+}
+
+func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var in store.HostInput
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	host, err := s.store.UpdateHost(r.Context(), id, in)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.sshMgr != nil {
+		s.sshMgr.InvalidateHost(id)
+	}
+	if s.sftpMgr != nil {
+		s.sftpMgr.InvalidateHost(id)
+	}
+	writeJSON(w, http.StatusOK, host)
+}
+
+func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteHost(r.Context(), id); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.embedRdpMgr != nil {
+		s.embedRdpMgr.CloseHostSessions(id)
+	}
+	if s.vncMgr != nil {
+		s.vncMgr.CloseHost(id)
+	}
+	if s.editMgr != nil {
+		s.editMgr.CloseHost(id)
+	}
+	if s.sftpMgr != nil {
+		s.sftpMgr.InvalidateHost(id)
+	}
+	if s.sesMgr != nil {
+		s.sesMgr.CloseHost(id)
+	}
+	if s.sshMgr != nil {
+		s.sshMgr.InvalidateHost(id)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleTestHost(w http.ResponseWriter, r *http.Request) {
+	if s.sshMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "ssh manager unavailable")
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.sshMgr.TestConnection(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

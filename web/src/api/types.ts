@@ -1,0 +1,345 @@
+export type AuthType = "password" | "private_key" | "key_file";
+
+export type HostProtocol = "ssh" | "rdp" | "vnc";
+export type RDPAudioMode = "local" | "remote" | "none";
+export type VNCScaleMode = "fit" | "actual" | "remote";
+
+export interface VNCOptions {
+  ssh_port?: number;
+  tunnel_via_ssh?: boolean;
+  vnc_credential_id?: string;
+  vnc_username?: string;
+  ignore_tls_verify?: boolean;
+  scale_mode?: VNCScaleMode;
+  view_only?: boolean;
+  shared_session?: boolean;
+}
+
+export type VNCAuthMode = "vnc_password" | "username_password";
+
+export type VNCSessionState =
+  | "connecting"
+  | "active"
+  | "auth_required"
+  | "disconnected"
+  | "error";
+
+export interface CreateVNCSessionRequest {
+  host_id: string;
+  panel_id?: string;
+  vnc_password?: string;
+  vnc_username?: string;
+}
+
+export interface VNCSessionInfo {
+  session_id: string;
+  host_id: string;
+  host_name: string;
+  target_addr: string;
+  rfb_version: string;
+  security_type: string;
+  tunneled: boolean;
+  tunnel_via_ssh: boolean;
+  jump_count: number;
+  sftp_available: boolean;
+  started_at: string;
+}
+
+export interface RDPOptions {
+  domain?: string;
+  redirect_clipboard?: boolean;
+  redirect_drives?: boolean;
+  admin_session?: boolean;
+  ignore_cert_warning?: boolean;
+  audio_mode?: RDPAudioMode;
+}
+
+export type EmbedRDPState =
+  | "connecting"
+  | "connected"
+  | "active"
+  | "disconnected"
+  | "error";
+
+export interface EmbedRDPBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewport_width: number;
+  viewport_height: number;
+  visible: boolean;
+}
+
+export interface EmbedRDPOpenRequest {
+  panel_id: string;
+  host_id: string;
+  prompt_credentials?: boolean;
+  bounds: EmbedRDPBounds;
+}
+
+export interface EmbedRDPSessionInfo {
+  panel_id: string;
+  host_id: string;
+  host_name: string;
+  target_addr: string;
+  local_addr: string;
+  state: EmbedRDPState;
+  error?: string;
+  disconnect_code?: number;
+  tunneled: boolean;
+  jump_count: number;
+  started_at: string;
+}
+
+export interface EmbedRDPStatusEvent {
+  panel_id: string;
+  host_id: string;
+  state: EmbedRDPState;
+  error?: string;
+  disconnect_code?: number;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  sort_order: number;
+  jump_host_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FolderInput {
+  name: string;
+  parent_id: string | null;
+  sort_order?: number;
+  jump_host_ids?: string[];
+}
+
+export interface Credential {
+  id: string;
+  name: string;
+  auth_type: AuthType;
+  key_file_path: string | null;
+  has_secret: boolean;
+  has_passphrase: boolean;
+  has_totp: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CredentialInput {
+  name: string;
+  auth_type: AuthType;
+  secret?: string;
+  key_file_path?: string | null;
+  passphrase?: string;
+  clear_passphrase?: boolean;
+  totp_secret?: string;
+  clear_totp?: boolean;
+}
+
+export interface SSHHost {
+  id: string;
+  folder_id: string | null;
+  name: string;
+  protocol?: HostProtocol;
+  address: string;
+  port: number;
+  username: string;
+  credential_id: string;
+  keepalive_sec: number;
+  timeout_sec: number;
+  tags: string[];
+  notes: string;
+  disable_sftp?: boolean;
+  ignore_folder_jumps?: boolean;
+  rdp_options?: RDPOptions;
+  vnc_options?: VNCOptions;
+  sort_order: number;
+  jump_host_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SSHHostInput {
+  folder_id: string | null;
+  name: string;
+  protocol?: HostProtocol;
+  address: string;
+  port: number;
+  username: string;
+  credential_id: string;
+  keepalive_sec: number;
+  timeout_sec: number;
+  tags: string[];
+  notes: string;
+  disable_sftp?: boolean;
+  ignore_folder_jumps?: boolean;
+  rdp_options?: RDPOptions;
+  vnc_options?: VNCOptions;
+  sort_order?: number;
+  jump_host_ids: string[];
+}
+
+export interface HostTestResult {
+  reachable: boolean;
+  dial_ms: number;
+  server_banner: string;
+  error: string;
+}
+
+export type SessionState =
+  | "connecting"
+  | "active"
+  | "detached"
+  | "disconnected"
+  | "error";
+
+export interface CreateSessionResponse {
+  session_id: string;
+  host_id: string;
+  status: SessionState;
+  remote_banner: string;
+}
+
+export interface SFTPEntry {
+  name: string;
+  path: string;
+  size: number;
+  mode: string;
+  mode_octal: string;
+  mod_time: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  link_target: string;
+  link_is_dir: boolean;
+}
+
+export interface SFTPListResponse {
+  supported?: boolean;
+  unsupported_reason?: string;
+  path: string;
+  home_dir: string;
+  entries: SFTPEntry[];
+}
+
+export interface SFTPUploadItem {
+  name: string;
+  path: string;
+  size: number;
+}
+
+export interface SFTPUploadResponse {
+  uploaded: SFTPUploadItem[];
+}
+
+export type UploadTaskStatus =
+  | "queued"
+  | "uploading"
+  | "conflict"
+  | "done"
+  | "skipped"
+  | "canceled"
+  | "error";
+
+export interface UploadTask {
+  id: string;
+  hostId: string;
+  dir: string;
+  fileName: string;
+  totalBytes: number;
+  loadedBytes: number;
+  percent: number;
+  status: UploadTaskStatus;
+  error?: string;
+}
+
+export type EditSessionStatus =
+  | "watching"
+  | "pending"
+  | "syncing"
+  | "synced"
+  | "conflict"
+  | "error";
+
+export interface EditSessionInfo {
+  id: string;
+  host_id: string;
+  host_name: string;
+  remote_path: string;
+  file_name: string;
+  local_path: string;
+  status: EditSessionStatus;
+  auto_sync: boolean;
+  local_size: number;
+  remote_size: number;
+  sync_count: number;
+  last_synced_at?: string;
+  last_error?: string;
+  started_at: string;
+}
+
+export interface EditEvent {
+  type: "opened" | "pending" | "syncing" | "synced" | "conflict" | "error" | "updated" | "closed";
+  session: EditSessionInfo;
+}
+
+export interface AuthChallenge {
+  id: string;
+  host_id: string;
+  host_name: string;
+  host_address: string;
+  user: string;
+  instruction: string;
+  questions: string[];
+  echos: boolean[];
+  created_at: string;
+  expires_at: string;
+}
+
+export type BackupMode = "merge" | "replace";
+export type BackupConflict = "skip" | "overwrite";
+
+export interface BackupEnvelope {
+  format: string;
+  version: number;
+  exported_at: string;
+  include_secrets: boolean;
+  kdf?: {
+    algorithm: string;
+    salt_b64: string;
+    time: number;
+    memory_kib: number;
+    threads: number;
+  };
+  ciphertext_b64?: string;
+  data?: {
+    folders: unknown[];
+    credentials: unknown[];
+    hosts: unknown[];
+  };
+}
+
+export interface BackupExportRequest {
+  include_secrets: boolean;
+  passphrase?: string;
+}
+
+export interface BackupImportRequest {
+  backup: unknown;
+  passphrase?: string;
+  mode: BackupMode;
+  conflict: BackupConflict;
+}
+
+export interface BackupImportSummary {
+  folders_imported: number;
+  folders_skipped: number;
+  credentials_imported: number;
+  credentials_skipped: number;
+  hosts_imported: number;
+  hosts_skipped: number;
+  missing_secret_credentials: string[];
+}

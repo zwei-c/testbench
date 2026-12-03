@@ -1,0 +1,285 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+
+	"testbench/internal/edit"
+	"testbench/internal/rdp"
+	"testbench/internal/ssh"
+	"testbench/internal/store"
+	"testbench/internal/vnc"
+)
+
+// Options configures optional loopback security, CORS, and subsystem dependencies for Server.
+type Options struct {
+	// AuthToken, when non-empty, requires loopback authentication on /api/* and /ws/*.
+	AuthToken string
+	// AllowedOrigins restricts CORS origins when AuthToken is enabled.
+	AllowedOrigins []string
+	// ExtraWSOriginPatterns appends patterns to WebSocket AcceptOptions.OriginPatterns.
+	ExtraWSOriginPatterns []string
+	// EmbedRDPManager optionally wires embedded mstscax.dll panel endpoints.
+	EmbedRDPManager *rdp.EmbedManager
+	// VNCManager optionally wires embedded Linux VNC endpoints.
+	VNCManager *vnc.Manager
+	// EditManager optionally wires Windows external editor sync endpoints.
+	EditManager *edit.Manager
+}
+
+// Server exposes the REST API, WebSocket terminal endpoints, and embedded SPA.
+type Server struct {
+	store       *store.Store
+	cipher      SecretCipher
+	sshMgr      *ssh.ConnectionManager
+	sesMgr      *ssh.SessionManager
+	sftpMgr     *ssh.SFTPManager
+	embedRdpMgr *rdp.EmbedManager
+	vncMgr      *vnc.Manager
+	editMgr     *edit.Manager
+	logger      *slog.Logger
+	opts        Options
+	mux         *http.ServeMux
+}
+
+// SecretCipher defines encryption and decryption operations needed by HTTP handlers.
+type SecretCipher interface {
+	Encrypt(plaintext []byte) ([]byte, error)
+	Decrypt(blob []byte) ([]byte, error)
+}
+
+// New creates a configured HTTP handler for Testbench with default options.
+func New(
+	st *store.Store,
+	cipher SecretCipher,
+	sshMgr *ssh.ConnectionManager,
+	sesMgr *ssh.SessionManager,
+	sftpMgr *ssh.SFTPManager,
+	logger *slog.Logger,
+) *Server {
+	return NewWithOptions(st, cipher, sshMgr, sesMgr, sftpMgr, logger, Options{})
+}
+
+// NewWithOptions creates a configured HTTP handler for Testbench with custom security options.
+func NewWithOptions(
+	st *store.Store,
+	cipher SecretCipher,
+	sshMgr *ssh.ConnectionManager,
+	sesMgr *ssh.SessionManager,
+	sftpMgr *ssh.SFTPManager,
+	logger *slog.Logger,
+	opts Options,
+) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		store:       st,
+		cipher:      cipher,
+		sshMgr:      sshMgr,
+		sesMgr:      sesMgr,
+		sftpMgr:     sftpMgr,
+		embedRdpMgr: opts.EmbedRDPManager,
+		vncMgr:      opts.VNCManager,
+		editMgr:     opts.EditManager,
+		logger:      logger,
+		opts:        opts,
+		mux:         http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	if s.opts.AuthToken == "" {
+		return s.mux
+	}
+	return s.loopbackAuthMiddleware(s.mux)
+}
+
+func (s *Server) wsOriginPatterns() []string {
+	patterns := []string{"localhost:*", "127.0.0.1:*", "[::1]:*"}
+	for _, p := range s.opts.ExtraWSOriginPatterns {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			patterns = append(patterns, trimmed)
+		}
+	}
+	return patterns
+}
+
+func (s *Server) loopbackAuthMiddleware(next http.Handler) http.Handler {
+	allowedOrigins := make([]string, 0, len(s.opts.AllowedOrigins))
+	for _, o := range s.opts.AllowedOrigins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowedOrigins = append(allowedOrigins, trimmed)
+		}
+	}
+	expectedToken := []byte(s.opts.AuthToken)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !slices.Contains(allowedOrigins, origin) {
+				writeError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Testbench-Token")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/") {
+			provided := r.Header.Get("X-Testbench-Token")
+			if provided == "" && allowsQueryToken(r) {
+				provided = r.URL.Query().Get("token")
+			}
+			if subtle.ConstantTimeCompare([]byte(provided), expectedToken) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func allowsQueryToken(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	p := r.URL.Path
+	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(p, "/ws/sessions/"); ok {
+		return rest != "" && !strings.Contains(rest, "/")
+	}
+	if rest, ok := strings.CutPrefix(p, "/ws/vnc/"); ok {
+		return rest != "" && !strings.Contains(rest, "/")
+	}
+	if rest, ok := strings.CutPrefix(p, "/api/hosts/"); ok {
+		parts := strings.Split(rest, "/")
+		return len(parts) == 3 && parts[0] != "" && parts[1] == "sftp" &&
+			(parts[2] == "download" || parts[2] == "download-zip")
+	}
+	return false
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	s.mux.HandleFunc("GET /api/folders", s.handleListFolders)
+	s.mux.HandleFunc("POST /api/folders", s.handleCreateFolder)
+	s.mux.HandleFunc("PUT /api/folders/{id}", s.handleUpdateFolder)
+	s.mux.HandleFunc("DELETE /api/folders/{id}", s.handleDeleteFolder)
+
+	s.mux.HandleFunc("GET /api/credentials", s.handleListCredentials)
+	s.mux.HandleFunc("POST /api/credentials", s.handleCreateCredential)
+	s.mux.HandleFunc("PUT /api/credentials/{id}", s.handleUpdateCredential)
+	s.mux.HandleFunc("DELETE /api/credentials/{id}", s.handleDeleteCredential)
+
+	s.mux.HandleFunc("GET /api/hosts", s.handleListHosts)
+	s.mux.HandleFunc("POST /api/hosts", s.handleCreateHost)
+	s.mux.HandleFunc("PUT /api/hosts/{id}", s.handleUpdateHost)
+	s.mux.HandleFunc("DELETE /api/hosts/{id}", s.handleDeleteHost)
+	s.mux.HandleFunc("POST /api/hosts/{id}/test", s.handleTestHost)
+	s.mux.HandleFunc("POST /api/rdp/embed/open", s.handleRDPEmbedOpen)
+	s.mux.HandleFunc("PUT /api/rdp/embed/{panelId}/bounds", s.handleRDPEmbedBounds)
+	s.mux.HandleFunc("POST /api/rdp/embed/occlude", s.handleRDPEmbedOcclude)
+	s.mux.HandleFunc("DELETE /api/rdp/embed/{panelId}", s.handleRDPEmbedClose)
+	s.mux.HandleFunc("GET /api/rdp/embed/sessions", s.handleRDPEmbedList)
+	s.mux.HandleFunc("GET /api/rdp/embed/events", s.handleRDPEmbedEvents)
+
+	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/list", s.handleSFTPList)
+	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download", s.handleSFTPDownload)
+	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download-zip", s.handleSFTPDownloadZip)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/upload", s.handleSFTPUpload)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/mkdir", s.handleSFTPMkdir)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/touch", s.handleSFTPTouch)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/edit", s.handleEditOpen)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/rename", s.handleSFTPRename)
+	s.mux.HandleFunc("DELETE /api/hosts/{id}/sftp/entry", s.handleSFTPRemove)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/chmod", s.handleSFTPChmod)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/disconnect", s.handleSFTPDisconnect)
+
+	s.mux.HandleFunc("GET /api/edit/sessions", s.handleEditList)
+	s.mux.HandleFunc("GET /api/edit/events", s.handleEditEvents)
+	s.mux.HandleFunc("POST /api/edit/sessions/{id}/sync", s.handleEditSync)
+	s.mux.HandleFunc("PUT /api/edit/sessions/{id}/auto-sync", s.handleEditAutoSync)
+	s.mux.HandleFunc("POST /api/edit/sessions/{id}/reload", s.handleEditReload)
+	s.mux.HandleFunc("DELETE /api/edit/sessions/{id}", s.handleEditClose)
+
+	s.mux.HandleFunc("POST /api/sessions", s.handleCreateSession)
+	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.handleDeleteSession)
+	s.mux.HandleFunc("GET /ws/sessions/{id}", s.handleSessionWS)
+
+	s.mux.HandleFunc("POST /api/vnc/sessions", s.handleCreateVNCSession)
+	s.mux.HandleFunc("DELETE /api/vnc/sessions/{id}", s.handleDeleteVNCSession)
+	s.mux.HandleFunc("GET /ws/vnc/{id}", s.handleVNCWS)
+
+	s.mux.HandleFunc("GET /api/auth-challenges", s.handleListAuthChallenges)
+	s.mux.HandleFunc("GET /api/auth-challenges/stream", s.handleStreamAuthChallenges)
+	s.mux.HandleFunc("POST /api/auth-challenges/{id}", s.handleRespondAuthChallenge)
+
+	s.mux.HandleFunc("POST /api/backup/export", s.handleBackupExport)
+	s.mux.HandleFunc("POST /api/backup/import", s.handleBackupImport)
+
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"version": "0.3.0",
+	})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("request body must contain a single JSON value")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrInvalid):
+		writeError(w, http.StatusBadRequest, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
