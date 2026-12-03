@@ -421,6 +421,11 @@ export function HostTree({
             <span className="truncate text-sm text-[var(--text-primary)]">
               {host.name}
             </span>
+            {isRdp && host.rdp_options?.server_type === "xrdp" && (
+              <span className="shrink-0 rounded border border-[var(--protocol-rdp)]/35 bg-[var(--protocol-rdp)]/10 px-1 py-0 text-[10px] leading-4 text-[var(--protocol-rdp)]">
+                xrdp
+              </span>
+            )}
           </div>
           <div className="font-mono-tech ml-4 truncate text-xs text-[var(--text-muted)]">
             {host.username ? `${host.username}@` : ""}

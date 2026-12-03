@@ -2,6 +2,8 @@ export type AuthType = "password" | "private_key" | "key_file";
 
 export type HostProtocol = "ssh" | "rdp" | "vnc";
 export type RDPAudioMode = "local" | "remote" | "none";
+export type RDPServerType = "windows" | "xrdp";
+export type RDPColorDepth = 16 | 24 | 32;
 export type VNCScaleMode = "fit" | "actual" | "remote";
 
 export interface VNCOptions {
@@ -46,6 +48,8 @@ export interface VNCSessionInfo {
 }
 
 export interface RDPOptions {
+  server_type?: RDPServerType;
+  color_depth?: RDPColorDepth;
   domain?: string;
   redirect_clipboard?: boolean;
   redirect_drives?: boolean;

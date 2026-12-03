@@ -4,6 +4,8 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import type {
   HostProtocol,
   RDPAudioMode,
+  RDPColorDepth,
+  RDPServerType,
   SSHHost,
   VNCScaleMode,
 } from "../../api/types";
@@ -44,6 +46,8 @@ export function HostModal({
   const keepaliveId = useId();
   const timeoutId = useId();
   const audioId = useId();
+  const rdpServerTypeId = useId();
+  const rdpColorDepthId = useId();
   const vncSshPortId = useId();
   const vncCredId = useId();
   const vncScaleId = useId();
@@ -80,6 +84,8 @@ export function HostModal({
   const [jumpHostIds, setJumpHostIds] = useState<string[]>([]);
 
   // RDP-specific options
+  const [rdpServerType, setRdpServerType] = useState<RDPServerType>("windows");
+  const [rdpColorDepth, setRdpColorDepth] = useState<RDPColorDepth>(32);
   const [rdpDomain, setRdpDomain] = useState("");
   const [rdpRedirectClipboard, setRdpRedirectClipboard] = useState(true);
   const [rdpRedirectDrives, setRdpRedirectDrives] = useState(false);
@@ -141,6 +147,12 @@ export function HostModal({
       setSortOrderStr(String(source.sort_order));
       setJumpHostIds(source.jump_host_ids ?? []);
 
+      setRdpServerType(opts?.server_type === "xrdp" ? "xrdp" : "windows");
+      setRdpColorDepth(
+        opts?.color_depth === 16 || opts?.color_depth === 24 || opts?.color_depth === 32
+          ? opts.color_depth
+          : 32
+      );
       setRdpDomain(opts?.domain ?? "");
       setRdpRedirectClipboard(opts?.redirect_clipboard ?? true);
       setRdpRedirectDrives(Boolean(opts?.redirect_drives));
@@ -173,6 +185,8 @@ export function HostModal({
       setSortOrderStr("0");
       setJumpHostIds([]);
 
+      setRdpServerType("windows");
+      setRdpColorDepth(32);
       setRdpDomain("");
       setRdpRedirectClipboard(true);
       setRdpRedirectDrives(false);
@@ -398,6 +412,8 @@ export function HostModal({
         ignore_folder_jumps: ignoreFolderJumps,
         rdp_options: isRdp
           ? {
+              server_type: rdpServerType,
+              color_depth: rdpColorDepth,
               domain: rdpDomain.trim(),
               redirect_clipboard: rdpRedirectClipboard,
               redirect_drives: rdpRedirectDrives,
@@ -812,6 +828,52 @@ export function HostModal({
                     RDP 連線與裝置設定
                   </span>
                 </div>
+
+                <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor={rdpServerTypeId} className="shrink-0 text-[var(--text-muted)]">
+                      目標系統
+                    </label>
+                    <select
+                      id={rdpServerTypeId}
+                      name="rdp-server-type"
+                      value={rdpServerType}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpServerType(e.target.value as RDPServerType);
+                      }}
+                      className="flex-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    >
+                      <option value="windows">Windows</option>
+                      <option value="xrdp">Linux (xrdp)</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor={rdpColorDepthId} className="shrink-0 text-[var(--text-muted)]">
+                      色彩深度
+                    </label>
+                    <select
+                      id={rdpColorDepthId}
+                      name="rdp-color-depth"
+                      value={rdpColorDepth}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpColorDepth(Number(e.target.value) as RDPColorDepth);
+                      }}
+                      className="flex-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    >
+                      <option value={32}>32 位元（預設）</option>
+                      <option value={24}>24 位元</option>
+                      <option value={16}>16 位元（相容舊 xrdp / Xvnc）</option>
+                    </select>
+                  </div>
+                </div>
+
+                {rdpServerType === "xrdp" && (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Linux (xrdp) 模式會自動關閉 NLA 與動態解析度調整；若要接回既有的 16 位元 xrdp 桌面，請將色彩深度改為 16 位元。
+                  </p>
+                )}
 
                 <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
                   <label className="flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">

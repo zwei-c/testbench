@@ -92,14 +92,23 @@ const (
 	RDPAudioNone   RDPAudioMode = "none"
 )
 
-// RDPOptions stores RDP-specific audio, clipboard, and redirection preferences.
+type RDPServerType string
+
+const (
+	RDPServerWindows RDPServerType = "windows"
+	RDPServerXRDP    RDPServerType = "xrdp"
+)
+
+// RDPOptions stores RDP-specific server profile, display, audio, clipboard, and redirection preferences.
 type RDPOptions struct {
-	Domain            string       `json:"domain,omitempty"`
-	RedirectClipboard *bool        `json:"redirect_clipboard,omitempty"`
-	RedirectDrives    bool         `json:"redirect_drives,omitempty"`
-	AdminSession      bool         `json:"admin_session,omitempty"`
-	IgnoreCertWarning *bool        `json:"ignore_cert_warning,omitempty"`
-	AudioMode         RDPAudioMode `json:"audio_mode,omitempty"`
+	ServerType        RDPServerType `json:"server_type,omitempty"`
+	ColorDepth        int           `json:"color_depth,omitempty"`
+	Domain            string        `json:"domain,omitempty"`
+	RedirectClipboard *bool         `json:"redirect_clipboard,omitempty"`
+	RedirectDrives    bool          `json:"redirect_drives,omitempty"`
+	AdminSession      bool          `json:"admin_session,omitempty"`
+	IgnoreCertWarning *bool         `json:"ignore_cert_warning,omitempty"`
+	AudioMode         RDPAudioMode  `json:"audio_mode,omitempty"`
 }
 
 // UnmarshalJSON decodes RDPOptions while silently ignoring the 5 legacy external mstsc.exe keys

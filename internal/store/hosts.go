@@ -546,6 +546,18 @@ func normalizeRDPOptions(opts *RDPOptions) (*RDPOptions, string, error) {
 	if containsControlChars(clean.Domain) {
 		return nil, "", fmt.Errorf("%w: RDP domain cannot contain control characters", ErrInvalid)
 	}
+	if clean.ServerType == "" {
+		clean.ServerType = RDPServerWindows
+	}
+	if clean.ServerType != RDPServerWindows && clean.ServerType != RDPServerXRDP {
+		return nil, "", fmt.Errorf("%w: invalid RDP server_type %q", ErrInvalid, clean.ServerType)
+	}
+	if clean.ColorDepth == 0 {
+		clean.ColorDepth = 32
+	}
+	if clean.ColorDepth != 16 && clean.ColorDepth != 24 && clean.ColorDepth != 32 {
+		return nil, "", fmt.Errorf("%w: invalid RDP color_depth %d (allowed: 16, 24, 32)", ErrInvalid, clean.ColorDepth)
+	}
 	if clean.AudioMode == "" {
 		clean.AudioMode = RDPAudioLocal
 	}

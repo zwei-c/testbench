@@ -317,6 +317,7 @@ type embeddedView struct {
 	ownerAttached bool
 	shown         bool
 	resizeTimer   *time.Timer
+	activeTimer   *time.Timer
 	closeTimer    *time.Timer
 	finishTimer   *time.Timer
 	closing       bool
@@ -1011,10 +1012,16 @@ func configureRDPDispatch(v *embeddedView, params EmbedViewParams, deskW, deskH 
 			_ = putDispProp(disp, "Domain", params.Domain)
 		}
 	}
+	colorDepth := int32(32)
+	if params.Options.ColorDepth == 16 || params.Options.ColorDepth == 24 || params.Options.ColorDepth == 32 {
+		colorDepth = int32(params.Options.ColorDepth)
+	}
 	_ = putDispProp(disp, "FullScreen", false)
-	_ = putDispProp(disp, "ColorDepth", int32(32))
+	_ = putDispProp(disp, "ColorDepth", colorDepth)
 	_ = putDispProp(disp, "DesktopWidth", deskW)
 	_ = putDispProp(disp, "DesktopHeight", deskH)
+
+	isXRDP := params.Options.ServerType == store.RDPServerXRDP
 
 	for _, propName := range []string{"AdvancedSettings9", "AdvancedSettings8", "AdvancedSettings7", "AdvancedSettings5", "AdvancedSettings2"} {
 		advVar, err := oleutil.GetProperty(disp, propName)
@@ -1024,7 +1031,7 @@ func configureRDPDispatch(v *embeddedView, params EmbedViewParams, deskW, deskH 
 		adv := advVar.ToIDispatch()
 		if adv != nil {
 			_ = putDispProp(adv, "RDPPort", int32(params.ConnectPort))
-			_ = putDispProp(adv, "EnableCredSspSupport", true)
+			_ = putDispProp(adv, "EnableCredSspSupport", !isXRDP)
 			_ = putDispProp(adv, "NegotiateSecurityLayer", true)
 
 			authLevel := int32(0)
@@ -1144,7 +1151,7 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 		)
 	}
 
-	if allowDisplayResize && v.state == "active" {
+	if allowDisplayResize && v.state == "active" && v.params.Options.ServerType != store.RDPServerXRDP {
 		w.scheduleDisplayResizeOnSTA(v, width, height)
 	}
 }
@@ -1203,6 +1210,10 @@ func (w *viewWorker) beginCloseOnSTA() {
 	if v.resizeTimer != nil {
 		v.resizeTimer.Stop()
 		v.resizeTimer = nil
+	}
+	if v.activeTimer != nil {
+		v.activeTimer.Stop()
+		v.activeTimer = nil
 	}
 	if v.hostHwnd != 0 {
 		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
@@ -1280,6 +1291,10 @@ func (w *viewWorker) finishCloseOnSTA() {
 	if v.resizeTimer != nil {
 		v.resizeTimer.Stop()
 		v.resizeTimer = nil
+	}
+	if v.activeTimer != nil {
+		v.activeTimer.Stop()
+		v.activeTimer = nil
 	}
 	v.shown = false
 	if v.hostHwnd != 0 {
@@ -1361,9 +1376,7 @@ func (b *windowsEmbedBackend) calcScreenRect(bounds EmbedBounds) (x, y, w, h int
 
 func clampDesktopSize(w, h int32) (int32, int32) {
 	dw := max(w, 640)
-	if dw%2 != 0 {
-		dw--
-	}
+	dw -= dw % 4
 	dh := max(h, 480)
 	return dw, dh
 }
@@ -1765,7 +1778,12 @@ func sinkInvoke(
 			go v.params.OnEvent("connecting", "", 0)
 		}
 	case 2: // OnConnected
-		v.state = "connected"
+		isXRDP := v.params.Options.ServerType == store.RDPServerXRDP
+		if isXRDP {
+			v.state = "active"
+		} else {
+			v.state = "connected"
+		}
 		if w := v.worker; w != nil {
 			w.post(func() {
 				if w.view != v || v.closing || v.destroyed {
@@ -1773,10 +1791,30 @@ func sinkInvoke(
 				}
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
+				if !isXRDP && v.state == "connected" {
+					if v.activeTimer != nil {
+						v.activeTimer.Stop()
+					}
+					v.activeTimer = time.AfterFunc(5*time.Second, func() {
+						w.post(func() {
+							if w.view != v || v.closing || v.destroyed || v.state != "connected" {
+								return
+							}
+							v.state = "active"
+							if v.params.OnEvent != nil {
+								go v.params.OnEvent("active", "", 0)
+							}
+						})
+					})
+				}
 			})
 		}
 		if v.params.OnEvent != nil {
-			go v.params.OnEvent("connected", "", 0)
+			if isXRDP {
+				go v.params.OnEvent("active", "", 0)
+			} else {
+				go v.params.OnEvent("connected", "", 0)
+			}
 		}
 	case 3: // OnLoginComplete
 		v.state = "active"
@@ -1784,6 +1822,10 @@ func sinkInvoke(
 			w.post(func() {
 				if w.view != v || v.closing || v.destroyed {
 					return
+				}
+				if v.activeTimer != nil {
+					v.activeTimer.Stop()
+					v.activeTimer = nil
 				}
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
@@ -1810,6 +1852,9 @@ func sinkInvoke(
 		onEv := v.params.OnEvent
 		b := v.backend
 		w := v.worker
+		if b.logger != nil {
+			b.logger.Info("embedded rdp disconnected", "panel_id", v.params.PanelID, "code", code, "reason", errMsg)
+		}
 		if onEv != nil {
 			go onEv("disconnected", errMsg, code)
 		}

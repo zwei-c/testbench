@@ -6,6 +6,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useRdpStore } from "../../stores/rdpStore";
+import { useInventoryStore } from "../../stores/inventoryStore";
 
 export interface RdpPanelParams {
   panelId: string;
@@ -23,6 +24,10 @@ export function RdpPanel({
   const rafRef = useRef<number | null>(null);
 
   const info = useRdpStore((s) => s.embedPanels[params.panelId]);
+  const host = useInventoryStore((s) =>
+    s.hosts.find((h) => h.id === params.hostId)
+  );
+  const isXrdp = host?.rdp_options?.server_type === "xrdp";
   const occluded = useRdpStore((s) => s.occluded);
   const openEmbedded = useRdpStore((s) => s.openEmbedded);
   const updateEmbeddedBounds = useRdpStore((s) => s.updateEmbeddedBounds);
@@ -158,6 +163,11 @@ export function RdpPanel({
           <span className="truncate font-medium text-[var(--text-primary)]">
             {params.hostName}
           </span>
+          {isXrdp && (
+            <span className="shrink-0 rounded border border-[var(--protocol-rdp)]/35 bg-[var(--protocol-rdp)]/10 px-1.5 py-0 text-[11px] text-[var(--protocol-rdp)]">
+              xrdp
+            </span>
+          )}
           <span className="font-mono-tech hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
             {info?.target_addr || params.hostAddress}
           </span>
@@ -216,7 +226,7 @@ export function RdpPanel({
           </div>
         )}
 
-        {state === "active" && occluded && (
+        {(state === "active" || state === "connected") && occluded && (
           <div className="pointer-events-none rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-muted)]">
             彈窗或選單顯示中，關閉後自動恢復遠端桌面畫面
           </div>
