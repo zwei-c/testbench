@@ -210,25 +210,33 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
     }
     dockDisposablesRef.current = [
       api.onDidRemovePanel((panel) => {
+        const notifyIfAllSftpPanelsClosed = () => {
+          const remainingTerm = Object.keys(
+            useTerminalStore.getState().panels
+          ).length;
+          const remainingVnc = Object.keys(
+            useVncStore.getState().panels
+          ).length;
+          const remainingSftpRdp = Object.values(
+            useRdpStore.getState().embedPanels
+          ).filter((p) => p.sftp_available).length;
+          if (remainingTerm + remainingVnc + remainingSftpRdp === 0) {
+            useSftpStore.getState().onAllTerminalsClosed();
+          }
+        };
+
         if (panel.id.startsWith("rdp-")) {
           void useRdpStore.getState().closeEmbedded(panel.id);
+          notifyIfAllSftpPanelsClosed();
           return;
         }
         if (panel.id.startsWith("vnc-")) {
           void useVncStore.getState().closePanelSession(panel.id);
-          const remainingTerm = Object.keys(useTerminalStore.getState().panels).length;
-          const remainingVnc = Object.keys(useVncStore.getState().panels).length;
-          if (remainingTerm + remainingVnc === 0) {
-            useSftpStore.getState().onAllTerminalsClosed();
-          }
+          notifyIfAllSftpPanelsClosed();
           return;
         }
         terminalRegistry.disposePanel(panel.id);
-        const remainingTerm = Object.keys(useTerminalStore.getState().panels).length;
-        const remainingVnc = Object.keys(useVncStore.getState().panels).length;
-        if (remainingTerm + remainingVnc === 0) {
-          useSftpStore.getState().onAllTerminalsClosed();
-        }
+        notifyIfAllSftpPanelsClosed();
       }),
       api.onDidActivePanelChange((panel) => {
         const nextId = panel?.id ?? null;
@@ -242,6 +250,11 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
           const vncMeta = useVncStore.getState().panels[nextId];
           if (vncMeta?.hostId && vncMeta.state === "active" && vncMeta.sftpAvailable) {
             useSftpStore.getState().onActiveTerminalChanged(vncMeta.hostId);
+            return;
+          }
+          const rdpMeta = useRdpStore.getState().embedPanels[nextId];
+          if (rdpMeta?.host_id && rdpMeta.state === "active" && rdpMeta.sftp_available) {
+            useSftpStore.getState().onActiveTerminalChanged(rdpMeta.host_id);
           }
         }
       }),

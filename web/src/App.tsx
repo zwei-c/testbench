@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DockviewApi } from "dockview-react";
+import { Monitor, X } from "lucide-react";
 import type { Folder, SSHHost } from "./api/types";
 import { AuthChallengeModal } from "./components/Modals/AuthChallengeModal";
 import { FolderModal } from "./components/Modals/FolderModal";
@@ -36,6 +37,44 @@ export default function App() {
   const quickSwitcherOpenRef = useRef(false);
   otherModalOpenRef.current = hostModalOpen || manageOpen || folderModalOpen;
   quickSwitcherOpenRef.current = quickSwitcherOpen;
+
+  const autoReturnedNotice = useRdpStore((s) => s.autoReturnedNotice);
+  const dismissAutoReturnedNotice = useRdpStore(
+    (s) => s.dismissAutoReturnedNotice
+  );
+  const hasVisibleEmbedRdp = useRdpStore((s) =>
+    Object.entries(s.embedPanels).some(
+      ([id, p]) =>
+        (p.state === "connecting" ||
+          p.state === "connected" ||
+          p.state === "active") &&
+        p.window_mode !== "native-popout" &&
+        Boolean(s.embedVisiblePanels[id])
+    )
+  );
+
+  useEffect(() => {
+    if (!autoReturnedNotice) return;
+    dockApiRef.current?.getPanel(autoReturnedNotice.panelId)?.api.setActive();
+    const timer = window.setTimeout(() => {
+      useRdpStore.getState().dismissAutoReturnedNotice();
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [autoReturnedNotice]);
+
+  useEffect(() => {
+    useRdpStore
+      .getState()
+      .setOcclusionReason(
+        "rdpAutoReturnToast",
+        Boolean(autoReturnedNotice) && hasVisibleEmbedRdp
+      );
+    return () => {
+      useRdpStore
+        .getState()
+        .setOcclusionReason("rdpAutoReturnToast", false);
+    };
+  }, [autoReturnedNotice, hasVisibleEmbedRdp]);
 
   useEffect(() => {
     void fetchAll();
@@ -339,6 +378,36 @@ export default function App() {
       />
 
       {isDesktop() && <EditSyncToast sidebarCollapsed={sidebarCollapsed} />}
+
+      {autoReturnedNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-auto fixed top-12 right-4 z-50 flex w-96 max-w-[calc(100vw-2rem)] items-start gap-2.5 rounded-lg border border-[var(--status-warn)]/60 bg-[var(--bg-surface)]/95 p-3 shadow-2xl ring-1 ring-[var(--border-highlight)] backdrop-blur-sm"
+        >
+          <Monitor
+            aria-hidden="true"
+            className="mt-0.5 h-4 w-4 shrink-0 text-[var(--protocol-rdp)]"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+              獨立視窗已收回主工作區：{autoReturnedNotice.hostName}
+            </div>
+            <div className="mt-0.5 break-words text-[11px] text-[var(--text-secondary)]">
+              {autoReturnedNotice.reason}，請於分頁內重新連線。
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={dismissAutoReturnedNotice}
+            title="關閉通知"
+            aria-label="關閉通知"
+            className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -68,6 +68,8 @@ export type EmbedRDPState =
   | "disconnected"
   | "error";
 
+export type EmbedRDPWindowMode = "embedded" | "native-popout" | "web-popout";
+
 export interface EmbedRDPBounds {
   x: number;
   y: number;
@@ -76,6 +78,8 @@ export interface EmbedRDPBounds {
   viewport_width: number;
   viewport_height: number;
   visible: boolean;
+  seq?: number;
+  surface_id?: string;
 }
 
 export interface EmbedRDPOpenRequest {
@@ -92,6 +96,8 @@ export interface EmbedRDPSessionInfo {
   target_addr: string;
   local_addr: string;
   state: EmbedRDPState;
+  window_mode?: EmbedRDPWindowMode;
+  sftp_available?: boolean;
   error?: string;
   disconnect_code?: number;
   tunneled: boolean;
@@ -103,6 +109,7 @@ export interface EmbedRDPStatusEvent {
   panel_id: string;
   host_id: string;
   state: EmbedRDPState;
+  window_mode?: EmbedRDPWindowMode;
   error?: string;
   disconnect_code?: number;
 }

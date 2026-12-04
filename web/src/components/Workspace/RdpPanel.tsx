@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { IDockviewPanelProps } from "dockview-react";
 import {
+  ExternalLink,
+  Maximize2,
+  Minimize2,
   Monitor,
   RefreshCw,
   WifiOff,
 } from "lucide-react";
-import { useRdpStore } from "../../stores/rdpStore";
+import type { EmbedRDPWindowMode } from "../../api/types";
 import { useInventoryStore } from "../../stores/inventoryStore";
+import { useRdpStore } from "../../stores/rdpStore";
+import { useSftpStore } from "../../stores/sftpStore";
 
 export interface RdpPanelParams {
   panelId: string;
@@ -22,6 +27,7 @@ export function RdpPanel({
 }: IDockviewPanelProps<RdpPanelParams>) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
+  const sftpNotifiedRef = useRef(false);
 
   const info = useRdpStore((s) => s.embedPanels[params.panelId]);
   const host = useInventoryStore((s) =>
@@ -29,10 +35,43 @@ export function RdpPanel({
   );
   const isXrdp = host?.rdp_options?.server_type === "xrdp";
   const occluded = useRdpStore((s) => s.occluded);
+  const panelOccluded = useRdpStore(
+    (s) => Object.keys(s.panelOcclusionReasons[params.panelId] ?? {}).length > 0
+  );
   const openEmbedded = useRdpStore((s) => s.openEmbedded);
   const updateEmbeddedBounds = useRdpStore((s) => s.updateEmbeddedBounds);
+  const setWindowMode = useRdpStore((s) => s.setWindowMode);
+  const focusPopout = useRdpStore((s) => s.focusPopout);
+
+  const [modeBusy, setModeBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const state = info?.state ?? "connecting";
+  const windowMode: EmbedRDPWindowMode = info?.window_mode ?? "embedded";
+  const isPoppedOutNative = !isXrdp && windowMode === "native-popout";
+  const canPopoutNative =
+    !isXrdp &&
+    windowMode !== "native-popout" &&
+    (state === "connected" || state === "active");
+  const isConnecting = state === "connecting" || state === "connected";
+  const isEnded = state === "disconnected" || state === "error";
+  const effectiveOccluded =
+    windowMode === "native-popout"
+      ? false
+      : windowMode === "web-popout"
+        ? panelOccluded
+        : occluded;
+
+  const prevWindowModeRef = useRef<EmbedRDPWindowMode>(windowMode);
 
   const measureAndSync = useCallback(() => {
+    const currentMode =
+      useRdpStore.getState().embedPanels[params.panelId]?.window_mode ??
+      "embedded";
+    if (currentMode === "native-popout") {
+      return;
+    }
+
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -126,7 +165,37 @@ export function RdpPanel({
     scheduleSync,
   ]);
 
+  // Re-sync viewport bounds cleanly whenever returning from native-popout to embedded.
+  useEffect(() => {
+    const prev = prevWindowModeRef.current;
+    prevWindowModeRef.current = windowMode;
+    if (prev !== windowMode) {
+      setActionError(null);
+    }
+    if (prev === "native-popout" && windowMode === "embedded") {
+      scheduleSync();
+    }
+  }, [scheduleSync, windowMode]);
+
+  // Sync xRDP SFTP sidebar state when xRDP session becomes active (mirroring VncPanel.tsx).
+  useEffect(() => {
+    if (state !== "active") {
+      sftpNotifiedRef.current = false;
+      return;
+    }
+    if (
+      isXrdp &&
+      info?.sftp_available &&
+      panelApi.isActive &&
+      !sftpNotifiedRef.current
+    ) {
+      sftpNotifiedRef.current = true;
+      useSftpStore.getState().onTerminalConnected(params.hostId);
+    }
+  }, [info?.sftp_available, isXrdp, panelApi, params.hostId, state]);
+
   function handleReconnect(promptCreds = false) {
+    setActionError(null);
     const el = viewportRef.current;
     const rect = el?.getBoundingClientRect() ?? {
       left: 0,
@@ -150,9 +219,33 @@ export function RdpPanel({
     }).catch(() => {});
   }
 
-  const state = info?.state ?? "connecting";
-  const isConnecting = state === "connecting" || state === "connected";
-  const isEnded = state === "disconnected" || state === "error";
+  async function handleSetWindowMode(targetMode: EmbedRDPWindowMode) {
+    setModeBusy(true);
+    setActionError(null);
+    try {
+      await setWindowMode(params.panelId, targetMode);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "切換 RDP 視窗模式失敗"
+      );
+    } finally {
+      setModeBusy(false);
+    }
+  }
+
+  async function handleFocusPopout() {
+    setModeBusy(true);
+    setActionError(null);
+    try {
+      await focusPopout(params.panelId);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "無法顯示獨立視窗"
+      );
+    } finally {
+      setModeBusy(false);
+    }
+  }
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--bg-terminal)]">
@@ -195,9 +288,54 @@ export function RdpPanel({
                     ? "已中斷"
                     : "錯誤"}
           </span>
+          {!isPoppedOutNative && actionError && (
+            <span
+              role="alert"
+              title={actionError}
+              className="max-w-[200px] truncate rounded bg-[var(--status-error)]/15 px-1.5 py-0 text-[11px] text-[var(--status-error)]"
+            >
+              {actionError}
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {canPopoutNative && (
+            <button
+              type="button"
+              disabled={modeBusy}
+              onClick={() => void handleSetWindowMode("native-popout")}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              title="彈出獨立視窗"
+            >
+              <ExternalLink aria-hidden="true" className="h-3 w-3" />
+              彈出獨立視窗
+            </button>
+          )}
+          {isPoppedOutNative && !isEnded && (
+            <>
+              <button
+                type="button"
+                disabled={modeBusy}
+                onClick={() => void handleFocusPopout()}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                title="顯示獨立視窗"
+              >
+                <Maximize2 aria-hidden="true" className="h-3 w-3" />
+                顯示獨立視窗
+              </button>
+              <button
+                type="button"
+                disabled={modeBusy}
+                onClick={() => void handleSetWindowMode("embedded")}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                title="收回主視窗"
+              >
+                <Minimize2 aria-hidden="true" className="h-3 w-3" />
+                收回主視窗
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => handleReconnect(false)}
@@ -215,21 +353,65 @@ export function RdpPanel({
         ref={viewportRef}
         className="relative flex flex-1 items-center justify-center overflow-hidden bg-[var(--bg-terminal)]"
       >
-        {isConnecting && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="pointer-events-none flex flex-col items-center gap-2 text-xs text-[var(--text-muted)]"
-          >
-            <div className="h-5 w-5 animate-spin motion-reduce:animate-none rounded-full border-2 border-[var(--protocol-rdp)] border-t-transparent" />
-            <span>正在建立 RDP 內嵌連線…</span>
+        {isPoppedOutNative && !isEnded ? (
+          <div className="z-10 max-w-md space-y-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 text-center shadow-xl ring-1 ring-[var(--border-highlight)]">
+            <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-[var(--protocol-rdp)]/15 text-[var(--protocol-rdp)]">
+              <Monitor aria-hidden="true" className="h-4 w-4" />
+            </div>
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              RDP 已在獨立視窗開啟
+            </div>
+            <div className="text-xs text-[var(--text-muted)]">
+              關閉獨立視窗或點擊下方按鈕可收回主工作區，連線不會中斷。
+            </div>
+            {actionError && (
+              <div
+                role="alert"
+                className="rounded bg-[var(--status-error)]/10 px-2.5 py-1.5 text-xs text-[var(--status-error)]"
+              >
+                {actionError}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={modeBusy}
+                onClick={() => void handleFocusPopout()}
+                className="flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <Maximize2 aria-hidden="true" className="h-3.5 w-3.5" />
+                顯示獨立視窗
+              </button>
+              <button
+                type="button"
+                disabled={modeBusy}
+                onClick={() => void handleSetWindowMode("embedded")}
+                className="flex items-center gap-1 rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <Minimize2 aria-hidden="true" className="h-3.5 w-3.5" />
+                收回主視窗
+              </button>
+            </div>
           </div>
-        )}
+        ) : (
+          <>
+            {isConnecting && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="pointer-events-none flex flex-col items-center gap-2 text-xs text-[var(--text-muted)]"
+              >
+                <div className="h-5 w-5 animate-spin motion-reduce:animate-none rounded-full border-2 border-[var(--protocol-rdp)] border-t-transparent" />
+                <span>正在建立 RDP 內嵌連線…</span>
+              </div>
+            )}
 
-        {(state === "active" || state === "connected") && occluded && (
-          <div className="pointer-events-none rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-muted)]">
-            彈窗或選單顯示中，關閉後自動恢復遠端桌面畫面
-          </div>
+            {(state === "active" || state === "connected") && effectiveOccluded && (
+              <div className="pointer-events-none rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-muted)]">
+                彈窗或選單顯示中，關閉後自動恢復遠端桌面畫面
+              </div>
+            )}
+          </>
         )}
 
         {isEnded && (

@@ -12,6 +12,7 @@ import type {
   EmbedRDPBounds,
   EmbedRDPOpenRequest,
   EmbedRDPSessionInfo,
+  EmbedRDPWindowMode,
   Folder,
   FolderInput,
   HostTestResult,
@@ -200,8 +201,29 @@ export const api = {
           body: JSON.stringify(bounds),
         }
       ),
+    setWindowMode: (
+      panelId: string,
+      windowMode: EmbedRDPWindowMode,
+      seq?: number
+    ): Promise<EmbedRDPSessionInfo> =>
+      request<EmbedRDPSessionInfo>(
+        `/api/rdp/embed/${encodeURIComponent(panelId)}/window-mode`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ window_mode: windowMode, seq }),
+        }
+      ),
+    focus: (panelId: string): Promise<void> =>
+      request<void>(`/api/rdp/embed/${encodeURIComponent(panelId)}/focus`, {
+        method: "POST",
+      }),
     setOccluded: (occluded: boolean): Promise<void> =>
       request<void>("/api/rdp/embed/occlude", {
+        method: "POST",
+        body: JSON.stringify({ occluded }),
+      }),
+    setPanelOccluded: (panelId: string, occluded: boolean): Promise<void> =>
+      request<void>(`/api/rdp/embed/${encodeURIComponent(panelId)}/occlude`, {
         method: "POST",
         body: JSON.stringify({ occluded }),
       }),
