@@ -19,6 +19,8 @@ internal/rdp/         SSH LocalForwarder（127.0.0.1）與 Windows 內嵌 mstsca
 internal/popout/      Win32 + go-webview2 原生獨立彈出視窗管理（SSH / RDP Popout 與雙平台 stub）
 internal/vnc/         純 Go RFB 3.x 握手驗證（含 VeNCrypt X509 TLS）與 WebSocket-RFB 橋接
 internal/edit/        Windows 外部編輯器下載、檔案監控、雜湊衝突偵測與安全同步
+internal/updater/     GitHub Releases 版本檢查、SHA-256 校驗下載與 Windows 自我替換啟動
+internal/version/     編譯期注入的語意化版本常數
 internal/server/      Loopback HTTP REST / SSE / WebSocket 端點與認證中介層
 web/                  React 19 + TypeScript + Tailwind CSS v4 + Dockview + xterm.js + @novnc/novnc
 ```
@@ -39,13 +41,14 @@ web/                  React 19 + TypeScript + Tailwind CSS v4 + Dockview + xterm
 3. **SQLite 遷移與備份向下相容**
    - 修改 `ssh_hosts` / `credentials` / `folders` 表結構時，必須在 `internal/store/sqlite.go` 實作冪等遷移（表重建時須於交易內執行 `PRAGMA foreign_key_check`）。
    - 不可在 `schemaDDL` 中對尚未遷移的舊欄位建立索引（應放於對應 migration 之後）。
-   - 所有主機／憑證欄位變更必須同步更新 `internal/store/backup.go` 並確保能無痛匯入舊版備份 JSON。
+   - 所有主機／憑證欄位變更必須同步更新 `internal/store/backup.go` 並確保能無痛匯入舊版備份 JSON；`app_settings` 僅用於非機密跨視窗偏好設定（如快捷鍵、外部編輯器與自動更新開關）。
 4. **協議與跳板約束**
    - 僅 `protocol == "ssh"` 的主機可作為 Jump Host；禁止把已被跳板鏈引用的 SSH 主機改成 `rdp` 或 `vnc`（回傳 `ErrConflict`）。
    - **RDP**：僅維持純內嵌 `mstscax.dll`（嚴格 `127.0.0.1` loopback 轉發、純記憶體傳遞密碼）；支援原生獨立彈出視窗、動態解析度調整與獨立 SSH／SFTP 後端設定（`SupportsSFTP` 連動 `EmbedSessionInfo.sftp_available`）。前端新增任何蓋過工作區的 Modal／選單時須呼叫 `useRdpStore.getState().setOcclusionReason(...)` 避讓原生視窗。
    - **Popout**：`internal/popout` 須維持 `popout_windows.go` / `popout_other.go` 雙平台 stub 邊界，並於刪除主機、關閉連線或結束程式時同步關閉對應獨立視窗。
    - **VNC**：`SSHHost.Port` 為 VNC 埠（預設 `5901`），SSH 埠存於 `vnc_options.ssh_port`（預設 `22`，由 `EffectiveSSHPort()` 統一取得）；後端執行 RFB 驗證與 X509 TLS 升級後再對本機 noVNC 執行 `SecurityType=None` 橋接；前端 VNC 連通後須與 `useSftpStore` 同步連動，且 `.vnc-canvas-root` 焦點時不應被全域 `Ctrl+K` 搶走。
-   - **資源生命週期**：刪除主機、取代還原備份或關閉 `app.Core` 時，須同步釋放對應的 RDP、Popout、VNC、Edit、SFTP、Session 與 SSH 連線池資源，避免 goroutine 或 socket 洩漏。
+   - **Updater**：`internal/updater` 須維持 `apply_windows.go` / `apply_other.go` 雙平台 stub 邊界，僅允許從受信任 HTTPS GitHub 網域下載且強制驗證 `SHA256SUMS.txt`；`cmd/desktop/updater_windows.go` 負責 `--apply-update` 行程等候與覆寫。
+   - **資源生命週期**：刪除主機、取代還原備份或關閉 `app.Core` 時，須同步釋放對應的 Updater、RDP、Popout、VNC、Edit、SFTP、Session 與 SSH 連線池資源，避免 goroutine 或 socket 洩漏。
 
 ---
 

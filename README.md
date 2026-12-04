@@ -26,6 +26,9 @@
 - **憑證安全與加密備份**
   - 憑證（密碼、私鑰、金鑰檔路徑、Passphrase、TOTP Secret）皆以本機 `master.key` 經 AES-256-GCM 加密儲存於 SQLite。
   - 支援 **純結構備份** 與 **Argon2id + AES-GCM 含機密加密備份** 的匯出與合併／覆蓋還原。
+- **無邊框工作列、自訂快捷鍵與自動更新**
+  - 頂部整合 `[Logo ▾]` 系統選單、置中快速切換搜尋列與視窗控制按鈕；偏好設定（外部編輯器、自訂快捷鍵、自動更新開關）存於 SQLite 並跨主視窗與 Popout 視窗同步。
+  - 支援對接 GitHub Releases 的版本檢查、`SHA256SUMS.txt` 驗證下載與 Windows 自我替換重啟更新。
 
 ---
 
@@ -42,15 +45,17 @@
 
 ## 常用快捷鍵
 
-| 快捷鍵 | 功能 |
+| 快捷鍵（預設，可於設定自訂） | 功能 |
 | :--- | :--- |
 | `Ctrl+K` / `Ctrl+Shift+K` | 開啟全域快速切換與指令面板（`Shift+Enter` 直接開 SFTP） |
 | `Ctrl+Shift+E` | 切換側邊欄「主機清單 / SFTP」 |
 | `Ctrl+Shift+B` | 收合／展開左側側邊欄 |
 | `Ctrl+Shift+F` | 終端機內文字搜尋 |
-| `Ctrl+Shift+W` | 關閉目前作用中分頁 |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 複製終端機選取文字／貼上剪貼簿 |
+| `Ctrl+Shift+W` | 關閉目前作用中分頁（於 Popout 視窗為收回主視窗） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 循環切換已開啟分頁 |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | 調整終端字體大小／重設 |
+| `R` | 於斷線的 SSH / RDP / VNC 分頁（含獨立視窗）內一鍵重新連線 |
 
 ---
 
@@ -59,7 +64,7 @@
 `testbench.exe` 啟動時會依序決定資料目錄（存放 `testbench.db`、`master.key` 與外部編輯暫存 `tmp/`）：
 1. 若可執行檔同層存在 `data/` 資料夾（或可攜標記），自動啟用 **Portable 模式**，直接讀寫 `./data`。
 2. 否則使用系統使用者資料目錄（`%APPDATA%\Testbench`）。
-3. 可透過左側底部「資料目錄」按鈕快速開啟實際存放路徑。
+3. 可透過左上角 `[Logo ▾]` 選單中的「開啟資料目錄」或「關於 Testbench」快速開啟實際存放路徑。
 
 ---
 
@@ -93,7 +98,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.2.0`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.0`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
