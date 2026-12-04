@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Minimize2,
   Monitor,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
   Search,
   Terminal as TerminalIcon,
   WifiOff,
@@ -9,10 +12,14 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { PopoutKind } from "../../api/types";
+import { isDesktop } from "../../runtime/desktop";
+import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
+import { AuthChallengeModal } from "../Modals/AuthChallengeModal";
+import { EditSyncToast } from "../Sidebar/EditSyncToast";
 import { SftpPane } from "../Sidebar/SftpPane";
 import { SearchBar } from "../Workspace/SearchBar";
 
@@ -74,6 +81,7 @@ export function PopoutApp() {
   const noticeIdRef = useRef(0);
 
   const [sftpWidth, setSftpWidth] = useState(DEFAULT_SFTP_WIDTH);
+  const [sftpCollapsed, setSftpCollapsed] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -116,9 +124,30 @@ export function PopoutApp() {
     setSearchOpen((prev) => !prev);
   }, []);
 
-  // Load inventory metadata (used by SftpPane for host info & SFTP eligibility).
+  // Load inventory metadata and connect external-edit SSE events.
   useEffect(() => {
     void fetchAll();
+    if (!isDesktop()) return;
+    const stopEditEvents = useEditStore.getState().connectEvents();
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const sessions = Object.values(useEditStore.getState().sessions);
+      const hasUnsaved = sessions.some(
+        (s) =>
+          s.status === "pending" ||
+          s.status === "syncing" ||
+          s.status === "conflict" ||
+          s.status === "error"
+      );
+      if (hasUnsaved) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      stopEditEvents();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
   }, [fetchAll]);
 
   // Ctrl+Shift+W returns the popout window back to the main workspace.
@@ -240,6 +269,33 @@ export function PopoutApp() {
       stopRdp();
     };
   }, [kind, panelId, scheduleRdpBoundsSync]);
+
+  // Occlude native xRDP HWND while dragging splitter or showing toast notice.
+  useEffect(() => {
+    if (kind !== "xrdp" || !panelId) return;
+    useRdpStore.getState().setPanelOcclusionReason(panelId, "splitDrag", draggingSplit);
+    return () => {
+      useRdpStore.getState().setPanelOcclusionReason(panelId, "splitDrag", false);
+    };
+  }, [draggingSplit, kind, panelId]);
+
+  useEffect(() => {
+    if (kind !== "xrdp" || !panelId) return;
+    useRdpStore.getState().setPanelOcclusionReason(panelId, "notice", notice !== null);
+    return () => {
+      useRdpStore.getState().setPanelOcclusionReason(panelId, "notice", false);
+    };
+  }, [kind, notice, panelId]);
+
+  // Refit terminal or resync RDP bounds when SFTP sidebar is toggled.
+  useEffect(() => {
+    if (!panelId) return;
+    if (kind === "ssh") {
+      requestAnimationFrame(() => terminalRegistry.fitAndSync(panelId));
+    } else if (kind === "xrdp") {
+      scheduleRdpBoundsSync();
+    }
+  }, [kind, panelId, sftpCollapsed, scheduleRdpBoundsSync]);
 
   // Resizable splitter drag handling.
   useEffect(() => {
@@ -372,6 +428,20 @@ export function PopoutApp() {
           )}
           <button
             type="button"
+            onClick={() => setSftpCollapsed((v) => !v)}
+            title={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
+            aria-label={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {sftpCollapsed ? (
+              <PanelRightOpen aria-hidden="true" className="h-3 w-3" />
+            ) : (
+              <PanelRightClose aria-hidden="true" className="h-3 w-3" />
+            )}
+            SFTP
+          </button>
+          <button
+            type="button"
             disabled={closing}
             onClick={handleReturnToMain}
             title="收回主視窗 (Ctrl+Shift+W)"
@@ -399,12 +469,30 @@ export function PopoutApp() {
                 }`}
               >
                 <WifiOff aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
+                <span className="min-w-0 flex-1 truncate">
                   {termMeta?.errorMessage ||
                     (termIsDetached
                       ? "連線暫時中斷，正在嘗試重連…"
                       : "SSH 連線已結束")}
                 </span>
+                {termIsDisconnected && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void terminalRegistry.startNewSession(
+                        panelId,
+                        hostId,
+                        hostName,
+                        hostAddress,
+                        true
+                      );
+                    }}
+                    className="flex shrink-0 items-center gap-1 rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                    重新連線
+                  </button>
+                )}
               </div>
             )}
 
@@ -437,37 +525,83 @@ export function PopoutApp() {
                 <span>正在同步遠端桌面視窗…</span>
               </div>
             )}
+            {(rdpState === "disconnected" || rdpState === "error") && (
+              <div className="flex max-w-md flex-col items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-center shadow-lg">
+                <WifiOff
+                  aria-hidden="true"
+                  className="h-6 w-6 text-[var(--status-error)]"
+                />
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">
+                    {rdpState === "error" ? "遠端桌面連線錯誤" : "遠端桌面已中斷"}
+                  </div>
+                  {rdpInfo?.error && (
+                    <div className="break-all text-xs text-[var(--text-muted)]">
+                      {rdpInfo.error}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={closing}
+                  onClick={handleReturnToMain}
+                  className="flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  <Minimize2 aria-hidden="true" className="h-3.5 w-3.5" />
+                  收回主視窗重連
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Draggable Splitter */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="調整 SFTP 面板寬度"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            setDraggingSplit(true);
-          }}
-          className="w-1.5 shrink-0 cursor-col-resize border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors hover:bg-[var(--accent)]/50"
-        />
+        {/* Draggable Splitter & Right SFTP Pane */}
+        {!sftpCollapsed && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="調整 SFTP 面板寬度"
+              aria-valuemin={MIN_SFTP_WIDTH}
+              aria-valuemax={MAX_SFTP_WIDTH}
+              aria-valuenow={sftpWidth}
+              tabIndex={0}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setDraggingSplit(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setSftpWidth((w) => Math.min(MAX_SFTP_WIDTH, w + 16));
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setSftpWidth((w) => Math.max(MIN_SFTP_WIDTH, w - 16));
+                }
+              }}
+              className="w-1.5 shrink-0 cursor-col-resize border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors hover:bg-[var(--accent)]/50 focus-visible:bg-[var(--accent)] focus-visible:outline-none"
+            />
 
-        {/* Right SFTP Pane */}
-        <div
-          style={{ width: sftpWidth }}
-          className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-surface)]"
-        >
-          <SftpPane
-            hostId={hostId}
-            terminalPanelId={kind === "ssh" ? panelId : undefined}
-            rdpPanelId={kind === "xrdp" ? panelId : undefined}
-            surfaceId={surfaceId}
-            mode="popout"
-            width={sftpWidth}
-            onNotice={handleNotice}
-          />
-        </div>
+            <div
+              style={{ width: sftpWidth }}
+              className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-surface)]"
+            >
+              <SftpPane
+                hostId={hostId}
+                terminalPanelId={kind === "ssh" ? panelId : undefined}
+                rdpPanelId={kind === "xrdp" ? panelId : undefined}
+                surfaceId={surfaceId}
+                mode="popout"
+                width={sftpWidth}
+                onNotice={handleNotice}
+              />
+            </div>
+          </>
+        )}
       </div>
+
+      <AuthChallengeModal />
+      {isDesktop() && <EditSyncToast sidebarCollapsed={sftpCollapsed} />}
 
       {/* Popout Notice Toast */}
       {notice && (

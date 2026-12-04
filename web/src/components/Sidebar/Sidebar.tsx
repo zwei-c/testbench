@@ -50,6 +50,7 @@ interface SidebarProps {
   onNewFolder: () => void;
   onEditFolder: (folder: Folder) => void;
   onOpenManage: () => void;
+  onHostDeleted?: (hostId: string) => void;
 }
 
 export function Sidebar({
@@ -65,9 +66,13 @@ export function Sidebar({
   onNewFolder,
   onEditFolder,
   onOpenManage,
+  onHostDeleted,
 }: SidebarProps) {
   const folders = useInventoryStore((s) => s.folders);
   const hosts = useInventoryStore((s) => s.hosts);
+  const inventoryLoading = useInventoryStore((s) => s.loading);
+  const inventoryError = useInventoryStore((s) => s.error);
+  const fetchAllInventory = useInventoryStore((s) => s.fetchAll);
   const deleteHost = useInventoryStore((s) => s.deleteHost);
   const editSessions = useEditStore((s) => s.sessions);
   const editorCmd = useEditStore((s) => s.editorCmd);
@@ -108,6 +113,7 @@ export function Sidebar({
         window.clearTimeout(toastTimerRef.current);
       }
       useRdpStore.getState().setOcclusionReason("menu", false);
+      useRdpStore.getState().setOcclusionReason("sidebarResize", false);
     };
   }, []);
 
@@ -122,6 +128,7 @@ export function Sidebar({
     const startX = e.clientX;
     const startWidth = currentWidth;
     setResizing(true);
+    useRdpStore.getState().setOcclusionReason("sidebarResize", true);
 
     function onMouseMove(ev: MouseEvent) {
       const delta = ev.clientX - startX;
@@ -130,6 +137,7 @@ export function Sidebar({
 
     function cleanup() {
       setResizing(false);
+      useRdpStore.getState().setOcclusionReason("sidebarResize", false);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", cleanup);
       resizeCleanupRef.current = null;
@@ -329,70 +337,95 @@ export function Sidebar({
         </button>
       </div>
 
-      {sidebarMode === "hosts" ? (
-        <>
-          {/* Search + Actions */}
-          <div className="space-y-2 border-b border-[var(--border-subtle)] p-2.5">
-            <div className="relative flex items-center">
-              <Search
-                aria-hidden="true"
-                className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]"
-              />
-              <input
-                type="text"
-                name="host-search"
-                aria-label="搜尋主機"
-                autoComplete="off"
-                spellCheck={false}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜尋名稱 / IP / tag…"
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-1.5 pr-7 pl-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery("")}
-                  aria-label="清除搜尋"
-                  className="absolute right-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X aria-hidden="true" className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5">
+      <div
+        className={
+          sidebarMode === "hosts" ? "flex min-h-0 flex-1 flex-col" : "hidden"
+        }
+      >
+        {/* Search + Actions */}
+        <div className="space-y-2 border-b border-[var(--border-subtle)] p-2.5">
+          <div className="relative flex items-center">
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]"
+            />
+            <input
+              type="text"
+              name="host-search"
+              aria-label="搜尋主機"
+              autoComplete="off"
+              spellCheck={false}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜尋名稱 / IP / tag…"
+              className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-1.5 pr-7 pl-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+            />
+            {query && (
               <button
                 type="button"
-                onClick={onNewHost}
-                className="flex flex-1 items-center justify-center gap-1 rounded bg-[var(--accent)] px-2 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                onClick={() => setQuery("")}
+                aria-label="清除搜尋"
+                className="absolute right-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-                新增主機
+                <X aria-hidden="true" className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={onNewFolder}
-                title="新增資料夾"
-                aria-label="新增資料夾"
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onOpenManage}
-                title="憑證與備份管理"
-                className="flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <Settings2 aria-hidden="true" className="h-3.5 w-3.5" />
-                管理
-              </button>
-            </div>
+            )}
           </div>
 
-          {/* Host Tree */}
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onNewHost}
+              className="flex flex-1 items-center justify-center gap-1 rounded bg-[var(--accent)] px-2 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+              新增主機
+            </button>
+            <button
+              type="button"
+              onClick={onNewFolder}
+              title="新增資料夾"
+              aria-label="新增資料夾"
+              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenManage}
+              title="憑證與備份管理"
+              className="flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Settings2 aria-hidden="true" className="h-3.5 w-3.5" />
+              管理
+            </button>
+          </div>
+        </div>
+
+        {/* Host Tree */}
+        <div className="flex-1 overflow-y-auto">
+          {inventoryError ? (
+            <div className="m-3 space-y-2 rounded border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 p-3 text-xs text-[var(--text-primary)]">
+              <div className="font-medium text-[var(--status-error)]">
+                無法載入主機清單
+              </div>
+              <div className="break-all text-[11px] text-[var(--text-muted)]">
+                {inventoryError}
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchAllInventory()}
+                className="rounded bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                重新載入
+              </button>
+            </div>
+          ) : inventoryLoading && hosts.length === 0 && folders.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--text-muted)]">
+              <div className="h-4 w-4 animate-spin motion-reduce:animate-none rounded-full border-2 border-[var(--accent)] border-t-transparent" />
+              <span>載入主機清單中…</span>
+            </div>
+          ) : (
             <HostTree
               folders={folders}
               hosts={hosts}
@@ -404,9 +437,11 @@ export function Sidebar({
               onOpenContextMenu={(host, x, y) => setCtxMenu({ host, x, y })}
               onError={(title, detail) => showToast("error", title, detail)}
             />
-          </div>
-        </>
-      ) : (
+          )}
+        </div>
+      </div>
+
+      {sidebarMode === "sftp" && (
         <SftpPane
           surfaceId="sidebar"
           mode="sidebar"
@@ -637,7 +672,8 @@ export function Sidebar({
           )}
           <div className="flex items-center justify-between gap-1">
             <span className="truncate" title={runtimeCfg.dataDir}>
-              {runtimeCfg.isPortable ? "Portable 模式" : "Desktop 模式"}
+              {runtimeCfg.isPortable ? "Portable" : "Desktop"}
+              {runtimeCfg.version ? ` · v${runtimeCfg.version}` : ""}
             </span>
             <div className="flex shrink-0 items-center gap-1">
               <button
@@ -707,6 +743,8 @@ export function Sidebar({
           if (!pendingDeleteHost) return;
           const target = pendingDeleteHost;
           await deleteHost(target.id);
+          useSftpStore.getState().clearHostState(target.id);
+          onHostDeleted?.(target.id);
           showToast("info", `已刪除主機 ${target.name}`);
         }}
       />
@@ -716,8 +754,8 @@ export function Sidebar({
         role="separator"
         aria-orientation="vertical"
         aria-label="調整側邊欄寬度"
-        aria-valuemin={220}
-        aria-valuemax={720}
+        aria-valuemin={260}
+        aria-valuemax={560}
         aria-valuenow={currentWidth}
         tabIndex={0}
         onMouseDown={startResize}

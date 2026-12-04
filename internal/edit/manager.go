@@ -656,6 +656,28 @@ func (m *Manager) CloseHost(hostID string) {
 	}
 }
 
+// CloseAllSessions stops all active watchers and removes their temporary directories
+// without permanently closing the Manager, so external editing remains usable afterward.
+func (m *Manager) CloseAllSessions() {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	snaps := make([]SessionInfo, 0, len(m.sessions))
+	for _, sess := range m.sessions {
+		list = append(list, sess)
+		snaps = append(snaps, sess.snapshot())
+	}
+	m.sessions = make(map[string]*session)
+	m.byKey = make(map[string]string)
+	m.mu.Unlock()
+
+	for i, sess := range list {
+		sess.cancel()
+		<-sess.done
+		_ = os.RemoveAll(sess.sessionDir)
+		m.emit("closed", snaps[i])
+	}
+}
+
 // CloseAll stops all watchers and removes all temporary edit directories.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()

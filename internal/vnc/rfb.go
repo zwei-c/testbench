@@ -335,7 +335,7 @@ func performVeNCrypt(ctx context.Context, conn net.Conn, opts HandshakeOptions, 
 		}
 	}
 
-	chosen := pickVeNCryptSubtype(subtypes, opts.Username != "")
+	chosen := pickVeNCryptSubtype(subtypes, opts.Username != "", opts.Tunneled)
 	if chosen == 0 {
 		if hasClassicFallback {
 			return nil, "", errRetryWithoutVeNCrypt
@@ -397,16 +397,17 @@ func performVeNCrypt(ctx context.Context, conn net.Conn, opts HandshakeOptions, 
 	return nil, "", fmt.Errorf("未處理的 VeNCrypt 子類型 (%d)", chosen)
 }
 
-func pickVeNCryptSubtype(subtypes []uint32, hasUsername bool) uint32 {
+func pickVeNCryptSubtype(subtypes []uint32, hasUsername bool, tunneled bool) uint32 {
+	var order []uint32
 	if hasUsername {
-		for _, candidate := range []uint32{veNCryptX509Plain, veNCryptX509Vnc, veNCryptX509None, veNCryptPlain} {
-			if slices.Contains(subtypes, candidate) {
-				return candidate
-			}
-		}
-		return 0
+		order = []uint32{veNCryptX509Plain, veNCryptX509Vnc, veNCryptX509None}
+	} else {
+		order = []uint32{veNCryptX509Vnc, veNCryptX509None, veNCryptX509Plain}
 	}
-	for _, candidate := range []uint32{veNCryptX509Vnc, veNCryptX509None, veNCryptX509Plain, veNCryptPlain} {
+	if tunneled {
+		order = append(order, veNCryptPlain)
+	}
+	for _, candidate := range order {
 		if slices.Contains(subtypes, candidate) {
 			return candidate
 		}

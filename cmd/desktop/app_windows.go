@@ -53,21 +53,21 @@ type DesktopApp struct {
 	version    string
 }
 
-func newDesktopApp(core *app.Core, cfg config.DesktopConfig, apiBaseURL, token, version string) *DesktopApp {
+func newDesktopApp(cfg config.DesktopConfig, version string) *DesktopApp {
 	return &DesktopApp{
-		core:       core,
-		cfg:        cfg,
-		apiBaseURL: apiBaseURL,
-		token:      token,
-		version:    version,
+		cfg:     cfg,
+		version: version,
 	}
 }
 
 var errDesktopNotReady = errors.New("desktop runtime is not ready")
 
-func (a *DesktopApp) setContext(ctx context.Context) {
+func (a *DesktopApp) setRuntime(ctx context.Context, core *app.Core, apiBaseURL, token string) {
 	a.mu.Lock()
 	a.ctx = ctx
+	a.core = core
+	a.apiBaseURL = apiBaseURL
+	a.token = token
 	a.mu.Unlock()
 }
 
@@ -81,21 +81,37 @@ func (a *DesktopApp) context() (context.Context, bool) {
 	return ctx, true
 }
 
+func (a *DesktopApp) runtimeCore() (context.Context, *app.Core, bool) {
+	a.mu.RLock()
+	ctx := a.ctx
+	core := a.core
+	a.mu.RUnlock()
+	if ctx == nil || core == nil {
+		return nil, nil, false
+	}
+	return ctx, core, true
+}
+
 // GetRuntimeConfig returns loopback server settings for frontend API/WS requests.
 func (a *DesktopApp) GetRuntimeConfig() RuntimeConfig {
+	a.mu.RLock()
+	apiBaseURL := a.apiBaseURL
+	token := a.token
+	version := a.version
+	a.mu.RUnlock()
 	return RuntimeConfig{
 		IsDesktop:  true,
-		APIBaseURL: a.apiBaseURL,
-		Token:      a.token,
+		APIBaseURL: apiBaseURL,
+		Token:      token,
 		DataDir:    a.cfg.DataDir,
 		IsPortable: a.cfg.IsPortable,
-		Version:    a.version,
+		Version:    version,
 	}
 }
 
 // SaveSFTPFile prompts with Windows SaveFileDialog and streams the remote file to disk.
 func (a *DesktopApp) SaveSFTPFile(hostID, remotePath, defaultName string) (SaveResult, error) {
-	ctx, ok := a.context()
+	ctx, core, ok := a.runtimeCore()
 	if !ok {
 		return SaveResult{}, errDesktopNotReady
 	}
@@ -114,7 +130,7 @@ func (a *DesktopApp) SaveSFTPFile(hostID, remotePath, defaultName string) (SaveR
 		return SaveResult{Canceled: true}, nil
 	}
 
-	dl, err := a.core.SFTPMgr.OpenDownload(ctx, hostID, remotePath)
+	dl, err := core.SFTPMgr.OpenDownload(ctx, hostID, remotePath)
 	if err != nil {
 		return SaveResult{}, err
 	}
@@ -149,7 +165,7 @@ func (a *DesktopApp) SaveSFTPFile(hostID, remotePath, defaultName string) (SaveR
 
 // SaveSFTPDirectoryZip prompts with Windows SaveFileDialog and streams a directory archive as .zip.
 func (a *DesktopApp) SaveSFTPDirectoryZip(hostID, remotePath, defaultZipName string) (SaveResult, error) {
-	ctx, ok := a.context()
+	ctx, core, ok := a.runtimeCore()
 	if !ok {
 		return SaveResult{}, errDesktopNotReady
 	}
@@ -171,7 +187,7 @@ func (a *DesktopApp) SaveSFTPDirectoryZip(hostID, remotePath, defaultZipName str
 		return SaveResult{Canceled: true}, nil
 	}
 
-	arc, err := a.core.SFTPMgr.OpenZipDirectory(ctx, hostID, remotePath)
+	arc, err := core.SFTPMgr.OpenZipDirectory(ctx, hostID, remotePath)
 	if err != nil {
 		return SaveResult{}, err
 	}
@@ -212,7 +228,14 @@ func (a *DesktopApp) OpenDataDir() error {
 	if err := os.MkdirAll(a.cfg.DataDir, 0o755); err != nil {
 		return fmt.Errorf("ensure data directory: %w", err)
 	}
-	return exec.Command("explorer.exe", a.cfg.DataDir).Start()
+	cmd := exec.Command("explorer.exe", a.cfg.DataDir)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 // ReadClipboardText provides a native clipboard read fallback for WebView2 paste actions.
@@ -249,7 +272,12 @@ func (a *DesktopApp) SaveBackupFile(defaultName, content string) (SaveResult, er
 	}
 
 	data := []byte(content)
-	if err := os.WriteFile(targetPath, data, 0o600); err != nil {
+	outFile, err := os.CreateTemp(filepath.Dir(targetPath), ".testbench-backup-*")
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("create temp backup file: %w", err)
+	}
+	_, writeErr := outFile.Write(data)
+	if err := finalizeTempDownload(outFile, targetPath, writeErr); err != nil {
 		return SaveResult{}, fmt.Errorf("write backup file: %w", err)
 	}
 	return SaveResult{
@@ -317,10 +345,9 @@ func (a *DesktopApp) PickExternalEditor() (string, error) {
 		return "", errDesktopNotReady
 	}
 	selectedPath, err := wailsrt.OpenFileDialog(ctx, wailsrt.OpenDialogOptions{
-		Title: "選擇外部編輯器執行檔",
+		Title: "選擇外部編輯器執行檔（僅支援 .exe）",
 		Filters: []wailsrt.FileFilter{
-			{DisplayName: "執行檔 (*.exe;*.cmd;*.bat)", Pattern: "*.exe;*.cmd;*.bat"},
-			{DisplayName: "所有檔案 (*.*)", Pattern: "*.*"},
+			{DisplayName: "Windows 執行檔 (*.exe)", Pattern: "*.exe"},
 		},
 	})
 	if err != nil {

@@ -11,6 +11,7 @@ export function SearchBar({ panelId, onClose }: SearchBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [found, setFound] = useState<boolean | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -22,9 +23,10 @@ export function SearchBar({ panelId, onClose }: SearchBarProps) {
 
   useEffect(() => {
     if (query) {
-      terminalRegistry.searchNext(panelId, query, caseSensitive);
+      setFound(terminalRegistry.searchNext(panelId, query, caseSensitive));
     } else {
       terminalRegistry.clearSearch(panelId);
+      setFound(null);
     }
   }, [panelId, query, caseSensitive]);
 
@@ -33,12 +35,12 @@ export function SearchBar({ panelId, onClose }: SearchBarProps) {
       e.preventDefault();
       onClose();
       terminalRegistry.focus(panelId);
-    } else if (e.key === "Enter") {
+    } else if (e.key === "Enter" && query) {
       e.preventDefault();
       if (e.shiftKey) {
-        terminalRegistry.searchPrevious(panelId, query, caseSensitive);
+        setFound(terminalRegistry.searchPrevious(panelId, query, caseSensitive));
       } else {
-        terminalRegistry.searchNext(panelId, query, caseSensitive);
+        setFound(terminalRegistry.searchNext(panelId, query, caseSensitive));
       }
     }
   }
@@ -62,6 +64,15 @@ export function SearchBar({ panelId, onClose }: SearchBarProps) {
         placeholder="搜尋終端輸出…"
         className="w-44 rounded bg-transparent px-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
       />
+      {query && found === false && (
+        <span
+          role="status"
+          aria-live="polite"
+          className="px-1 text-[11px] text-[var(--status-error)]"
+        >
+          無符合
+        </span>
+      )}
       <button
         type="button"
         onClick={() => setCaseSensitive((v) => !v)}
@@ -78,23 +89,25 @@ export function SearchBar({ panelId, onClose }: SearchBarProps) {
       </button>
       <button
         type="button"
+        disabled={!query}
         onClick={() =>
-          terminalRegistry.searchPrevious(panelId, query, caseSensitive)
+          setFound(terminalRegistry.searchPrevious(panelId, query, caseSensitive))
         }
         title="上一個 (Shift+Enter)"
         aria-label="上一個符合項目"
-        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
       >
         <ArrowUp aria-hidden="true" className="h-3.5 w-3.5" />
       </button>
       <button
         type="button"
+        disabled={!query}
         onClick={() =>
-          terminalRegistry.searchNext(panelId, query, caseSensitive)
+          setFound(terminalRegistry.searchNext(panelId, query, caseSensitive))
         }
         title="下一個 (Enter)"
         aria-label="下一個符合項目"
-        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
       >
         <ArrowDown aria-hidden="true" className="h-3.5 w-3.5" />
       </button>

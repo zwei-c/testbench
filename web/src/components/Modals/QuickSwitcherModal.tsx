@@ -20,6 +20,7 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
+import { hostSupportsSftp } from "../../utils/sftpHelpers";
 
 interface QuickSwitcherModalProps {
   open: boolean;
@@ -209,9 +210,9 @@ export function QuickSwitcherModal({
         kind: "action",
         id: "act:new-host",
         title: "新增主機",
-        subtitle: "建立新的 SSH 或 RDP 連線主機",
+        subtitle: "建立新的 SSH、RDP 或 VNC 連線主機",
         icon: "host",
-        searchText: "new host add 新增主機 建立連線",
+        searchText: "new host add 新增主機 建立連線 ssh rdp vnc",
         run: onNewHost,
       },
       {
@@ -227,7 +228,7 @@ export function QuickSwitcherModal({
         kind: "action",
         id: "act:manage",
         title: "憑證與備份管理",
-        subtitle: "管理 SSH/RDP 憑證、資料夾與匯出匯入備份",
+        subtitle: "管理 SSH/RDP/VNC 憑證、資料夾與匯出匯入備份",
         icon: "manage",
         searchText: "credentials backup manage 憑證 備份 管理",
         run: onOpenManage,
@@ -297,13 +298,7 @@ export function QuickSwitcherModal({
       return;
     }
     if (item.kind === "host") {
-      if (
-        secondary &&
-        (item.protocol === "ssh" ||
-          (item.protocol === "vnc" &&
-            Boolean(item.host.username && item.host.credential_id) &&
-            !item.host.disable_sftp))
-      ) {
+      if (secondary && hostSupportsSftp(item.host)) {
         onOpenSftp(item.host);
         return;
       }
@@ -449,10 +444,7 @@ export function QuickSwitcherModal({
                       </span>
                     )}
                     {item.kind === "host" &&
-                      (item.protocol === "ssh" ||
-                        (item.protocol === "vnc" &&
-                          Boolean(item.host.username && item.host.credential_id) &&
-                          !item.host.disable_sftp)) &&
+                      hostSupportsSftp(item.host) &&
                       active && (
                         <span className="flex items-center gap-1 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5">
                           <FolderOpen aria-hidden="true" className="h-3 w-3" />

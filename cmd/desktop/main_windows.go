@@ -15,7 +15,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -31,11 +33,11 @@ import (
 	"testbench/internal/edit"
 	"testbench/internal/popout"
 	"testbench/internal/server"
+	"testbench/internal/version"
 	"testbench/web"
 )
 
 const (
-	appVersion     = "0.3.0"
 	maxLogFileSize = 5 * 1024 * 1024
 )
 
@@ -52,89 +54,65 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger, closeLog := setupDesktopLogger(cfg.LogFile)
-	defer closeLog()
-
-	sessionToken, err := generateRandomToken(32)
-	if err != nil {
-		logger.Error("generate loopback session token failed", "err", err)
-		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法建立安全權杖：%v", err), cfg.LogFile)
-		os.Exit(1)
-	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		logger.Error("listen loopback failed", "err", err)
-		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法啟動本機連接埠：%v", err), cfg.LogFile)
-		os.Exit(1)
-	}
-	apiBaseURL := "http://" + ln.Addr().String()
-
 	distFS, err := fs.Sub(web.DistFS, "dist")
 	if err != nil {
-		_ = ln.Close()
-		logger.Error("embed web/dist missing", "err", err)
 		showFatalError("Testbench 啟動失敗", fmt.Sprintf("找不到內嵌前端資源：%v", err), cfg.LogFile)
 		os.Exit(1)
 	}
 
-	core, err := app.NewCore(context.Background(), app.CoreConfig{
-		DBPath:       cfg.DBPath,
-		KeyFile:      cfg.KeyFile,
-		MasterKeyHex: cfg.MasterKeyHex,
-		TempDir:      filepath.Join(cfg.DataDir, "tmp"),
-		DetachTTL:    cfg.DetachTTL,
-		SFTPIdleTTL:  cfg.SFTPIdleTTL,
-		ServerOptions: server.Options{
-			AuthToken: sessionToken,
-			AllowedOrigins: []string{
-				"http://wails.localhost",
-				"https://wails.localhost",
-				"wails://wails.localhost",
-				apiBaseURL,
-			},
-			ExtraWSOriginPatterns: []string{
-				"wails.localhost",
-				"wails.localhost:*",
-			},
-			StaticFS: distFS,
-		},
-	}, logger)
-	if err != nil {
-		_ = ln.Close()
-		logger.Error("init core failed", "err", err)
-		showFatalError("Testbench 啟動失敗", fmt.Sprintf("初始化資料庫或核心服務失敗：%v", err), cfg.LogFile)
-		os.Exit(1)
+	desktopApp := newDesktopApp(cfg, version.Version)
+
+	var (
+		stateMu          sync.Mutex
+		logger           *slog.Logger
+		closeLog         = func() {}
+		closeCrash       = func() {}
+		core             *app.Core
+		popoutMgr        *popout.Manager
+		httpServer       *http.Server
+		cancelServerBase context.CancelFunc
+		shutdownOnce     sync.Once
+	)
+
+	shutdownRuntime := func() {
+		shutdownOnce.Do(func() {
+			stateMu.Lock()
+			l := logger
+			pm := popoutMgr
+			cs := cancelServerBase
+			hs := httpServer
+			c := core
+			cl := closeLog
+			cc := closeCrash
+			stateMu.Unlock()
+
+			if l != nil {
+				l.Info("shutting down testbench desktop")
+			}
+			if pm != nil {
+				pm.CloseAll()
+			}
+			if cs != nil {
+				cs()
+			}
+			if hs != nil {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := hs.Shutdown(shutdownCtx); err != nil {
+					if l != nil {
+						l.Warn("graceful loopback shutdown failed", "err", err)
+					}
+					_ = hs.Close()
+				}
+			}
+			if c != nil {
+				c.Close()
+			}
+			cl()
+			cc()
+		})
 	}
-
-	popoutMgr := popout.NewManager(core.EmbedRDPMgr, popout.RuntimeInjectConfig{
-		APIBaseURL: apiBaseURL,
-		Token:      sessionToken,
-		DataDir:    cfg.DataDir,
-		IsPortable: cfg.IsPortable,
-		Version:    appVersion,
-		WebViewDir: cfg.WebViewDir,
-	}, logger)
-	core.Server.SetPopoutManager(popoutMgr)
-
-	serverBaseCtx, cancelServerBase := context.WithCancel(context.Background())
-	defer cancelServerBase()
-	httpServer := &http.Server{
-		Handler:           core.Server.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext: func(net.Listener) context.Context {
-			return serverBaseCtx
-		},
-	}
-
-	go func() {
-		logger.Info("desktop loopback server listening", "addr", apiBaseURL, "data_dir", cfg.DataDir, "portable", cfg.IsPortable)
-		if serveErr := httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			logger.Error("desktop loopback server error", "err", serveErr)
-		}
-	}()
-
-	desktopApp := newDesktopApp(core, cfg, apiBaseURL, sessionToken, appVersion)
+	defer shutdownRuntime()
 
 	runErr := wails.Run(&options.App{
 		Title:            "Testbench",
@@ -163,14 +141,106 @@ func main() {
 			WebviewUserDataPath:  cfg.WebViewDir,
 		},
 		OnStartup: func(ctx context.Context) {
-			desktopApp.setContext(ctx)
+			l, cl := setupDesktopLogger(cfg.LogFile)
+			slog.SetDefault(l)
+			cc := setupCrashOutput(cfg.DataDir)
+
+			stateMu.Lock()
+			logger = l
+			closeLog = cl
+			closeCrash = cc
+			stateMu.Unlock()
+
+			failStartup := func(msg string, err error) {
+				l.Error(msg, "err", err)
+				showFatalError("Testbench 啟動失敗", fmt.Sprintf("%s：%v", msg, err), cfg.LogFile)
+				shutdownRuntime()
+				os.Exit(1)
+			}
+
+			sessionToken, err := generateRandomToken(32)
+			if err != nil {
+				failStartup("無法建立安全權杖", err)
+			}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				failStartup("無法啟動本機連接埠", err)
+			}
+			apiBaseURL := "http://" + ln.Addr().String()
+
+			c, err := app.NewCore(context.Background(), app.CoreConfig{
+				DBPath:       cfg.DBPath,
+				KeyFile:      cfg.KeyFile,
+				MasterKeyHex: cfg.MasterKeyHex,
+				TempDir:      filepath.Join(cfg.DataDir, "tmp"),
+				DetachTTL:    cfg.DetachTTL,
+				SFTPIdleTTL:  cfg.SFTPIdleTTL,
+				ServerOptions: server.Options{
+					AuthToken: sessionToken,
+					AllowedOrigins: []string{
+						"http://wails.localhost",
+						"https://wails.localhost",
+						"wails://wails.localhost",
+						apiBaseURL,
+					},
+					ExtraWSOriginPatterns: []string{
+						"wails.localhost",
+						"wails.localhost:*",
+					},
+					StaticFS: distFS,
+				},
+			}, l)
+			if err != nil {
+				_ = ln.Close()
+				failStartup("初始化資料庫或核心服務失敗", err)
+			}
+
+			pm := popout.NewManager(c.EmbedRDPMgr, popout.RuntimeInjectConfig{
+				APIBaseURL: apiBaseURL,
+				Token:      sessionToken,
+				DataDir:    cfg.DataDir,
+				IsPortable: cfg.IsPortable,
+				Version:    version.Version,
+				WebViewDir: cfg.WebViewDir,
+			}, l)
+			c.Server.SetPopoutManager(pm)
+
+			serverBaseCtx, cancelBase := context.WithCancel(context.Background())
+			hs := &http.Server{
+				Handler:           c.Server.Handler(),
+				ReadHeaderTimeout: 10 * time.Second,
+				BaseContext: func(net.Listener) context.Context {
+					return serverBaseCtx
+				},
+			}
+
+			stateMu.Lock()
+			core = c
+			popoutMgr = pm
+			httpServer = hs
+			cancelServerBase = cancelBase
+			stateMu.Unlock()
+
+			desktopApp.setRuntime(ctx, c, apiBaseURL, sessionToken)
+
+			go func() {
+				l.Info("desktop loopback server listening", "addr", apiBaseURL, "data_dir", cfg.DataDir, "portable", cfg.IsPortable, "version", version.Version)
+				if serveErr := hs.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+					l.Error("desktop loopback server error", "err", serveErr)
+				}
+			}()
 		},
 		OnBeforeClose: func(ctx context.Context) bool {
-			if core.EditMgr == nil {
+			stateMu.Lock()
+			c := core
+			l := logger
+			stateMu.Unlock()
+			if c == nil || c.EditMgr == nil {
 				return false
 			}
 			var unsavedCount int
-			for _, s := range core.EditMgr.List() {
+			for _, s := range c.EditMgr.List() {
 				switch s.Status {
 				case edit.StatusPending, edit.StatusSyncing, edit.StatusConflict, edit.StatusError:
 					unsavedCount++
@@ -186,34 +256,51 @@ func main() {
 				DefaultButton: "No",
 			})
 			if dialogErr != nil {
-				logger.Warn("confirm before close dialog failed", "err", dialogErr)
+				if l != nil {
+					l.Warn("confirm before close dialog failed", "err", dialogErr)
+				}
 				return true
 			}
 			return res != "Yes"
 		},
 		OnShutdown: func(_ context.Context) {
-			logger.Info("shutting down testbench desktop")
-			popoutMgr.CloseAll()
-			cancelServerBase()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := httpServer.Shutdown(shutdownCtx); err != nil {
-				logger.Warn("graceful loopback shutdown failed", "err", err)
-				_ = httpServer.Close()
-			}
-			core.Close()
+			shutdownRuntime()
 		},
 		Bind: []interface{}{
 			desktopApp,
 		},
 	})
 	if runErr != nil {
-		logger.Error("wails runtime error", "err", runErr)
-		cancelServerBase()
-		_ = httpServer.Close()
-		core.Close()
+		stateMu.Lock()
+		l := logger
+		stateMu.Unlock()
+		if l != nil {
+			l.Error("wails runtime error", "err", runErr)
+		}
+		shutdownRuntime()
 		showFatalError("Testbench 視窗啟動失敗", fmt.Sprintf("無法啟動 WebView2 視窗（請確認系統已安裝 Microsoft Edge WebView2 Runtime）：\n%v", runErr), cfg.LogFile)
 		os.Exit(1)
+	}
+}
+
+func setupCrashOutput(dataDir string) func() {
+	if dataDir == "" {
+		return func() {}
+	}
+	crashPath := filepath.Join(dataDir, "logs", "crash.log")
+	if err := os.MkdirAll(filepath.Dir(crashPath), 0o755); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
+		_ = f.Close()
+		return func() {}
+	}
+	return func() {
+		_ = f.Close()
 	}
 }
 

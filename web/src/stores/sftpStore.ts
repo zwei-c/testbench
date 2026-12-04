@@ -119,6 +119,7 @@ interface SFTPStoreState {
   registerSurface: (surfaceId: string) => void;
   unregisterSurface: (surfaceId: string) => void;
   disconnectHost: (hostId: string) => Promise<void>;
+  clearHostState: (hostId: string) => void;
 }
 
 const listRequestSeqByHost = new Map<string, number>();
@@ -471,7 +472,12 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     set((s) => {
       const kept: UploadTask[] = [];
       for (const u of s.uploads) {
-        if (u.status === "queued" || u.status === "uploading" || u.status === "conflict") {
+        if (
+          u.status === "queued" ||
+          u.status === "uploading" ||
+          u.status === "conflict" ||
+          u.status === "error"
+        ) {
           kept.push(u);
         } else {
           pendingFiles.delete(u.id);
@@ -538,6 +544,18 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       }
     }
   },
+
+  clearHostState: (hostId) =>
+    set((s) => {
+      const nextViews = { ...s.viewsByHost };
+      delete nextViews[hostId];
+      const nextActive = s.activeHostId === hostId ? null : s.activeHostId;
+      return {
+        activeHostId: nextActive,
+        viewsByHost: nextViews,
+        ...projectActiveView(nextActive, nextViews),
+      };
+    }),
 }));
 
 function updateTask(taskId: string, patch: Partial<UploadTask>) {

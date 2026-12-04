@@ -325,7 +325,7 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 			s.vncMgr.CloseAll()
 		}
 		if s.editMgr != nil {
-			s.editMgr.CloseAll()
+			s.editMgr.CloseAllSessions()
 		}
 		if s.sftpMgr != nil {
 			s.sftpMgr.InvalidateAll()

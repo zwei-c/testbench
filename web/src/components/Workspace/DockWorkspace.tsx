@@ -1,11 +1,13 @@
-import { useEffect, useRef } from "react";
+import { Suspense, lazy, useEffect, useRef } from "react";
 import {
   DockviewReact,
   type DockviewApi,
   type DockviewReadyEvent,
   type IDockviewPanelHeaderProps,
+  type IDockviewPanelProps,
 } from "dockview-react";
 import { Monitor, Plus, ScreenShare, Terminal, X } from "lucide-react";
+import { ErrorBoundary } from "../ErrorBoundary";
 import {
   loadPersistedPanels,
   useTerminalStore,
@@ -20,7 +22,11 @@ import {
   TerminalPanel,
   type TerminalPanelParams,
 } from "./TerminalPanel";
-import { VncPanel, type VncPanelParams } from "./VncPanel";
+import type { VncPanelParams } from "./VncPanel";
+
+const LazyVncPanel = lazy(() =>
+  import("./VncPanel").then((m) => ({ default: m.VncPanel }))
+);
 
 function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelParams>) {
   const meta = useTerminalStore((s) => s.panels[params.panelId]);
@@ -178,10 +184,42 @@ function VncTab({ api, params }: IDockviewPanelHeaderProps<VncPanelParams>) {
   );
 }
 
+function SafeTerminalPanel(props: IDockviewPanelProps<TerminalPanelParams>) {
+  return (
+    <ErrorBoundary compact title="SSH 終端面板發生錯誤">
+      <TerminalPanel {...props} />
+    </ErrorBoundary>
+  );
+}
+
+function SafeRdpPanel(props: IDockviewPanelProps<RdpPanelParams>) {
+  return (
+    <ErrorBoundary compact title="RDP 面板發生錯誤">
+      <RdpPanel {...props} />
+    </ErrorBoundary>
+  );
+}
+
+function SafeVncPanel(props: IDockviewPanelProps<VncPanelParams>) {
+  return (
+    <ErrorBoundary compact title="VNC 面板發生錯誤">
+      <Suspense
+        fallback={
+          <div className="flex h-full w-full items-center justify-center bg-[var(--bg-terminal)] text-xs text-[var(--text-muted)]">
+            載入 VNC 模組中…
+          </div>
+        }
+      >
+        <LazyVncPanel {...props} />
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
 const COMPONENTS = {
-  terminal: TerminalPanel,
-  rdp: RdpPanel,
-  vnc: VncPanel,
+  terminal: SafeTerminalPanel,
+  rdp: SafeRdpPanel,
+  vnc: SafeVncPanel,
 };
 
 const TAB_COMPONENTS = {

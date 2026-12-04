@@ -3,6 +3,8 @@ package ssh
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -413,7 +415,8 @@ func (m *SFTPManager) acquireClient(ctx context.Context, hostID string) (*pooled
 				errors.Is(err, io.ErrUnexpectedEOF) ||
 				strings.Contains(lowMsg, "eof")
 			var openErr *ssh.OpenChannelError
-			isUnsupported := errors.As(err, &openErr) ||
+			isTransientOpenErr := errors.As(err, &openErr) && openErr.Reason == ssh.ResourceShortage
+			isUnsupported := (errors.As(err, &openErr) && !isTransientOpenErr) ||
 				strings.Contains(lowMsg, "subsystem request failed") ||
 				(isEOF && isSSHHandleAlive(handle))
 
@@ -859,6 +862,42 @@ func (m *SFTPManager) UploadStream(
 	existedBefore := statErr == nil
 	if existedBefore && !overwrite {
 		return SFTPUploadResult{}, fmt.Errorf("%w: %s already exists", ErrSFTPConflict, dstPath)
+	}
+
+	// When overwriting an existing file, stream into a sibling temp file first and
+	// atomically swap it into place so a mid-transfer failure does not corrupt the original.
+	if overwrite && existedBefore {
+		var randBuf [8]byte
+		_, _ = rand.Read(randBuf[:])
+		tmpPath := path.Join(cleanDir, ".testbench-upload-"+hex.EncodeToString(randBuf[:]))
+		if tmpFile, tmpErr := entry.client.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL); tmpErr == nil {
+			buf := make([]byte, sftpCopyBufferSize)
+			written, copyErr := io.CopyBuffer(tmpFile, &ctxReader{ctx: ctx, r: r}, buf)
+			closeErr := tmpFile.Close()
+			if copyErr != nil || closeErr != nil {
+				_ = entry.client.Remove(tmpPath)
+				if copyErr != nil {
+					opErr = copyErr
+					return SFTPUploadResult{}, copyErr
+				}
+				opErr = closeErr
+				return SFTPUploadResult{}, closeErr
+			}
+			if renErr := entry.client.PosixRename(tmpPath, dstPath); renErr != nil {
+				// Fallback for SFTP servers without posix-rename@openssh.com extension.
+				_ = entry.client.Remove(dstPath)
+				if fallbackErr := entry.client.Rename(tmpPath, dstPath); fallbackErr != nil {
+					_ = entry.client.Remove(tmpPath)
+					opErr = fallbackErr
+					return SFTPUploadResult{}, fallbackErr
+				}
+			}
+			return SFTPUploadResult{
+				Name: filename,
+				Path: dstPath,
+				Size: written,
+			}, nil
+		}
 	}
 
 	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL

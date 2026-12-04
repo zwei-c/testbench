@@ -344,6 +344,21 @@ func (m *SessionManager) CloseAll() {
 	for _, ts := range list {
 		ts.Close("server shutting down")
 	}
+
+	if len(list) == 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		for _, ts := range list {
+			ts.wg.Wait()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 func (ts *TerminalSession) startLoops(stdout, stderr io.Reader) {

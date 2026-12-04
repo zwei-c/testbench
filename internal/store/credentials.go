@@ -176,10 +176,12 @@ func (s *Store) UpdateCredential(ctx context.Context, id string, rec CredentialR
 	if rec.AuthType != AuthPassword {
 		var used int
 		err := tx.QueryRowContext(ctx, `
-			SELECT 1 FROM ssh_hosts WHERE credential_id = ? AND protocol = ? LIMIT 1
-		`, id, string(ProtocolRDP)).Scan(&used)
+			SELECT 1 FROM ssh_hosts
+			WHERE (credential_id = ? AND protocol = ?) OR vnc_credential_id = ?
+			LIMIT 1
+		`, id, string(ProtocolRDP), id).Scan(&used)
 		if err == nil {
-			return Credential{}, fmt.Errorf("%w: credential is referenced by an RDP host and must remain password auth_type", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: credential is referenced by an RDP or VNC host and must remain password auth_type", ErrInvalid)
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Credential{}, err

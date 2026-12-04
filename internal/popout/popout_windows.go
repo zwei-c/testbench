@@ -4,8 +4,10 @@ package popout
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -144,16 +146,17 @@ var (
 )
 
 type popoutWindow struct {
-	backend     *windowsBackend
-	embedRdpMgr *rdp.EmbedManager
-	logger      *slog.Logger
-	req         OpenRequest
-	hwnd        uintptr
-	chromium    *edge.Chromium
-	onClosed    func()
-	closeOnce   sync.Once
-	closing     atomic.Bool
-	doneCh      chan struct{}
+	backend         *windowsBackend
+	embedRdpMgr     *rdp.EmbedManager
+	logger          *slog.Logger
+	req             OpenRequest
+	hwnd            atomic.Uintptr
+	chromium        *edge.Chromium
+	onClosed        func()
+	closeOnce       sync.Once
+	closing         atomic.Bool
+	cancelRequested atomic.Bool
+	doneCh          chan struct{}
 }
 
 type windowsBackend struct {
@@ -236,7 +239,7 @@ func (b *windowsBackend) Open(
 		return err
 	}
 	if onOpened != nil {
-		onOpened(pw.hwnd)
+		onOpened(pw.hwnd.Load())
 	}
 	return nil
 }
@@ -245,16 +248,20 @@ func (b *windowsBackend) Focus(panelID string) error {
 	b.mu.Lock()
 	pw, ok := b.windows[panelID]
 	b.mu.Unlock()
-	if !ok || pw.hwnd == 0 {
+	if !ok {
 		return store.ErrNotFound
 	}
-	iconic, _, _ := procIsIconic.Call(pw.hwnd)
-	if iconic != 0 {
-		_, _, _ = procShowWindow.Call(pw.hwnd, swRestore)
-	} else {
-		_, _, _ = procShowWindow.Call(pw.hwnd, swShow)
+	hwnd := pw.hwnd.Load()
+	if hwnd == 0 {
+		return store.ErrNotFound
 	}
-	_, _, _ = procSetForegroundWindow.Call(pw.hwnd)
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	} else {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+	}
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	return nil
 }
 
@@ -262,10 +269,13 @@ func (b *windowsBackend) Close(panelID string) {
 	b.mu.Lock()
 	pw, ok := b.windows[panelID]
 	b.mu.Unlock()
-	if !ok || pw.hwnd == 0 {
+	if !ok {
 		return
 	}
-	_, _, _ = procPostMessageW.Call(pw.hwnd, wmClose, 0, 0)
+	pw.cancelRequested.Store(true)
+	if hwnd := pw.hwnd.Load(); hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
 }
 
 func (b *windowsBackend) CloseAll() {
@@ -277,8 +287,9 @@ func (b *windowsBackend) CloseAll() {
 	b.mu.Unlock()
 
 	for _, pw := range list {
-		if pw.hwnd != 0 {
-			_, _, _ = procPostMessageW.Call(pw.hwnd, wmClose, 0, 0)
+		pw.cancelRequested.Store(true)
+		if hwnd := pw.hwnd.Load(); hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
 		}
 	}
 	deadline := time.NewTimer(3 * time.Second)
@@ -341,7 +352,13 @@ func (pw *popoutWindow) runSTA(
 		return
 	}
 
-	pw.hwnd = hwnd
+	pw.hwnd.Store(hwnd)
+	if pw.cancelRequested.Load() {
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		readyCh <- errors.New("popout window canceled before ready")
+		pw.notifyClosed()
+		return
+	}
 	hwndMapMu.Lock()
 	hwndMap[hwnd] = pw
 	hwndMapMu.Unlock()
@@ -369,7 +386,7 @@ func (pw *popoutWindow) runSTA(
 	pw.chromium = e
 
 	e.SetBackgroundColour(14, 17, 22, 255)
-	e.SetGlobalPermission(edge.CoreWebView2PermissionStateAllow)
+	e.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
 	if settings, err := e.GetSettings(); err == nil && settings != nil {
 		_ = settings.PutIsStatusBarEnabled(false)
 		_ = settings.PutAreBrowserAcceleratorKeysEnabled(false)
@@ -385,7 +402,18 @@ func (pw *popoutWindow) runSTA(
 		Version:    runtimeCfg.Version,
 		IsPopout:   true,
 	})
-	e.Init("window.__TESTBENCH_POPOUT_RUNTIME__ = " + string(injectPayload) + ";")
+	allowedOrigin := runtimeCfg.APIBaseURL
+	if parsed, err := url.Parse(runtimeCfg.APIBaseURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+		allowedOrigin = parsed.Scheme + "://" + parsed.Host
+	}
+	originJSON, _ := json.Marshal(allowedOrigin)
+	e.Init("if (window.location.origin === " + string(originJSON) + ") { window.__TESTBENCH_POPOUT_RUNTIME__ = " + string(injectPayload) + "; }")
+
+	if pw.cancelRequested.Load() {
+		readyCh <- errors.New("popout window canceled before navigate")
+		pw.finishClose(hwnd)
+		return
+	}
 
 	_, _, _ = procShowWindow.Call(hwnd, swShow)
 	_, _, _ = procUpdateWindow.Call(hwnd)

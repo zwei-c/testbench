@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -54,7 +54,31 @@ export function HostTree({
   const moveHost = useInventoryStore((s) => s.moveHost);
   const moveFolder = useInventoryStore((s) => s.moveFolder);
 
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = window.localStorage.getItem("testbench.hostTree.collapsed.v1");
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, boolean>;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "testbench.hostTree.collapsed.v1",
+        JSON.stringify(collapsed)
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsed]);
   const [dragItem, setDragItem] = useState<DragItem | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
 

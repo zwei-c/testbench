@@ -65,6 +65,7 @@ const (
 	wmDestroy       = 0x0002
 	wmSize          = 0x0005
 	wmClose         = 0x0010
+	wmQuit          = 0x0012
 	wmGetMinMaxInfo = 0x0024
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
@@ -119,6 +120,7 @@ var (
 	procTranslateMessage        = user32.NewProc("TranslateMessage")
 	procDispatchMessageW        = user32.NewProc("DispatchMessageW")
 	procPostMessageW            = user32.NewProc("PostMessageW")
+	procPostThreadMessageW      = user32.NewProc("PostThreadMessageW")
 	procPostQuitMessage         = user32.NewProc("PostQuitMessage")
 	procDefWindowProcW          = user32.NewProc("DefWindowProcW")
 	procEnumWindows             = user32.NewProc("EnumWindows")
@@ -450,7 +452,9 @@ type viewWorker struct {
 type windowsEmbedBackend struct {
 	logger *slog.Logger
 
-	hookOnce     sync.Once
+	hookMu       sync.Mutex
+	hookTid      uint32
+	hookDone     chan struct{}
 	mainHwnd     atomic.Uintptr
 	mainOccluded atomic.Bool
 
@@ -475,30 +479,65 @@ func (b *windowsEmbedBackend) Supported() bool {
 }
 
 func (b *windowsEmbedBackend) ensureHookLoop() {
-	b.hookOnce.Do(func() {
-		initStaticCOMTables()
-		ready := make(chan struct{})
-		go b.runHookLoop(ready)
-		<-ready
-	})
+	initStaticCOMTables()
+
+	b.hookMu.Lock()
+	if b.hookDone != nil {
+		b.hookMu.Unlock()
+		return
+	}
+	mainHwnd := findMainWindowHWND()
+	if mainHwnd == 0 {
+		b.hookMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	b.hookDone = done
+	b.hookMu.Unlock()
+
+	ready := make(chan struct{})
+	go b.runHookLoop(mainHwnd, ready, done)
+	<-ready
 }
 
-func (b *windowsEmbedBackend) runHookLoop(ready chan<- struct{}) {
+func (b *windowsEmbedBackend) stopHookLoop() {
+	b.hookMu.Lock()
+	tid := b.hookTid
+	done := b.hookDone
+	b.hookTid = 0
+	b.hookDone = nil
+	b.hookMu.Unlock()
+
+	if done == nil {
+		return
+	}
+	if tid != 0 {
+		_, _, _ = procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+	}
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+func (b *windowsEmbedBackend) runHookLoop(mainHwnd uintptr, ready chan<- struct{}, done chan struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	defer close(done)
 
-	mainHwnd := findMainWindowHWND()
-	if mainHwnd != 0 {
-		b.mainHwnd.Store(mainHwnd)
-		staLock.Lock()
-		staBackends[mainHwnd] = b
-		staLock.Unlock()
+	tid := windows.GetCurrentThreadId()
+	b.hookMu.Lock()
+	if b.hookDone == done {
+		b.hookTid = tid
 	}
+	b.hookMu.Unlock()
 
-	var hookMin, hookLoc uintptr
-	if mainHwnd != 0 {
-		hookMin, hookLoc = b.installMainHooksOnSTA(mainHwnd)
-	}
+	b.mainHwnd.Store(mainHwnd)
+	staLock.Lock()
+	staBackends[mainHwnd] = b
+	staLock.Unlock()
+
+	hookMin, hookLoc := b.installMainHooksOnSTA(mainHwnd)
 
 	close(ready)
 
@@ -518,11 +557,11 @@ func (b *windowsEmbedBackend) runHookLoop(ready chan<- struct{}) {
 	if hookLoc != 0 {
 		_, _, _ = procUnhookWinEvent.Call(hookLoc)
 	}
-	if mainHwnd != 0 {
-		staLock.Lock()
+	staLock.Lock()
+	if cur, ok := staBackends[mainHwnd]; ok && cur == b {
 		delete(staBackends, mainHwnd)
-		staLock.Unlock()
 	}
+	staLock.Unlock()
 }
 
 func (b *windowsEmbedBackend) installMainHooksOnSTA(mainHwnd uintptr) (uintptr, uintptr) {
@@ -659,7 +698,12 @@ func (w *viewWorker) call(fn func() error) error {
 	}) {
 		return errors.New("embedded rdp STA message window unavailable")
 	}
-	return <-done
+	select {
+	case err := <-done:
+		return err
+	case <-w.doneCh:
+		return errors.New("embedded rdp STA loop exited")
+	}
 }
 
 func (w *viewWorker) drainTasks() {
@@ -929,6 +973,7 @@ func (b *windowsEmbedBackend) CloseAll() {
 		case <-time.After(rem):
 		}
 	}
+	b.stopHookLoop()
 }
 
 func (w *viewWorker) openOnSTA(params EmbedViewParams) error {

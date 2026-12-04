@@ -43,6 +43,7 @@ interface TerminalInstance {
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
   webglAddon: WebglAddon | null;
+  webglInitialized: boolean;
 
   ws: WebSocket | null;
   pingTimer: number | null;
@@ -156,22 +157,6 @@ class TerminalRegistry {
     term.loadAddon(webLinksAddon);
     term.open(root);
 
-    let webglAddon: WebglAddon | null = null;
-    try {
-      const wg = new WebglAddon();
-      wg.onContextLoss(() => {
-        wg.dispose();
-        const inst = this.instances.get(panelId);
-        if (inst) {
-          inst.webglAddon = null;
-        }
-      });
-      term.loadAddon(wg);
-      webglAddon = wg;
-    } catch {
-      webglAddon = null;
-    }
-
     const inst: TerminalInstance = {
       panelId,
       hostId,
@@ -182,7 +167,8 @@ class TerminalRegistry {
       term,
       fitAddon,
       searchAddon,
-      webglAddon,
+      webglAddon: null,
+      webglInitialized: false,
       ws: null,
       pingTimer: null,
       retryTimer: null,
@@ -214,7 +200,7 @@ class TerminalRegistry {
         ev.stopPropagation();
         const sel = term.getSelection();
         if (sel) {
-          void navigator.clipboard.writeText(sel);
+          void navigator.clipboard.writeText(sel).catch(() => {});
         }
         return false;
       }
@@ -282,7 +268,7 @@ class TerminalRegistry {
       e.stopPropagation();
       const sel = term.getSelection();
       if (sel) {
-        void navigator.clipboard.writeText(sel);
+        void navigator.clipboard.writeText(sel).catch(() => {});
         term.clearSelection();
       } else {
         void readClipboardTextSafely()
@@ -587,6 +573,23 @@ class TerminalRegistry {
     inst.onToggleSearch = onToggleSearch;
     if (inst.root.parentElement !== hostEl) {
       hostEl.appendChild(inst.root);
+    }
+    if (!inst.webglInitialized) {
+      inst.webglInitialized = true;
+      try {
+        const wg = new WebglAddon();
+        wg.onContextLoss(() => {
+          wg.dispose();
+          const cur = this.instances.get(panelId);
+          if (cur) {
+            cur.webglAddon = null;
+          }
+        });
+        inst.term.loadAddon(wg);
+        inst.webglAddon = wg;
+      } catch {
+        inst.webglAddon = null;
+      }
     }
     requestAnimationFrame(() => {
       this.fitAndSync(panelId);

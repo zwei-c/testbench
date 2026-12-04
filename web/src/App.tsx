@@ -318,6 +318,16 @@ export default function App() {
           setFolderModalOpen(true);
         }}
         onOpenManage={() => setManageOpen(true)}
+        onHostDeleted={(hostId) => {
+          const api = dockApiRef.current;
+          if (!api) return;
+          for (const panel of [...api.panels]) {
+            const params = panel.params as { hostId?: string } | undefined;
+            if (params?.hostId === hostId) {
+              panel.api.close();
+            }
+          }
+        }}
       />
 
       <main
@@ -337,50 +347,58 @@ export default function App() {
         />
       </main>
 
-      <HostModal
-        open={hostModalOpen}
-        editingHost={editingHost}
-        duplicateFrom={duplicateHost}
-        onOpenManageCredentials={() => setManageOpen(true)}
-        onClose={() => setHostModalOpen(false)}
-      />
+      {hostModalOpen && (
+        <HostModal
+          open={hostModalOpen}
+          editingHost={editingHost}
+          duplicateFrom={duplicateHost}
+          onOpenManageCredentials={() => setManageOpen(true)}
+          onClose={() => setHostModalOpen(false)}
+        />
+      )}
 
-      <ManageModal
-        open={manageOpen}
-        onClose={() => setManageOpen(false)}
-      />
+      {manageOpen && (
+        <ManageModal
+          open={manageOpen}
+          onClose={() => setManageOpen(false)}
+        />
+      )}
 
-      <FolderModal
-        open={folderModalOpen}
-        editingFolder={editingFolder}
-        onClose={() => {
-          setFolderModalOpen(false);
-          setEditingFolder(null);
-        }}
-      />
+      {folderModalOpen && (
+        <FolderModal
+          open={folderModalOpen}
+          editingFolder={editingFolder}
+          onClose={() => {
+            setFolderModalOpen(false);
+            setEditingFolder(null);
+          }}
+        />
+      )}
 
       <AuthChallengeModal />
 
-      <QuickSwitcherModal
-        open={quickSwitcherOpen}
-        dockApi={dockApiRef.current}
-        onClose={() => setQuickSwitcherOpen(false)}
-        onConnectHost={handleOpenHost}
-        onOpenRdpTab={(h) => handleOpenRdpTab(h, false)}
-        onOpenVncTab={handleOpenVncTab}
-        onOpenSftp={handleOpenSftp}
-        onNewHost={() => {
-          setEditingHost(null);
-          setDuplicateHost(null);
-          setHostModalOpen(true);
-        }}
-        onNewFolder={() => {
-          setEditingFolder(null);
-          setFolderModalOpen(true);
-        }}
-        onOpenManage={() => setManageOpen(true)}
-        onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
-      />
+      {quickSwitcherOpen && (
+        <QuickSwitcherModal
+          open={quickSwitcherOpen}
+          dockApi={dockApiRef.current}
+          onClose={() => setQuickSwitcherOpen(false)}
+          onConnectHost={handleOpenHost}
+          onOpenRdpTab={(h) => handleOpenRdpTab(h, false)}
+          onOpenVncTab={handleOpenVncTab}
+          onOpenSftp={handleOpenSftp}
+          onNewHost={() => {
+            setEditingHost(null);
+            setDuplicateHost(null);
+            setHostModalOpen(true);
+          }}
+          onNewFolder={() => {
+            setEditingFolder(null);
+            setFolderModalOpen(true);
+          }}
+          onOpenManage={() => setManageOpen(true)}
+          onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
+        />
+      )}
 
       {isDesktop() && <EditSyncToast sidebarCollapsed={sidebarCollapsed} />}
 

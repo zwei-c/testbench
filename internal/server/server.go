@@ -17,6 +17,7 @@ import (
 	"testbench/internal/rdp"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
+	"testbench/internal/version"
 	"testbench/internal/vnc"
 )
 
@@ -153,7 +154,7 @@ func (s *Server) loopbackAuthMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		p := r.URL.Path
+		p := path.Clean(r.URL.Path)
 		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ws/") {
 			provided := r.Header.Get("X-Testbench-Token")
 			if provided == "" && allowsQueryToken(r) {
@@ -292,7 +293,7 @@ func (s *Server) registerRoutes() {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "ok",
-		"version": "0.3.0",
+		"version": version.Version,
 	})
 }
 
@@ -327,6 +328,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
+		slog.Default().Error("unexpected store error", "err", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }
