@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"mime"
@@ -46,7 +47,7 @@ func (s *Server) handleSFTPList(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ssh.ErrSFTPUnsupported) {
 			writeJSON(w, http.StatusOK, ssh.SFTPListResult{
 				Supported:         false,
-				UnsupportedReason: "此主機未啟用 SFTP 子系統，僅支援終端機連線",
+				UnsupportedReason: s.sftpUnsupportedReason(r.Context(), hostID),
 				Path:              "",
 				HomeDir:           "",
 				Entries:           []ssh.SFTPEntry{},
@@ -57,6 +58,32 @@ func (s *Server) handleSFTPList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) sftpUnsupportedReason(ctx context.Context, hostID string) string {
+	const defaultReason = "此主機未啟用 SFTP 子系統，僅支援終端機連線"
+	if s.store == nil {
+		return defaultReason
+	}
+	h, err := s.store.GetHost(ctx, hostID)
+	if err != nil {
+		return defaultReason
+	}
+	if h.DisableSFTP {
+		return "此主機已停用 SFTP"
+	}
+	switch h.Protocol {
+	case store.ProtocolRDP:
+		if h.RDPOptions != nil && h.RDPOptions.ServerType == store.RDPServerXRDP {
+			return "此 xRDP 主機尚未設定 SSH / SFTP 認證"
+		}
+		return "Windows RDP 主機不支援 SFTP"
+	case store.ProtocolVNC:
+		if !h.SupportsSSH() {
+			return "此 VNC 主機尚未設定 SSH / SFTP 認證"
+		}
+	}
+	return defaultReason
 }
 
 func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {

@@ -309,10 +309,32 @@ func (m *ConnectionManager) TestConnection(ctx context.Context, hostID string) (
 			return TestResult{
 				Reachable: false,
 				DialMS:    time.Since(start).Milliseconds(),
-				Error:     fmt.Sprintf("rdp target %s (%s): %v", target.Name, targetAddr, err),
+				Error:     fmt.Sprintf("RDP 連線失敗 (%s): %v", targetAddr, err),
 			}, nil
 		}
 		_ = conn.Close()
+
+		if !target.DisableSFTP && target.SupportsSFTP() {
+			sshTarget := resolveSFTPHop(target)
+			targetSSH, err := dialSingleHop(ctx, bastion, sshTarget, func(authCtx context.Context, extendDeadline func(time.Duration)) ([]ssh.AuthMethod, error) {
+				return m.buildAuthMethods(authCtx, sshTarget, extendDeadline, nil)
+			})
+			if err != nil {
+				return TestResult{
+					Reachable: false,
+					DialMS:    time.Since(start).Milliseconds(),
+					Error:     fmt.Sprintf("RDP 連線正常，但 SSH/SFTP 連線失敗 (%s:%d): %v", sshTarget.Address, sshTarget.EffectiveSSHPort(), err),
+				}, nil
+			}
+			clients = append(clients, targetSSH)
+			return TestResult{
+				Reachable:    true,
+				DialMS:       time.Since(start).Milliseconds(),
+				ServerBanner: fmt.Sprintf("RDP TCP reachable | %s", string(targetSSH.ServerVersion())),
+				Error:        "",
+			}, nil
+		}
+
 		return TestResult{
 			Reachable:    true,
 			DialMS:       time.Since(start).Milliseconds(),
@@ -424,6 +446,45 @@ func (m *ConnectionManager) AcquireTarget(ctx context.Context, hostID string, on
 	if !target.SupportsSSH() {
 		return nil, fmt.Errorf("%w: host %s does not have SSH credentials configured", store.ErrInvalid, target.Name)
 	}
+	return m.acquireChain(ctx, chain, false, onDisconnect)
+}
+
+func resolveSFTPHop(target store.SSHHost) store.SSHHost {
+	if target.Protocol != store.ProtocolRDP {
+		return target
+	}
+	resolved := target
+	resolved.Port = target.EffectiveSSHPort()
+	resolved.Username = target.EffectiveSFTPUsername()
+	resolved.CredentialID = target.EffectiveSFTPCredentialID()
+	return resolved
+}
+
+// AcquireSFTPTarget acquires a pooled target *ssh.Client for SFTP operations along the host's
+// explicit jump chain. It supports SSH hosts, VNC hosts with SSH credentials, and Linux xRDP hosts
+// with effective SSH authentication when SFTP is not disabled.
+func (m *ConnectionManager) AcquireSFTPTarget(ctx context.Context, hostID string, onDisconnect func(error)) (*TargetHandle, error) {
+	chain, err := m.store.GetHostChain(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	if len(chain) == 0 {
+		return nil, fmt.Errorf("empty host chain for %s", hostID)
+	}
+	target := chain[len(chain)-1]
+	if target.DisableSFTP {
+		return nil, fmt.Errorf("%w: disabled in host settings", ErrSFTPUnsupported)
+	}
+	if !target.SupportsSFTP() {
+		if target.Protocol == store.ProtocolRDP {
+			if target.RDPOptions == nil || target.RDPOptions.ServerType != store.RDPServerXRDP {
+				return nil, fmt.Errorf("%w: Windows RDP host %s does not support SFTP", ErrSFTPUnsupported, target.Name)
+			}
+			return nil, fmt.Errorf("%w: xRDP host %s does not have SSH credentials configured", ErrSFTPUnsupported, target.Name)
+		}
+		return nil, fmt.Errorf("%w: host %s does not have SSH credentials configured", ErrSFTPUnsupported, target.Name)
+	}
+	chain[len(chain)-1] = resolveSFTPHop(target)
 	return m.acquireChain(ctx, chain, false, onDisconnect)
 }
 

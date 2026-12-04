@@ -1133,3 +1133,143 @@ func TestSFTPDeadSharedConnectionRetriesOnceWithoutCachingUnsupported(t *testing
 	}
 }
 
+func TestSFTPManagerXRDPAndUnsupported(t *testing.T) {
+	env := setupTestSSHSFTP(t)
+	ctx := context.Background()
+
+	sshHost, err := env.st.GetHost(ctx, env.hostID)
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.sftpRoot, "xrdp-hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	encSSH, _ := env.cipher.Encrypt([]byte("secret123"))
+	altSSHCred, err := env.st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "xrdp-alt-ssh",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encSSH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encRDP, _ := env.cipher.Encrypt([]byte("rdp-only"))
+	rdpOnlyCred, err := env.st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "xrdp-only-pw",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encRDP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Windows RDP -> ErrSFTPUnsupported (not ErrSFTPConnect).
+	winHost, err := env.st.CreateHost(ctx, store.HostInput{
+		Name:         "win-rdp-sftp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "tester",
+		CredentialID: env.credID,
+		RDPOptions:   &store.RDPOptions{ServerType: store.RDPServerWindows},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.sftpMgr.List(ctx, winHost.ID, ""); !errors.Is(err, ErrSFTPUnsupported) {
+		t.Fatalf("Windows RDP List err = %v, want ErrSFTPUnsupported", err)
+	}
+
+	// 2. xRDP without SSH auth -> ErrSFTPUnsupported.
+	xrdpNoAuth, err := env.st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-no-auth-sftp",
+		Protocol:   store.ProtocolRDP,
+		Address:    "127.0.0.1",
+		Port:       3389,
+		Username:   "tester",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerXRDP, SSHPort: sshHost.Port},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.sftpMgr.List(ctx, xrdpNoAuth.ID, ""); !errors.Is(err, ErrSFTPUnsupported) {
+		t.Fatalf("xRDP unconfigured List err = %v, want ErrSFTPUnsupported", err)
+	}
+
+	// 3. xRDP with DisableSFTP -> ErrSFTPUnsupported.
+	xrdpDisabled, err := env.st.CreateHost(ctx, store.HostInput{
+		Name:        "xrdp-disabled-sftp",
+		Protocol:    store.ProtocolRDP,
+		Address:     "127.0.0.1",
+		Port:        3389,
+		DisableSFTP: true,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshHost.Port,
+			SSHUsername:     "tester",
+			SSHCredentialID: altSSHCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.sftpMgr.List(ctx, xrdpDisabled.ID, ""); !errors.Is(err, ErrSFTPUnsupported) {
+		t.Fatalf("xRDP disabled List err = %v, want ErrSFTPUnsupported", err)
+	}
+
+	// 4. xRDP with independent SSHPort / SSHUsername / SSHCredentialID succeeds!
+	xrdpCustom, err := env.st.CreateHost(ctx, store.HostInput{
+		Name:         "xrdp-custom-sftp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "windows-like-rdp-user",
+		CredentialID: rdpOnlyCred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshHost.Port,
+			SSHUsername:     "tester",
+			SSHCredentialID: altSSHCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := env.sftpMgr.List(ctx, xrdpCustom.ID, "")
+	if err != nil {
+		t.Fatalf("xRDP custom SFTP List failed: %v", err)
+	}
+	if !res.Supported || len(res.Entries) == 0 || res.Entries[0].Name != "xrdp-hello.txt" {
+		t.Fatalf("unexpected xRDP SFTP List result: %+v", res)
+	}
+
+	// 5. xRDP with RDP password fallback succeeds!
+	xrdpFallback, err := env.st.CreateHost(ctx, store.HostInput{
+		Name:         "xrdp-fallback-sftp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "tester",
+		CredentialID: env.credID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+		RDPOptions: &store.RDPOptions{
+			ServerType: store.RDPServerXRDP,
+			SSHPort:    sshHost.Port,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := env.sftpMgr.List(ctx, xrdpFallback.ID, "")
+	if err != nil {
+		t.Fatalf("xRDP fallback SFTP List failed: %v", err)
+	}
+	if !res2.Supported || len(res2.Entries) == 0 {
+		t.Fatalf("unexpected xRDP fallback SFTP List result: %+v", res2)
+	}
+}
+

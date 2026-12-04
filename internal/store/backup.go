@@ -362,6 +362,36 @@ func (s *Store) ImportSnapshot(
 			return ImportSummary{}, fmt.Errorf("%w: host %q references missing credential %q", ErrInvalid, h.Name, h.CredentialID)
 		}
 
+		var rdpOptsCopy *RDPOptions
+		if proto == ProtocolRDP {
+			var copyVal RDPOptions
+			if h.RDPOptions != nil {
+				copyVal = *h.RDPOptions
+			}
+			if copyVal.ServerType == RDPServerXRDP {
+				if strings.TrimSpace(copyVal.SSHCredentialID) != "" {
+					rawSSHCred := strings.TrimSpace(copyVal.SSHCredentialID)
+					mappedSSHCred := credIDMap[rawSSHCred]
+					if mappedSSHCred == "" {
+						if _, ok := existingCredsByID[rawSSHCred]; ok {
+							mappedSSHCred = rawSSHCred
+						} else {
+							return ImportSummary{}, fmt.Errorf("%w: RDP host %q references missing SSH credential %q", ErrInvalid, h.Name, rawSSHCred)
+						}
+					}
+					if !isValidAuthType(credAuthTypes[mappedSSHCred]) {
+						return ImportSummary{}, fmt.Errorf("%w: RDP host %q SSH credential %q has invalid auth_type", ErrInvalid, h.Name, rawSSHCred)
+					}
+					copyVal.SSHCredentialID = mappedSSHCred
+				}
+			} else {
+				copyVal.SSHPort = 0
+				copyVal.SSHUsername = ""
+				copyVal.SSHCredentialID = ""
+			}
+			rdpOptsCopy = &copyVal
+		}
+
 		var vncOptsCopy *VNCOptions
 		if proto == ProtocolVNC {
 			var copyVal VNCOptions
@@ -413,7 +443,7 @@ func (s *Store) ImportSnapshot(
 			Notes:             h.Notes,
 			DisableSFTP:       h.DisableSFTP,
 			IgnoreFolderJumps: h.IgnoreFolderJumps,
-			RDPOptions:        h.RDPOptions,
+			RDPOptions:        rdpOptsCopy,
 			VNCOptions:        vncOptsCopy,
 			SortOrder:         h.SortOrder,
 			JumpHostIDs:       nil,
@@ -422,9 +452,12 @@ func (s *Store) ImportSnapshot(
 		if err != nil {
 			return ImportSummary{}, err
 		}
-		var normalizedVNCCredID string
+		var normalizedVNCCredID, normalizedRDPSSHCredID string
 		if normalized.VNCOptions != nil {
 			normalizedVNCCredID = normalized.VNCOptions.VNCCredentialID
+		}
+		if normalized.RDPOptions != nil {
+			normalizedRDPSSHCredID = normalized.RDPOptions.SSHCredentialID
 		}
 
 		matchedID := ""
@@ -461,12 +494,12 @@ func (s *Store) ImportSnapshot(
 
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE ssh_hosts
-				SET folder_id = ?, name = ?, protocol = ?, address = ?, port = ?, username = ?, credential_id = ?, vnc_credential_id = ?,
+				SET folder_id = ?, name = ?, protocol = ?, address = ?, port = ?, username = ?, credential_id = ?, vnc_credential_id = ?, rdp_ssh_credential_id = ?,
 				    keepalive_sec = ?, timeout_sec = ?, tags_json = ?, notes = ?, disable_sftp = ?, ignore_folder_jumps = ?,
 				    rdp_options_json = ?, vnc_options_json = ?, sort_order = ?, updated_at = ?
 				WHERE id = ?
 			`, nullableString(normalized.FolderID), normalized.Name, string(normalized.Protocol), normalized.Address,
-				normalized.Port, normalized.Username, nullableNonEmptyString(normalized.CredentialID), nullableNonEmptyString(normalizedVNCCredID),
+				normalized.Port, normalized.Username, nullableNonEmptyString(normalized.CredentialID), nullableNonEmptyString(normalizedVNCCredID), nullableNonEmptyString(normalizedRDPSSHCredID),
 				normalized.KeepaliveSec, normalized.TimeoutSec, tagsJSON, normalized.Notes,
 				boolToInt(normalized.DisableSFTP), boolToInt(normalized.IgnoreFolderJumps), rdpOptsJSON, vncOptsJSON, normalized.SortOrder, now, matchedID); err != nil {
 				return ImportSummary{}, classifySQLiteErr(err, ErrInvalid)
@@ -482,12 +515,12 @@ func (s *Store) ImportSnapshot(
 		newID := chooseImportID(h.ID, existingHostsByID)
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO ssh_hosts (
-				id, folder_id, name, protocol, address, port, username, credential_id, vnc_credential_id,
+				id, folder_id, name, protocol, address, port, username, credential_id, vnc_credential_id, rdp_ssh_credential_id,
 				keepalive_sec, timeout_sec, tags_json, notes, disable_sftp, ignore_folder_jumps,
 				rdp_options_json, vnc_options_json, sort_order, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, newID, nullableString(normalized.FolderID), normalized.Name, string(normalized.Protocol), normalized.Address,
-			normalized.Port, normalized.Username, nullableNonEmptyString(normalized.CredentialID), nullableNonEmptyString(normalizedVNCCredID),
+			normalized.Port, normalized.Username, nullableNonEmptyString(normalized.CredentialID), nullableNonEmptyString(normalizedVNCCredID), nullableNonEmptyString(normalizedRDPSSHCredID),
 			normalized.KeepaliveSec, normalized.TimeoutSec, tagsJSON, normalized.Notes,
 			boolToInt(normalized.DisableSFTP), boolToInt(normalized.IgnoreFolderJumps), rdpOptsJSON, vncOptsJSON, normalized.SortOrder, now, now); err != nil {
 			return ImportSummary{}, classifySQLiteErr(err, ErrInvalid)
@@ -714,7 +747,7 @@ func loadExistingHostsTx(ctx context.Context, tx *sql.Tx) (map[string]struct{}, 
 
 func listHostsTx(ctx context.Context, tx *sql.Tx) ([]SSHHost, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, folder_id, name, protocol, address, port, username, credential_id, vnc_credential_id,
+		SELECT id, folder_id, name, protocol, address, port, username, credential_id, vnc_credential_id, rdp_ssh_credential_id,
 		       keepalive_sec, timeout_sec, tags_json, notes, disable_sftp, ignore_folder_jumps,
 		       rdp_options_json, vnc_options_json, sort_order, created_at, updated_at
 		FROM ssh_hosts
@@ -729,11 +762,11 @@ func listHostsTx(ctx context.Context, tx *sql.Tx) ([]SSHHost, error) {
 	indexByID := make(map[string]int)
 	for rows.Next() {
 		var h SSHHost
-		var folderID, credID, vncCredID sql.NullString
+		var folderID, credID, vncCredID, rdpSSHCredID sql.NullString
 		var protoStr, tagsJSON, rdpOptsJSON, vncOptsJSON string
 		var disableSFTP, ignoreFolderJumps int
 		if err := rows.Scan(
-			&h.ID, &folderID, &h.Name, &protoStr, &h.Address, &h.Port, &h.Username, &credID, &vncCredID,
+			&h.ID, &folderID, &h.Name, &protoStr, &h.Address, &h.Port, &h.Username, &credID, &vncCredID, &rdpSSHCredID,
 			&h.KeepaliveSec, &h.TimeoutSec, &tagsJSON, &h.Notes, &disableSFTP, &ignoreFolderJumps,
 			&rdpOptsJSON, &vncOptsJSON, &h.SortOrder, &h.CreatedAt, &h.UpdatedAt,
 		); err != nil {
@@ -751,7 +784,7 @@ func listHostsTx(ctx context.Context, tx *sql.Tx) ([]SSHHost, error) {
 		}
 		h.Tags = parseTagsJSON(tagsJSON)
 		if h.Protocol == ProtocolRDP {
-			h.RDPOptions = parseRDPOptionsJSON(rdpOptsJSON)
+			h.RDPOptions = parseRDPOptionsJSON(rdpOptsJSON, rdpSSHCredID.String)
 		}
 		if h.Protocol == ProtocolVNC {
 			h.VNCOptions = parseVNCOptionsJSON(vncOptsJSON, vncCredID.String)

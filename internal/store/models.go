@@ -99,7 +99,7 @@ const (
 	RDPServerXRDP    RDPServerType = "xrdp"
 )
 
-// RDPOptions stores RDP-specific server profile, display, audio, clipboard, and redirection preferences.
+// RDPOptions stores RDP-specific server profile, display, audio, clipboard, redirection, and xRDP SSH/SFTP preferences.
 type RDPOptions struct {
 	ServerType        RDPServerType `json:"server_type,omitempty"`
 	ColorDepth        int           `json:"color_depth,omitempty"`
@@ -109,6 +109,9 @@ type RDPOptions struct {
 	AdminSession      bool          `json:"admin_session,omitempty"`
 	IgnoreCertWarning *bool         `json:"ignore_cert_warning,omitempty"`
 	AudioMode         RDPAudioMode  `json:"audio_mode,omitempty"`
+	SSHPort           int           `json:"ssh_port,omitempty"`
+	SSHUsername       string        `json:"ssh_username,omitempty"`
+	SSHCredentialID   string        `json:"ssh_credential_id,omitempty"`
 }
 
 // UnmarshalJSON decodes RDPOptions while silently ignoring the 5 legacy external mstsc.exe keys
@@ -162,11 +165,18 @@ type SSHHost struct {
 }
 
 // EffectiveSSHPort returns the SSH port for dialing this host over SSH.
-// For VNC hosts, this is vnc_options.ssh_port (default 22); for SSH hosts, it is Port (default 22).
+// For VNC hosts, this is vnc_options.ssh_port (default 22); for xRDP hosts, it is
+// rdp_options.ssh_port (default 22); for SSH hosts, it is Port (default 22).
 func (h SSHHost) EffectiveSSHPort() int {
 	if h.Protocol == ProtocolVNC {
 		if h.VNCOptions != nil && h.VNCOptions.SSHPort >= 1 && h.VNCOptions.SSHPort <= 65535 {
 			return h.VNCOptions.SSHPort
+		}
+		return 22
+	}
+	if h.Protocol == ProtocolRDP {
+		if h.RDPOptions != nil && h.RDPOptions.ServerType == RDPServerXRDP && h.RDPOptions.SSHPort >= 1 && h.RDPOptions.SSHPort <= 65535 {
+			return h.RDPOptions.SSHPort
 		}
 		return 22
 	}
@@ -196,6 +206,78 @@ func (h SSHHost) SupportsSSH() bool {
 		return strings.TrimSpace(h.Username) != "" && strings.TrimSpace(h.CredentialID) != ""
 	default:
 		return false
+	}
+}
+
+// SupportsSFTP reports whether SFTP is enabled and has effective SSH authentication configured.
+func (h SSHHost) SupportsSFTP() bool {
+	if h.DisableSFTP {
+		return false
+	}
+	switch h.Protocol {
+	case "", ProtocolSSH:
+		return true
+	case ProtocolVNC:
+		return strings.TrimSpace(h.Username) != "" && strings.TrimSpace(h.CredentialID) != ""
+	case ProtocolRDP:
+		if h.RDPOptions == nil || h.RDPOptions.ServerType != RDPServerXRDP {
+			return false
+		}
+		return h.EffectiveSFTPUsername() != "" && h.EffectiveSFTPCredentialID() != ""
+	default:
+		return false
+	}
+}
+
+// EffectiveSFTPUsername returns the SSH username used for SFTP connections on this host.
+func (h SSHHost) EffectiveSFTPUsername() string {
+	if h.DisableSFTP {
+		return ""
+	}
+	switch h.Protocol {
+	case "", ProtocolSSH:
+		return strings.TrimSpace(h.Username)
+	case ProtocolVNC:
+		if strings.TrimSpace(h.Username) != "" && strings.TrimSpace(h.CredentialID) != "" {
+			return strings.TrimSpace(h.Username)
+		}
+		return ""
+	case ProtocolRDP:
+		if h.RDPOptions == nil || h.RDPOptions.ServerType != RDPServerXRDP {
+			return ""
+		}
+		if u := strings.TrimSpace(h.RDPOptions.SSHUsername); u != "" {
+			return u
+		}
+		return strings.TrimSpace(h.Username)
+	default:
+		return ""
+	}
+}
+
+// EffectiveSFTPCredentialID returns the SSH credential ID used for SFTP connections on this host.
+func (h SSHHost) EffectiveSFTPCredentialID() string {
+	if h.DisableSFTP {
+		return ""
+	}
+	switch h.Protocol {
+	case "", ProtocolSSH:
+		return strings.TrimSpace(h.CredentialID)
+	case ProtocolVNC:
+		if strings.TrimSpace(h.Username) != "" && strings.TrimSpace(h.CredentialID) != "" {
+			return strings.TrimSpace(h.CredentialID)
+		}
+		return ""
+	case ProtocolRDP:
+		if h.RDPOptions == nil || h.RDPOptions.ServerType != RDPServerXRDP {
+			return ""
+		}
+		if c := strings.TrimSpace(h.RDPOptions.SSHCredentialID); c != "" {
+			return c
+		}
+		return strings.TrimSpace(h.CredentialID)
+	default:
+		return ""
 	}
 }
 

@@ -103,6 +103,10 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate ssh_hosts phase4 vnc schema: %w", err)
 	}
+	if err := migrateHostsXRDPSSH(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate ssh_hosts xrdp ssh schema: %w", err)
+	}
 
 	return &Store{db: db}, nil
 }
@@ -384,6 +388,114 @@ func migrateHostsVNCPhase4(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// migrateHostsXRDPSSH rebuilds ssh_hosts when upgrading pre-xRDP-SFTP databases so
+// rdp_ssh_credential_id carries an ON DELETE RESTRICT foreign key.
+func migrateHostsXRDPSSH(ctx context.Context, db *sql.DB) error {
+	hasCol, err := hasColumn(ctx, db, "ssh_hosts", "rdp_ssh_credential_id")
+	if err != nil {
+		return err
+	}
+	if hasCol {
+		_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ssh_hosts_rdp_ssh_cred ON ssh_hosts(rdp_ssh_credential_id)`)
+		return err
+	}
+
+	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = OFF;"); err != nil {
+		return err
+	}
+	restoreFK := func() {
+		_, _ = db.ExecContext(context.Background(), "PRAGMA foreign_keys = ON;")
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		restoreFK()
+		return err
+	}
+
+	stmts := []string{
+		`CREATE TABLE ssh_hosts_new (
+			id                    TEXT PRIMARY KEY,
+			folder_id             TEXT REFERENCES folders(id) ON DELETE SET NULL,
+			name                  TEXT NOT NULL,
+			protocol              TEXT NOT NULL DEFAULT 'ssh' CHECK (protocol IN ('ssh', 'rdp', 'vnc')),
+			address               TEXT NOT NULL,
+			port                  INTEGER NOT NULL DEFAULT 22,
+			username              TEXT NOT NULL DEFAULT '',
+			credential_id         TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+			vnc_credential_id     TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+			rdp_ssh_credential_id TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+			keepalive_sec         INTEGER NOT NULL DEFAULT 15,
+			timeout_sec           INTEGER NOT NULL DEFAULT 10,
+			tags_json             TEXT NOT NULL DEFAULT '[]',
+			notes                 TEXT NOT NULL DEFAULT '',
+			disable_sftp          INTEGER NOT NULL DEFAULT 0,
+			ignore_folder_jumps   INTEGER NOT NULL DEFAULT 0,
+			rdp_options_json      TEXT NOT NULL DEFAULT '{}',
+			vnc_options_json      TEXT NOT NULL DEFAULT '{}',
+			sort_order            INTEGER NOT NULL DEFAULT 0,
+			created_at            TEXT NOT NULL,
+			updated_at            TEXT NOT NULL
+		)`,
+		`INSERT INTO ssh_hosts_new (
+			id, folder_id, name, protocol, address, port, username, credential_id, vnc_credential_id, rdp_ssh_credential_id,
+			keepalive_sec, timeout_sec, tags_json, notes, disable_sftp, ignore_folder_jumps,
+			rdp_options_json, vnc_options_json, sort_order, created_at, updated_at
+		)
+		SELECT
+			id, folder_id, name,
+			COALESCE(NULLIF(protocol, ''), 'ssh'),
+			address, port, username, credential_id, vnc_credential_id, NULL,
+			keepalive_sec, timeout_sec, tags_json, notes, disable_sftp, ignore_folder_jumps,
+			COALESCE(NULLIF(rdp_options_json, ''), '{}'),
+			COALESCE(NULLIF(vnc_options_json, ''), '{}'),
+			sort_order, created_at, updated_at
+		FROM ssh_hosts`,
+		`DROP TABLE ssh_hosts`,
+		`ALTER TABLE ssh_hosts_new RENAME TO ssh_hosts`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_hosts_folder ON ssh_hosts(folder_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_hosts_vnc_cred ON ssh_hosts(vnc_credential_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_hosts_rdp_ssh_cred ON ssh_hosts(rdp_ssh_credential_id)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			restoreFK()
+			return err
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	if err != nil {
+		_ = tx.Rollback()
+		restoreFK()
+		return err
+	}
+	hasFKViolation := fkRows.Next()
+	fkErr := fkRows.Err()
+	_ = fkRows.Close()
+	if fkErr != nil {
+		_ = tx.Rollback()
+		restoreFK()
+		return fkErr
+	}
+	if hasFKViolation {
+		_ = tx.Rollback()
+		restoreFK()
+		return fmt.Errorf("foreign_key_check failed after xrdp ssh_hosts migration")
+	}
+
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		restoreFK()
+		return err
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
+		return err
+	}
+	return nil
+}
+
 func ensureColumn(ctx context.Context, db *sql.DB, table, column, colType string) error {
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
 	if err != nil {
@@ -454,9 +566,10 @@ CREATE TABLE IF NOT EXISTS ssh_hosts (
     address             TEXT NOT NULL,
     port                INTEGER NOT NULL DEFAULT 22,
     username            TEXT NOT NULL DEFAULT '',
-    credential_id       TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
-    vnc_credential_id   TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
-    keepalive_sec       INTEGER NOT NULL DEFAULT 15,
+    credential_id         TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+    vnc_credential_id     TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+    rdp_ssh_credential_id TEXT REFERENCES credentials(id) ON DELETE RESTRICT,
+    keepalive_sec         INTEGER NOT NULL DEFAULT 15,
     timeout_sec         INTEGER NOT NULL DEFAULT 10,
     tags_json           TEXT NOT NULL DEFAULT '[]',
     notes               TEXT NOT NULL DEFAULT '',

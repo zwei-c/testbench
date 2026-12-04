@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -712,6 +713,476 @@ func TestConnectionManagerEvictsAbruptlyClosedConnViaWait(t *testing.T) {
 	}
 	if _, _, err := h2.Client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
 		t.Fatalf("expected fresh h2 connection to be alive, got %v", err)
+	}
+}
+
+func TestAcquireSFTPTargetXRDPAndInvalidateByCredential(t *testing.T) {
+	hostPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	var dialCount atomic.Int32
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == "ssh-ops" && string(pass) == "ssh-secret" {
+				return &ssh.Permissions{}, nil
+			}
+			if c.User() == "rdp-user" && string(pass) == "rdp-secret" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(nc net.Conn) {
+				defer srvWG.Done()
+				defer nc.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				dialCount.Add(1)
+				defer sc.Close()
+				go func() {
+					<-ctx.Done()
+					_ = sc.Close()
+				}()
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+				}
+			}(c)
+		}
+	}()
+
+	st, _ := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { _ = st.Close() })
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x77}, 32))
+	encRDP, _ := cph.Encrypt([]byte("rdp-secret"))
+	encSSH, _ := cph.Encrypt([]byte("ssh-secret"))
+
+	rdpCred, err := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "rdp-pw",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encRDP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshCred, err := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "ssh-pw",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encSSH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addr, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	sshPort, _ := strconv.Atoi(portStr)
+
+	winHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "win-rdp",
+		Protocol:     store.ProtocolRDP,
+		Address:      addr,
+		Port:         3389,
+		Username:     "rdp-user",
+		CredentialID: rdpCred.ID,
+		RDPOptions:   &store.RDPOptions{ServerType: store.RDPServerWindows},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpDisabled, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "xrdp-disabled",
+		Protocol:     store.ProtocolRDP,
+		Address:      addr,
+		Port:         3389,
+		Username:     "rdp-user",
+		CredentialID: rdpCred.ID,
+		DisableSFTP:  true,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpNoAuth, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-no-auth",
+		Protocol:   store.ProtocolRDP,
+		Address:    addr,
+		Port:       3389,
+		Username:   "rdp-user",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerXRDP, SSHPort: sshPort},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpCustom, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "xrdp-custom-ssh",
+		Protocol:     store.ProtocolRDP,
+		Address:      addr,
+		Port:         3389,
+		Username:     "rdp-user",
+		CredentialID: rdpCred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpFallback, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "xrdp-fallback-ssh",
+		Protocol:     store.ProtocolRDP,
+		Address:      addr,
+		Port:         3389,
+		Username:     "rdp-user",
+		CredentialID: rdpCred.ID,
+		KeepaliveSec: 0,
+		TimeoutSec:   5,
+		RDPOptions: &store.RDPOptions{
+			ServerType: store.RDPServerXRDP,
+			SSHPort:    sshPort,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.DiscardHandler)
+	mgr := NewConnectionManager(st, cph, logger)
+	sesMgr := NewSessionManager(st, mgr, time.Minute, logger)
+	t.Cleanup(func() {
+		sesMgr.CloseAll()
+		mgr.CloseAll()
+	})
+
+	// Reject Windows RDP, disabled xRDP, and xRDP without SSH auth with ErrSFTPUnsupported.
+	for _, h := range []store.SSHHost{winHost, xrdpDisabled, xrdpNoAuth} {
+		if _, err := mgr.AcquireSFTPTarget(ctx, h.ID, nil); !errors.Is(err, ErrSFTPUnsupported) {
+			t.Fatalf("AcquireSFTPTarget(%s) err = %v, want ErrSFTPUnsupported", h.Name, err)
+		}
+	}
+
+	// AcquireTarget and SessionManager.CreateSession must STILL reject all RDP hosts including xRDP.
+	if _, err := mgr.AcquireTarget(ctx, xrdpCustom.ID, nil); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("AcquireTarget(xrdp) err = %v, want ErrInvalid", err)
+	}
+	if _, err := sesMgr.CreateSession(ctx, xrdpCustom.ID, 80, 24); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("CreateSession(xrdp) err = %v, want ErrInvalid", err)
+	}
+
+	// AcquireSFTPTarget succeeds on xRDP with independent SSH settings and resolves target hop fields.
+	hCustom, err := mgr.AcquireSFTPTarget(ctx, xrdpCustom.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpCustom): %v", err)
+	}
+	if hCustom.Host.Port != sshPort || hCustom.Host.Username != "ssh-ops" || hCustom.Host.CredentialID != sshCred.ID {
+		t.Fatalf("expected resolved SSH target hop, got %+v", hCustom.Host)
+	}
+	hCustom.Release()
+
+	// Calling InvalidateByCredential on the unused RDP password cred must NOT evict xrdpCustom if keepWarm,
+	// and more importantly calling InvalidateByCredential(sshCred.ID) MUST evict an active xrdpCustom pooledConn.
+	hCustomActive, err := mgr.AcquireSFTPTarget(ctx, xrdpCustom.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpCustom) 2: %v", err)
+	}
+	dialsBefore := dialCount.Load()
+	mgr.InvalidateByCredential(rdpCred.ID)
+	hCustomReuse, err := mgr.AcquireSFTPTarget(ctx, xrdpCustom.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpCustom) reuse after unrelated cred invalidation: %v", err)
+	}
+	if dialCount.Load() != dialsBefore {
+		t.Fatalf("expected unrelated RDP credential invalidation not to evict xrdpCustom SFTP conn")
+	}
+	hCustomActive.Release()
+	hCustomReuse.Release()
+
+	hCustomActive2, err := mgr.AcquireSFTPTarget(ctx, xrdpCustom.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpCustom) 3: %v", err)
+	}
+	mgr.InvalidateByCredential(sshCred.ID)
+	dialsBefore = dialCount.Load()
+	hCustomFresh, err := mgr.AcquireSFTPTarget(ctx, xrdpCustom.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpCustom) after sshCred invalidation: %v", err)
+	}
+	if dialCount.Load() != dialsBefore+1 {
+		t.Fatalf("expected InvalidateByCredential(%s) to evict xRDP SFTP conn and force fresh dial", sshCred.ID)
+	}
+	hCustomActive2.Release()
+	hCustomFresh.Release()
+
+	// Fallback xRDP uses RDP password credential and is invalidated by InvalidateByCredential(rdpCred.ID).
+	hFallback, err := mgr.AcquireSFTPTarget(ctx, xrdpFallback.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpFallback): %v", err)
+	}
+	if hFallback.Host.Username != "rdp-user" || hFallback.Host.CredentialID != rdpCred.ID {
+		t.Fatalf("expected fallback SSH username/cred, got %+v", hFallback.Host)
+	}
+	mgr.InvalidateByCredential(rdpCred.ID)
+	dialsBefore = dialCount.Load()
+	hFallback2, err := mgr.AcquireSFTPTarget(ctx, xrdpFallback.ID, nil)
+	if err != nil {
+		t.Fatalf("AcquireSFTPTarget(xrdpFallback) after rdpCred invalidation: %v", err)
+	}
+	if dialCount.Load() != dialsBefore+1 {
+		t.Fatalf("expected InvalidateByCredential(%s) to evict fallback xRDP SFTP conn", rdpCred.ID)
+	}
+	hFallback.Release()
+	hFallback2.Release()
+}
+
+func TestTestConnectionXRDP(t *testing.T) {
+	hostPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
+
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == "ssh-ops" && string(pass) == "ssh-pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr, closedPortStr, _ := net.SplitHostPort(closedLn.Addr().String())
+	closedPort, _ := strconv.Atoi(closedPortStr)
+	_ = closedLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = sshLn.Close()
+		_ = rdpLn.Close()
+		wg.Wait()
+	})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := sshLn.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(nc net.Conn) {
+				defer wg.Done()
+				defer nc.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+				}
+			}(c)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := rdpLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	st, _ := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { _ = st.Close() })
+	cph, _ := crypto.NewCipher(bytes.Repeat([]byte{0x88}, 32))
+	encPW, _ := cph.Encrypt([]byte("ssh-pw"))
+	sshCred, _ := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "ssh-pw",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encPW,
+	})
+
+	_, rdpPortStr, _ := net.SplitHostPort(rdpLn.Addr().String())
+	rdpPort, _ := strconv.Atoi(rdpPortStr)
+	_, sshPortStr, _ := net.SplitHostPort(sshLn.Addr().String())
+	sshPort, _ := strconv.Atoi(sshPortStr)
+
+	mgr := NewConnectionManager(st, cph, slog.New(slog.DiscardHandler))
+	t.Cleanup(mgr.CloseAll)
+
+	// 1. xRDP with both RDP TCP and SSH/SFTP reachable -> Reachable=true with combined banner.
+	bothOK, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-both-ok",
+		Protocol:   store.ProtocolRDP,
+		Address:    closedAddr,
+		Port:       rdpPort,
+		TimeoutSec: 5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.TestConnection(ctx, bothOK.ID)
+	if err != nil {
+		t.Fatalf("TestConnection bothOK: %v", err)
+	}
+	if !res.Reachable || !strings.Contains(res.ServerBanner, "RDP TCP reachable") || !strings.Contains(res.ServerBanner, "SSH-") {
+		t.Fatalf("expected Reachable=true with RDP + SSH banner, got %+v", res)
+	}
+
+	// 2. xRDP with DisableSFTP=true and unreachable SSH port -> skips SSH check, returns Reachable=true.
+	disabledSFTP, err := st.CreateHost(ctx, store.HostInput{
+		Name:        "xrdp-disable-sftp",
+		Protocol:    store.ProtocolRDP,
+		Address:     closedAddr,
+		Port:        rdpPort,
+		DisableSFTP: true,
+		TimeoutSec:  5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         closedPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = mgr.TestConnection(ctx, disabledSFTP.ID)
+	if err != nil {
+		t.Fatalf("TestConnection disabledSFTP: %v", err)
+	}
+	if !res.Reachable || res.ServerBanner != "RDP TCP reachable" {
+		t.Fatalf("expected Reachable=true skipping SSH when DisableSFTP=true, got %+v", res)
+	}
+
+	// 3. xRDP without SSH auth and unreachable SSH port -> skips SSH check, returns Reachable=true.
+	noAuth, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-no-ssh-auth",
+		Protocol:   store.ProtocolRDP,
+		Address:    closedAddr,
+		Port:       rdpPort,
+		TimeoutSec: 5,
+		RDPOptions: &store.RDPOptions{
+			ServerType: store.RDPServerXRDP,
+			SSHPort:    closedPort,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = mgr.TestConnection(ctx, noAuth.ID)
+	if err != nil {
+		t.Fatalf("TestConnection noAuth: %v", err)
+	}
+	if !res.Reachable || res.ServerBanner != "RDP TCP reachable" {
+		t.Fatalf("expected Reachable=true skipping SSH when unconfigured, got %+v", res)
+	}
+
+	// 4. xRDP with reachable RDP TCP but unreachable SSH port -> Reachable=false, clearly indicates SSH/SFTP error.
+	sshFail, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-ssh-fail",
+		Protocol:   store.ProtocolRDP,
+		Address:    closedAddr,
+		Port:       rdpPort,
+		TimeoutSec: 5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         closedPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = mgr.TestConnection(ctx, sshFail.ID)
+	if err != nil {
+		t.Fatalf("TestConnection sshFail: %v", err)
+	}
+	if res.Reachable || !strings.Contains(res.Error, "SSH/SFTP") {
+		t.Fatalf("expected Reachable=false with SSH/SFTP error source, got %+v", res)
+	}
+
+	// 5. xRDP with unreachable RDP port -> Reachable=false, clearly indicates RDP error.
+	rdpFail, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-rdp-fail",
+		Protocol:   store.ProtocolRDP,
+		Address:    closedAddr,
+		Port:       closedPort,
+		TimeoutSec: 5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshPort,
+			SSHUsername:     "ssh-ops",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = mgr.TestConnection(ctx, rdpFail.ID)
+	if err != nil {
+		t.Fatalf("TestConnection rdpFail: %v", err)
+	}
+	if res.Reachable || !strings.Contains(res.Error, "RDP") {
+		t.Fatalf("expected Reachable=false with RDP error source, got %+v", res)
 	}
 }
 

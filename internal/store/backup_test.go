@@ -428,4 +428,159 @@ func TestImportSnapshotEdgeCases(t *testing.T) {
 			t.Fatalf("expected all skipped, got %+v", sum)
 		}
 	})
+
+	t.Run("xRDP backup export, import credential remap, and legacy compatibility", func(t *testing.T) {
+		st1 := openTestStore(t)
+		rdpCred, err := st1.CreateCredential(ctx, CredentialRecord{
+			Name:            "rdp-pw-cred",
+			AuthType:        AuthPassword,
+			SecretEncrypted: []byte("rdp-pw"),
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential rdp: %v", err)
+		}
+		sshCred, err := st1.CreateCredential(ctx, CredentialRecord{
+			Name:            "xrdp-ssh-key",
+			AuthType:        AuthPrivateKey,
+			SecretEncrypted: []byte("pem"),
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential ssh: %v", err)
+		}
+
+		xrdpHost, err := st1.CreateHost(ctx, HostInput{
+			Name:         "ubuntu-xrdp",
+			Protocol:     ProtocolRDP,
+			Address:      "10.10.1.5",
+			Username:     "rdpuser",
+			CredentialID: rdpCred.ID,
+			RDPOptions: &RDPOptions{
+				ServerType:      RDPServerXRDP,
+				SSHPort:         2222,
+				SSHUsername:     "sshops",
+				SSHCredentialID: sshCred.ID,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateHost xrdp: %v", err)
+		}
+
+		snap, err := st1.ExportSnapshot(ctx)
+		if err != nil {
+			t.Fatalf("ExportSnapshot: %v", err)
+		}
+		importCreds := make([]ImportCredentialItem, 0, len(snap.Credentials))
+		for _, c := range snap.Credentials {
+			importCreds = append(importCreds, ImportCredentialItem{
+				ID:                  c.ID,
+				Name:                c.Name,
+				AuthType:            c.AuthType,
+				SecretEncrypted:     c.SecretEncrypted,
+				KeyFilePath:         c.KeyFilePath,
+				PassphraseEncrypted: c.PassphraseEncrypted,
+				TOTPSecretEncrypted: c.TOTPSecretEncrypted,
+				HasSecretMaterial:   true,
+			})
+		}
+
+		// Merge into a store where credentials already exist with the same names but DIFFERENT IDs -> must remap rdp_ssh_credential_id!
+		st2 := openTestStore(t)
+		localRDPCred, err := st2.CreateCredential(ctx, CredentialRecord{
+			Name:            "rdp-pw-cred",
+			AuthType:        AuthPassword,
+			SecretEncrypted: []byte("local-rdp-pw"),
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential local rdp: %v", err)
+		}
+		localSSHCred, err := st2.CreateCredential(ctx, CredentialRecord{
+			Name:            "xrdp-ssh-key",
+			AuthType:        AuthPrivateKey,
+			SecretEncrypted: []byte("local-pem"),
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential local ssh: %v", err)
+		}
+
+		// Also include a legacy RDP host lacking server_type / ssh_* fields.
+		hosts := append([]SSHHost{}, snap.Hosts...)
+		hosts = append(hosts, SSHHost{
+			ID:       "legacy-rdp-host",
+			Name:     "legacy-win-rdp",
+			Protocol: ProtocolRDP,
+			Address:  "10.10.1.99",
+			Port:     3389,
+		})
+
+		if _, err := st2.ImportSnapshot(ctx, ImportSnapshotData{
+			IncludeSecrets: true,
+			Folders:        snap.Folders,
+			Credentials:    importCreds,
+			Hosts:          hosts,
+		}, BackupModeMerge, BackupConflictSkip); err != nil {
+			t.Fatalf("ImportSnapshot merge: %v", err)
+		}
+
+		gotXRDP, err := st2.GetHost(ctx, xrdpHost.ID)
+		if err != nil {
+			t.Fatalf("GetHost xrdp: %v", err)
+		}
+		if gotXRDP.CredentialID != localRDPCred.ID {
+			t.Fatalf("expected remapped RDP credential_id %q, got %q", localRDPCred.ID, gotXRDP.CredentialID)
+		}
+		if gotXRDP.RDPOptions == nil || gotXRDP.RDPOptions.ServerType != RDPServerXRDP ||
+			gotXRDP.RDPOptions.SSHPort != 2222 || gotXRDP.RDPOptions.SSHUsername != "sshops" ||
+			gotXRDP.RDPOptions.SSHCredentialID != localSSHCred.ID {
+			t.Fatalf("expected remapped xRDP SSH options, got %+v", gotXRDP.RDPOptions)
+		}
+		if err := st2.DeleteCredential(ctx, localSSHCred.ID); !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected ErrConflict deleting remapped rdp_ssh_credential_id, got %v", err)
+		}
+
+		gotLegacy, err := st2.GetHost(ctx, "legacy-rdp-host")
+		if err != nil {
+			t.Fatalf("GetHost legacy-rdp-host: %v", err)
+		}
+		if gotLegacy.RDPOptions == nil || gotLegacy.RDPOptions.ServerType != RDPServerWindows || gotLegacy.SupportsSFTP() {
+			t.Fatalf("expected legacy RDP host to import as windows without SFTP, got %+v", gotLegacy.RDPOptions)
+		}
+
+		// Replace import also preserves xRDP options, and missing ssh_credential_id is rejected.
+		st3 := openTestStore(t)
+		if _, err := st3.ImportSnapshot(ctx, ImportSnapshotData{
+			IncludeSecrets: true,
+			Folders:        snap.Folders,
+			Credentials:    importCreds,
+			Hosts:          snap.Hosts,
+		}, BackupModeReplace, BackupConflictOverwrite); err != nil {
+			t.Fatalf("ImportSnapshot replace: %v", err)
+		}
+		replaced, err := st3.GetHost(ctx, xrdpHost.ID)
+		if err != nil {
+			t.Fatalf("GetHost replaced xrdp: %v", err)
+		}
+		if replaced.RDPOptions == nil || replaced.RDPOptions.SSHCredentialID != sshCred.ID || replaced.RDPOptions.SSHPort != 2222 {
+			t.Fatalf("unexpected replaced xrdp options: %+v", replaced.RDPOptions)
+		}
+
+		if _, err := st3.ImportSnapshot(ctx, ImportSnapshotData{
+			IncludeSecrets: true,
+			Hosts: []SSHHost{
+				{
+					ID:       "bad-xrdp-import",
+					Name:     "bad-xrdp",
+					Protocol: ProtocolRDP,
+					Address:  "10.10.1.8",
+					Port:     3389,
+					RDPOptions: &RDPOptions{
+						ServerType:      RDPServerXRDP,
+						SSHUsername:     "ops",
+						SSHCredentialID: "missing-cred",
+					},
+				},
+			},
+		}, BackupModeReplace, BackupConflictOverwrite); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid importing xRDP host with missing ssh_credential_id, got %v", err)
+		}
+	})
 }

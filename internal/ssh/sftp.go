@@ -382,7 +382,7 @@ func (m *SFTPManager) acquireClient(ctx context.Context, hostID string) (*pooled
 			err    error
 		)
 		for attempt := 0; attempt < 2; attempt++ {
-			handle, err = m.connMgr.AcquireTarget(ctx, hostID, func(kaErr error) {
+			handle, err = m.connMgr.AcquireSFTPTarget(ctx, hostID, func(kaErr error) {
 				if m.logger != nil {
 					m.logger.Debug("sftp underlying ssh disconnected", "host_id", hostID, "err", kaErr)
 				}
@@ -392,7 +392,7 @@ func (m *SFTPManager) acquireClient(ctx context.Context, hostID string) (*pooled
 			})
 			if err != nil {
 				wrappedErr := err
-				if !errors.Is(err, store.ErrNotFound) {
+				if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, ErrSFTPUnsupported) {
 					wrappedErr = fmt.Errorf("%w: %v", ErrSFTPConnect, err)
 				}
 				m.mu.Lock()

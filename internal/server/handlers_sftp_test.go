@@ -534,3 +534,120 @@ func TestSFTPUnsupportedHTTPGracefulResponse(t *testing.T) {
 		t.Fatalf("unsupported mkdir status = %d, want 501 (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHandleSFTPXRDPAndUnsupportedHTTP(t *testing.T) {
+	env := setupHTTPTestServer(t)
+	ctx := context.Background()
+
+	sshHost, err := env.srv.store.GetHost(ctx, env.hostID)
+	if err != nil {
+		t.Fatalf("GetHost: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.sftpRoot, "xrdp-http.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	encSSH, _ := env.srv.cipher.Encrypt([]byte("pw"))
+	sshCred, err := env.srv.store.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "http-xrdp-ssh",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encSSH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	winHost, err := env.srv.store.CreateHost(ctx, store.HostInput{
+		Name:         "http-win-rdp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "tester",
+		CredentialID: sshHost.CredentialID,
+		RDPOptions:   &store.RDPOptions{ServerType: store.RDPServerWindows},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpNoAuth, err := env.srv.store.CreateHost(ctx, store.HostInput{
+		Name:       "http-xrdp-noauth",
+		Protocol:   store.ProtocolRDP,
+		Address:    "127.0.0.1",
+		Port:       3389,
+		Username:   "tester",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerXRDP, SSHPort: sshHost.Port},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpDisabled, err := env.srv.store.CreateHost(ctx, store.HostInput{
+		Name:        "http-xrdp-disabled",
+		Protocol:    store.ProtocolRDP,
+		Address:     "127.0.0.1",
+		Port:        3389,
+		DisableSFTP: true,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshHost.Port,
+			SSHUsername:     "tester",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrdpReady, err := env.srv.store.CreateHost(ctx, store.HostInput{
+		Name:       "http-xrdp-ready",
+		Protocol:   store.ProtocolRDP,
+		Address:    "127.0.0.1",
+		Port:       3389,
+		TimeoutSec: 5,
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         sshHost.Port,
+			SSHUsername:     "tester",
+			SSHCredentialID: sshCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{winHost.ID, xrdpNoAuth.ID, xrdpDisabled.ID} {
+		req := httptest.NewRequest(http.MethodGet, "/api/hosts/"+id+"/sftp/list", nil)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("host %s list status = %d, want 200 (%s)", id, rec.Code, rec.Body.String())
+		}
+		var res appSSH.SFTPListResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode list response: %v", err)
+		}
+		if res.Supported || res.UnsupportedReason == "" {
+			t.Fatalf("host %s expected Supported=false and non-empty reason, got %+v", id, res)
+		}
+
+		req = httptest.NewRequest(http.MethodPost, "/api/hosts/"+id+"/sftp/mkdir", bytes.NewBufferString(`{"path":"/tmp/x","recursive":true}`))
+		rec = httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("host %s mkdir status = %d, want 501 (%s)", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Configured xRDP host lists directory successfully over HTTP.
+	req := httptest.NewRequest(http.MethodGet, "/api/hosts/"+xrdpReady.ID+"/sftp/list", nil)
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("xrdpReady list status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var res appSSH.SFTPListResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode xrdpReady list response: %v", err)
+	}
+	if !res.Supported || len(res.Entries) == 0 || res.Entries[0].Name != "xrdp-http.txt" {
+		t.Fatalf("unexpected xrdpReady list result: %+v", res)
+	}
+}
