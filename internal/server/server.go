@@ -17,6 +17,7 @@ import (
 	"testbench/internal/rdp"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
+	"testbench/internal/updater"
 	"testbench/internal/version"
 	"testbench/internal/vnc"
 )
@@ -37,6 +38,8 @@ type Options struct {
 	EditManager *edit.Manager
 	// PopoutManager optionally wires native popout window endpoints.
 	PopoutManager *popout.Manager
+	// UpdaterManager optionally wires GitHub Releases auto-updater endpoints.
+	UpdaterManager *updater.Manager
 	// StaticFS optionally serves embedded SPA static files for non-API/WS routes.
 	StaticFS fs.FS
 }
@@ -52,6 +55,7 @@ type Server struct {
 	vncMgr      *vnc.Manager
 	editMgr     *edit.Manager
 	popoutMgr   *popout.Manager
+	updaterMgr  *updater.Manager
 	logger      *slog.Logger
 	opts        Options
 	mux         *http.ServeMux
@@ -98,6 +102,7 @@ func NewWithOptions(
 		vncMgr:      opts.VNCManager,
 		editMgr:     opts.EditManager,
 		popoutMgr:   opts.PopoutManager,
+		updaterMgr:  opts.UpdaterManager,
 		logger:      logger,
 		opts:        opts,
 		mux:         http.NewServeMux(),
@@ -175,7 +180,7 @@ func allowsQueryToken(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" || p == "/api/popout/events" {
+	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" || p == "/api/popout/events" || p == "/api/updater/events" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/ws/sessions/"); ok {
@@ -194,6 +199,8 @@ func allowsQueryToken(r *http.Request) bool {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 
 	s.mux.HandleFunc("GET /api/folders", s.handleListFolders)
 	s.mux.HandleFunc("POST /api/folders", s.handleCreateFolder)
@@ -258,6 +265,12 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /api/backup/export", s.handleBackupExport)
 	s.mux.HandleFunc("POST /api/backup/import", s.handleBackupImport)
+
+	s.mux.HandleFunc("GET /api/updater/status", s.handleUpdaterStatus)
+	s.mux.HandleFunc("POST /api/updater/check", s.handleUpdaterCheck)
+	s.mux.HandleFunc("POST /api/updater/download", s.handleUpdaterDownload)
+	s.mux.HandleFunc("POST /api/updater/apply", s.handleUpdaterApply)
+	s.mux.HandleFunc("GET /api/updater/events", s.handleUpdaterEvents)
 
 	var staticHandler http.Handler
 	if s.opts.StaticFS != nil {

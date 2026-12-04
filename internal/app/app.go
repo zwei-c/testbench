@@ -14,6 +14,8 @@ import (
 	"testbench/internal/server"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
+	"testbench/internal/updater"
+	"testbench/internal/version"
 	"testbench/internal/vnc"
 )
 
@@ -25,6 +27,7 @@ type CoreConfig struct {
 	TempDir       string
 	DetachTTL     time.Duration
 	SFTPIdleTTL   time.Duration
+	UpdaterConfig updater.Config
 	ServerOptions server.Options
 }
 
@@ -38,6 +41,7 @@ type Core struct {
 	EditMgr     *edit.Manager
 	EmbedRDPMgr *rdp.EmbedManager
 	VNCMgr      *vnc.Manager
+	UpdaterMgr  *updater.Manager
 	Server      *server.Server
 	Logger      *slog.Logger
 
@@ -75,6 +79,11 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	editMgr := edit.NewManager(st, sftpMgr, tempDir, logger)
 	embedRdpMgr := rdp.NewEmbedManager(st, cipher, sshMgr, logger)
 	vncMgr := vnc.NewManager(st, cipher, sshMgr, logger)
+	updCfg := cfg.UpdaterConfig
+	if updCfg.CurrentVersion == "" {
+		updCfg.CurrentVersion = version.Version
+	}
+	updaterMgr := updater.NewManager(updCfg, logger)
 
 	srvOpts := cfg.ServerOptions
 	if srvOpts.EditManager == nil {
@@ -85,6 +94,9 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	}
 	if srvOpts.VNCManager == nil {
 		srvOpts.VNCManager = vncMgr
+	}
+	if srvOpts.UpdaterManager == nil {
+		srvOpts.UpdaterManager = updaterMgr
 	}
 	srv := server.NewWithOptions(st, cipher, sshMgr, sesMgr, sftpMgr, logger, srvOpts)
 
@@ -97,6 +109,7 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 		EditMgr:     editMgr,
 		EmbedRDPMgr: embedRdpMgr,
 		VNCMgr:      vncMgr,
+		UpdaterMgr:  updaterMgr,
 		Server:      srv,
 		Logger:      logger,
 	}, nil
@@ -108,6 +121,9 @@ func (c *Core) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		if c.UpdaterMgr != nil {
+			c.UpdaterMgr.Close()
+		}
 		if c.EmbedRDPMgr != nil {
 			c.EmbedRDPMgr.CloseAll()
 		}

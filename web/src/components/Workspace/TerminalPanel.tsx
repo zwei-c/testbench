@@ -11,8 +11,14 @@ import {
 } from "lucide-react";
 import { isDesktop } from "../../runtime/desktop";
 import { usePopoutStore } from "../../stores/popoutStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
+import { formatKeyCombo } from "../../utils/keybindings";
+import {
+  registerReconnectTarget,
+  unregisterReconnectTarget,
+} from "../../utils/reconnectRegistry";
 import { SearchBar } from "./SearchBar";
 
 export interface TerminalPanelParams {
@@ -35,6 +41,10 @@ export function TerminalPanel({
   const popoutInfo = usePopoutStore((s) => s.popouts[params.panelId]);
   const popoutOpening = usePopoutStore((s) =>
     Boolean(s.openingPanels[params.panelId])
+  );
+  const reconnectCombo = useSettingsStore((s) => s.keybindings.reconnectSession);
+  const terminalSearchCombo = useSettingsStore(
+    (s) => s.keybindings.terminalSearch
   );
   const prevPoppedOutRef = useRef(Boolean(popoutInfo));
 
@@ -100,7 +110,7 @@ export function TerminalPanel({
     Boolean(meta?.sessionId) &&
     (status === "active" || status === "connecting");
 
-  function handleReconnect() {
+  const handleReconnect = useCallback(() => {
     void terminalRegistry.startNewSession(
       params.panelId,
       params.hostId,
@@ -108,7 +118,17 @@ export function TerminalPanel({
       params.hostAddress,
       true
     );
-  }
+  }, [params.hostAddress, params.hostId, params.hostName, params.panelId]);
+
+  useEffect(() => {
+    registerReconnectTarget(params.panelId, {
+      isDisconnected: isDisconnected && !popoutInfo,
+      isInputBlocked: searchOpen,
+      isTerminal: true,
+      reconnect: handleReconnect,
+    });
+    return () => unregisterReconnectTarget(params.panelId);
+  }, [handleReconnect, isDisconnected, params.panelId, popoutInfo, searchOpen]);
 
   async function handlePopout() {
     if (!meta?.sessionId) return;
@@ -199,7 +219,7 @@ export function TerminalPanel({
               className="ml-3 flex shrink-0 items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
             >
               <RefreshCw aria-hidden="true" className="h-3 w-3" />
-              重新連線
+              重新連線 ({formatKeyCombo(reconnectCombo)})
             </button>
           )}
         </div>
@@ -232,7 +252,7 @@ export function TerminalPanel({
           <button
             type="button"
             onClick={() => setSearchOpen(true)}
-            title="搜尋終端輸出 (Ctrl+Shift+F)"
+            title={`搜尋終端輸出 (${formatKeyCombo(terminalSearchCombo)})`}
             aria-label="搜尋終端輸出"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-1 text-[var(--text-muted)] opacity-60 transition-opacity hover:opacity-100 hover:text-[var(--text-primary)] focus-visible:opacity-100"
           >

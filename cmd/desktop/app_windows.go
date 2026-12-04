@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -354,6 +356,62 @@ func (a *DesktopApp) PickExternalEditor() (string, error) {
 		return "", fmt.Errorf("open editor picker: %w", err)
 	}
 	return selectedPath, nil
+}
+
+// WindowMinimise minimizes the main desktop window.
+func (a *DesktopApp) WindowMinimise() error {
+	ctx, ok := a.context()
+	if !ok {
+		return errDesktopNotReady
+	}
+	wailsrt.WindowMinimise(ctx)
+	return nil
+}
+
+// WindowToggleMaximise toggles maximized state on the main desktop window and returns the new state.
+func (a *DesktopApp) WindowToggleMaximise() (bool, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return false, errDesktopNotReady
+	}
+	wailsrt.WindowToggleMaximise(ctx)
+	return wailsrt.WindowIsMaximised(ctx), nil
+}
+
+// WindowIsMaximised reports whether the main desktop window is currently maximized.
+func (a *DesktopApp) WindowIsMaximised() (bool, error) {
+	ctx, ok := a.context()
+	if !ok {
+		return false, errDesktopNotReady
+	}
+	return wailsrt.WindowIsMaximised(ctx), nil
+}
+
+// WindowClose closes the main desktop window (triggering OnBeforeClose checks).
+func (a *DesktopApp) WindowClose() error {
+	ctx, ok := a.context()
+	if !ok {
+		return errDesktopNotReady
+	}
+	wailsrt.Quit(ctx)
+	return nil
+}
+
+// OpenExternalURL opens a validated HTTP/HTTPS URL in the user's default browser.
+func (a *DesktopApp) OpenExternalURL(rawURL string) error {
+	ctx, ok := a.context()
+	if !ok {
+		return errDesktopNotReady
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("無效的網址：%w", err)
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return fmt.Errorf("僅允許開啟 http/https 網址")
+	}
+	wailsrt.BrowserOpenURL(ctx, parsed.String())
+	return nil
 }
 
 func finalizeTempDownload(outFile *os.File, targetPath string, streamErr error) error {

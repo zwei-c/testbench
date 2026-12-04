@@ -16,8 +16,14 @@ import { isDesktop } from "../../runtime/desktop";
 import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
+import {
+  formatKeyCombo,
+  isEditableInputTarget,
+  matchesKeyCombo,
+} from "../../utils/keybindings";
 import { AuthChallengeModal } from "../Modals/AuthChallengeModal";
 import { EditSyncToast } from "../Sidebar/EditSyncToast";
 import { SftpPane } from "../Sidebar/SftpPane";
@@ -63,6 +69,7 @@ export function PopoutApp() {
   const surfaceId = `popout-${panelId}`;
 
   const fetchAll = useInventoryStore((s) => s.fetchAll);
+  const keybindings = useSettingsStore((s) => s.keybindings);
   const termMeta = useTerminalStore((s) =>
     panelId ? s.panels[panelId] : undefined
   );
@@ -124,10 +131,19 @@ export function PopoutApp() {
     setSearchOpen((prev) => !prev);
   }, []);
 
-  // Load inventory metadata and connect external-edit SSE events.
+  // Load inventory metadata, shared settings, and connect external-edit SSE events.
   useEffect(() => {
     void fetchAll();
-    if (!isDesktop()) return;
+    void useSettingsStore.getState().loadSettings();
+    const onFocus = () => {
+      void useSettingsStore.getState().loadSettings();
+    };
+    window.addEventListener("focus", onFocus);
+    if (!isDesktop()) {
+      return () => {
+        window.removeEventListener("focus", onFocus);
+      };
+    }
     const stopEditEvents = useEditStore.getState().connectEvents();
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const sessions = Object.values(useEditStore.getState().sessions);
@@ -145,22 +161,45 @@ export function PopoutApp() {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
+      window.removeEventListener("focus", onFocus);
       stopEditEvents();
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   }, [fetchAll]);
 
-  // Ctrl+Shift+W returns the popout window back to the main workspace.
+  // Dynamic close/return-to-main and disconnected-session reconnect shortcuts inside popout.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "w") {
+      if (document.querySelector('[role="dialog"]')) return;
+      const kb = useSettingsStore.getState().keybindings;
+
+      if (matchesKeyCombo(e, kb.closePanel)) {
         e.preventDefault();
         handleReturnToMain();
+        return;
+      }
+
+      if (
+        !e.repeat &&
+        kind === "ssh" &&
+        termStatusRef.current &&
+        !searchOpen &&
+        matchesKeyCombo(e, kb.reconnectSession) &&
+        !isEditableInputTarget(e.target, { allowXtermTextarea: true })
+      ) {
+        e.preventDefault();
+        void terminalRegistry.startNewSession(
+          panelId,
+          hostId,
+          hostName,
+          hostAddress,
+          true
+        );
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleReturnToMain]);
+  }, [handleReturnToMain, hostAddress, hostId, hostName, kind, panelId, searchOpen]);
 
   // SSH terminal lifecycle inside popout window.
   useEffect(() => {
@@ -330,6 +369,8 @@ export function PopoutApp() {
   const termIsDetached = termStatus === "detached";
   const termIsDisconnected =
     termStatus === "disconnected" || termStatus === "error";
+  const termStatusRef = useRef(false);
+  termStatusRef.current = termIsDisconnected;
 
   const termDotClass =
     termStatus === "active"
@@ -490,7 +531,7 @@ export function PopoutApp() {
                     className="flex shrink-0 items-center gap-1 rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
                   >
                     <RefreshCw aria-hidden="true" className="h-3 w-3" />
-                    重新連線
+                    重新連線 ({formatKeyCombo(keybindings.reconnectSession)})
                   </button>
                 )}
               </div>

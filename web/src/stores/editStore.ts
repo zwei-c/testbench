@@ -2,36 +2,8 @@ import { create } from "zustand";
 import { api } from "../api/client";
 import type { EditEvent, EditSessionInfo } from "../api/types";
 import { shouldRefreshDirOnEditSync } from "../utils/sftpHelpers";
+import { useSettingsStore } from "./settingsStore";
 import { useSftpStore } from "./sftpStore";
-
-const PREFS_STORAGE_KEY = "testbench.externalEditor.v1";
-
-interface EditorPrefs {
-  editorCmd: string;
-  doubleClickToEdit: boolean;
-}
-
-function loadPrefs(): EditorPrefs {
-  try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return { editorCmd: "", doubleClickToEdit: false };
-    const parsed = JSON.parse(raw) as Partial<EditorPrefs>;
-    return {
-      editorCmd: typeof parsed.editorCmd === "string" ? parsed.editorCmd : "",
-      doubleClickToEdit: Boolean(parsed.doubleClickToEdit),
-    };
-  } catch {
-    return { editorCmd: "", doubleClickToEdit: false };
-  }
-}
-
-function savePrefs(prefs: EditorPrefs) {
-  try {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore localStorage quota/availability errors.
-  }
-}
 
 interface EditStoreState {
   sessions: EditSessionInfo[];
@@ -52,8 +24,6 @@ interface EditStoreState {
   hasUnsavedChanges: () => boolean;
 }
 
-const initialPrefs = loadPrefs();
-
 function upsertSession(list: EditSessionInfo[], next: EditSessionInfo): EditSessionInfo[] {
   const idx = list.findIndex((s) => s.id === next.id);
   if (idx === -1) return [next, ...list];
@@ -65,8 +35,8 @@ function upsertSession(list: EditSessionInfo[], next: EditSessionInfo): EditSess
 export const useEditStore = create<EditStoreState>((set, get) => ({
   sessions: [],
   dismissedIds: {},
-  editorCmd: initialPrefs.editorCmd,
-  doubleClickToEdit: initialPrefs.doubleClickToEdit,
+  editorCmd: useSettingsStore.getState().editorCmd,
+  doubleClickToEdit: useSettingsStore.getState().doubleClickToEdit,
 
   fetchSessions: async () => {
     try {
@@ -133,7 +103,11 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
   },
 
   openFile: async (hostId, remotePath) => {
-    const info = await api.edit.open(hostId, remotePath, get().editorCmd);
+    const info = await api.edit.open(
+      hostId,
+      remotePath,
+      useSettingsStore.getState().editorCmd
+    );
     set((s) => ({
       sessions: upsertSession(s.sessions, info),
     }));
@@ -193,13 +167,13 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
 
   setEditorCmd: (cmd) => {
     const trimmed = cmd.trim();
-    savePrefs({ editorCmd: trimmed, doubleClickToEdit: get().doubleClickToEdit });
     set({ editorCmd: trimmed });
+    void useSettingsStore.getState().setEditorCmd(trimmed);
   },
 
   setDoubleClickToEdit: (enabled) => {
-    savePrefs({ editorCmd: get().editorCmd, doubleClickToEdit: enabled });
     set({ doubleClickToEdit: enabled });
+    void useSettingsStore.getState().setDoubleClickToEdit(enabled);
   },
 
   hasUnsavedChanges: () =>
@@ -211,3 +185,16 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
         s.status === "error"
     ),
 }));
+
+useSettingsStore.subscribe((state) => {
+  const cur = useEditStore.getState();
+  if (
+    cur.editorCmd !== state.editorCmd ||
+    cur.doubleClickToEdit !== state.doubleClickToEdit
+  ) {
+    useEditStore.setState({
+      editorCmd: state.editorCmd,
+      doubleClickToEdit: state.doubleClickToEdit,
+    });
+  }
+});

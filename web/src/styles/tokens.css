@@ -91,6 +91,14 @@ optgroup {
   font-family: var(--font-mono);
 }
 
+.wails-drag {
+  --wails-draggable: drag;
+}
+
+.wails-no-drag {
+  --wails-draggable: no-drag;
+}
+
 .sftp-row-cv {
   content-visibility: auto;
   contain-intrinsic-size: auto 32px;

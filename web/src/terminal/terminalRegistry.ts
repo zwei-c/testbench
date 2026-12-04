@@ -10,8 +10,10 @@ import {
   readClipboardText,
   wsUrl,
 } from "../runtime/desktop";
+import { useSettingsStore } from "../stores/settingsStore";
 import { useSftpStore } from "../stores/sftpStore";
 import { useTerminalStore } from "../stores/terminalStore";
+import { matchesKeyCombo } from "../utils/keybindings";
 
 async function readClipboardTextSafely(): Promise<string> {
   try {
@@ -191,11 +193,10 @@ class TerminalRegistry {
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== "keydown") return true;
 
-      const ctrlOrMeta = ev.ctrlKey || ev.metaKey;
-      const key = ev.key.toLowerCase();
+      const kb = useSettingsStore.getState().keybindings;
 
-      // Ctrl+Shift+C -> copy selection
-      if (ctrlOrMeta && ev.shiftKey && key === "c") {
+      // Copy selection
+      if (matchesKeyCombo(ev, kb.terminalCopy)) {
         ev.preventDefault();
         ev.stopPropagation();
         const sel = term.getSelection();
@@ -205,8 +206,8 @@ class TerminalRegistry {
         return false;
       }
 
-      // Ctrl+Shift+V -> paste clipboard
-      if (ctrlOrMeta && ev.shiftKey && key === "v") {
+      // Paste clipboard
+      if (matchesKeyCombo(ev, kb.terminalPaste)) {
         ev.preventDefault();
         ev.stopPropagation();
         void readClipboardTextSafely()
@@ -219,44 +220,58 @@ class TerminalRegistry {
         return false;
       }
 
-      // Ctrl+Shift+F -> open terminal search bar
-      if (ctrlOrMeta && ev.shiftKey && key === "f") {
+      // Open/toggle terminal search bar
+      if (matchesKeyCombo(ev, kb.terminalSearch)) {
         ev.preventDefault();
         ev.stopPropagation();
         inst.onToggleSearch?.();
         return false;
       }
 
-      // Let app-level global shortcuts bubble out to App.tsx without sending escape codes to PTY.
-      if (
-        (ctrlOrMeta &&
-          ev.shiftKey &&
-          (key === "k" || key === "p" || key === "w" || key === "b" || key === "e")) ||
-        (ev.ctrlKey && ev.key === "Tab")
-      ) {
+      // Zoom terminal font size
+      if (matchesKeyCombo(ev, kb.terminalZoomIn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setFontSize(this.fontSize + 1);
+        return false;
+      }
+      if (matchesKeyCombo(ev, kb.terminalZoomOut)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setFontSize(this.fontSize - 1);
+        return false;
+      }
+      if (matchesKeyCombo(ev, kb.terminalZoomReset)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setFontSize(DEFAULT_TERM_FONT_SIZE);
         return false;
       }
 
-      // Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 -> zoom terminal font size
-      if (ctrlOrMeta && !ev.altKey) {
-        if (ev.key === "=" || ev.key === "+") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.setFontSize(this.fontSize + 1);
-          return false;
-        }
-        if (ev.key === "-") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.setFontSize(this.fontSize - 1);
-          return false;
-        }
-        if (ev.key === "0") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.setFontSize(DEFAULT_TERM_FONT_SIZE);
-          return false;
-        }
+      // Reconnect disconnected terminal session without needing to click outside xterm.
+      const panelStatus = useTerminalStore.getState().panels[panelId]?.status;
+      if (
+        (panelStatus === "disconnected" || panelStatus === "error") &&
+        matchesKeyCombo(ev, kb.reconnectSession)
+      ) {
+        ev.preventDefault();
+        return false;
+      }
+
+      // Let app-level global shortcuts bubble out to App.tsx without sending escape codes to PTY.
+      const ctrlOrMeta = ev.ctrlKey || ev.metaKey;
+      const key = ev.key.toLowerCase();
+      const quickHasShiftOrAlt = ev.shiftKey || ev.altKey;
+      if (
+        matchesKeyCombo(ev, kb.closePanel) ||
+        matchesKeyCombo(ev, kb.toggleSidebar) ||
+        matchesKeyCombo(ev, kb.toggleSidebarMode) ||
+        matchesKeyCombo(ev, kb.nextPanel) ||
+        matchesKeyCombo(ev, kb.prevPanel) ||
+        (quickHasShiftOrAlt && matchesKeyCombo(ev, kb.quickSwitcher)) ||
+        (ctrlOrMeta && ev.shiftKey && (key === "k" || key === "p"))
+      ) {
+        return false;
       }
 
       // Plain Ctrl+C passes through so remote receives SIGINT.

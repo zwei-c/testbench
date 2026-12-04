@@ -23,6 +23,7 @@ import type {
   SFTPUploadResponse,
   SSHHost,
   SSHHostInput,
+  UpdaterStatus,
   VNCSessionInfo,
 } from "./types";
 import { apiUrl, authHeaders, downloadUrlWithToken, sseUrl, wsUrl } from "../runtime/desktop";
@@ -481,5 +482,46 @@ export const api = {
         method: "DELETE",
       }),
     eventsUrl: (): string => sseUrl("/api/popout/events"),
+  },
+
+  // Persisted Application Settings
+  settings: {
+    get: async (): Promise<Record<string, unknown>> => {
+      const data = await request<{ settings: Record<string, unknown> }>(
+        "/api/settings"
+      );
+      return data.settings ?? {};
+    },
+    put: async (
+      settings: Record<string, unknown>
+    ): Promise<Record<string, unknown>> => {
+      const data = await request<{ settings: Record<string, unknown> }>(
+        "/api/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify({ settings }),
+        }
+      );
+      return data.settings ?? {};
+    },
+  },
+
+  // GitHub Releases Auto-Updater
+  updater: {
+    status: (): Promise<UpdaterStatus> =>
+      request<UpdaterStatus>("/api/updater/status"),
+    check: (): Promise<UpdaterStatus> =>
+      request<UpdaterStatus>("/api/updater/check", {
+        method: "POST",
+      }),
+    download: (): Promise<UpdaterStatus> =>
+      request<UpdaterStatus>("/api/updater/download", {
+        method: "POST",
+      }),
+    apply: (): Promise<UpdaterStatus> =>
+      request<UpdaterStatus>("/api/updater/apply", {
+        method: "POST",
+      }),
+    eventsUrl: (): string => sseUrl("/api/updater/events"),
   },
 };

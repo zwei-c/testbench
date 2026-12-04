@@ -18,6 +18,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,6 +34,7 @@ import (
 	"testbench/internal/edit"
 	"testbench/internal/popout"
 	"testbench/internal/server"
+	"testbench/internal/updater"
 	"testbench/internal/version"
 	"testbench/web"
 )
@@ -42,13 +44,23 @@ const (
 )
 
 func main() {
+	handled, cleanupPath, remainingArgs, updErr := handleUpdaterCLIArgs(os.Args[1:])
+	if handled {
+		if updErr != nil {
+			showFatalError("Testbench 自動更新失敗", fmt.Sprintf("套用更新時發生錯誤：\n%v", updErr), "")
+			os.Exit(1)
+		}
+		return
+	}
+
 	exePath, err := os.Executable()
 	exeDir := "."
 	if err == nil && exePath != "" {
 		exeDir = filepath.Dir(exePath)
 	}
+	scheduleCleanupStaleFiles(exePath, cleanupPath)
 
-	cfg, err := config.LoadDesktop(exeDir)
+	cfg, err := config.LoadDesktopWithArgs(exeDir, remainingArgs)
 	if err != nil {
 		showFatalError("Testbench 設定錯誤", fmt.Sprintf("無法載入設定：%v", err), "")
 		os.Exit(1)
@@ -72,6 +84,7 @@ func main() {
 		httpServer       *http.Server
 		cancelServerBase context.CancelFunc
 		shutdownOnce     sync.Once
+		updatingQuit     atomic.Bool
 	)
 
 	shutdownRuntime := func() {
@@ -120,6 +133,7 @@ func main() {
 		Height:           860,
 		MinWidth:         960,
 		MinHeight:        620,
+		Frameless:        true,
 		BackgroundColour: &options.RGBA{R: 14, G: 17, B: 22, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: distFS,
@@ -176,6 +190,23 @@ func main() {
 				TempDir:      filepath.Join(cfg.DataDir, "tmp"),
 				DetachTTL:    cfg.DetachTTL,
 				SFTPIdleTTL:  cfg.SFTPIdleTTL,
+				UpdaterConfig: updater.Config{
+					CurrentVersion: version.Version,
+					ExePath:        exePath,
+					ApplyHook: func(_ context.Context, stagedPath, targetExePath string) error {
+						if err := updater.LaunchSelfReplace(stagedPath, targetExePath, os.Getpid()); err != nil {
+							return err
+						}
+						updatingQuit.Store(true)
+						// Allow the loopback HTTP response to flush before terminating the Wails event loop.
+						time.AfterFunc(150*time.Millisecond, func() {
+							if wctx, ok := desktopApp.context(); ok {
+								wailsrt.Quit(wctx)
+							}
+						})
+						return nil
+					},
+				},
 				ServerOptions: server.Options{
 					AuthToken: sessionToken,
 					AllowedOrigins: []string{
@@ -232,6 +263,9 @@ func main() {
 			}()
 		},
 		OnBeforeClose: func(ctx context.Context) bool {
+			if updatingQuit.Load() {
+				return false
+			}
 			stateMu.Lock()
 			c := core
 			l := logger

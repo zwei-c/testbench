@@ -36,6 +36,11 @@ interface DesktopAppBindings {
   SaveBackupFile(defaultName: string, content: string): Promise<SaveResult>;
   OpenBackupFile(): Promise<OpenTextResult>;
   PickExternalEditor(): Promise<string>;
+  WindowMinimise(): Promise<void>;
+  WindowToggleMaximise(): Promise<boolean>;
+  WindowIsMaximised(): Promise<boolean>;
+  WindowClose(): Promise<void>;
+  OpenExternalURL(rawUrl: string): Promise<void>;
 }
 
 export interface PopoutRuntimeConfig extends RuntimeConfig {
@@ -235,4 +240,33 @@ export async function pickExternalEditor(): Promise<string> {
     throw new Error("desktop editor picker is unavailable");
   }
   return bindings.PickExternalEditor();
+}
+
+export async function windowMinimise(): Promise<void> {
+  await getBindings()?.WindowMinimise?.();
+}
+
+export async function windowToggleMaximise(): Promise<boolean> {
+  const fn = getBindings()?.WindowToggleMaximise;
+  if (!fn) return false;
+  return fn();
+}
+
+export async function windowIsMaximised(): Promise<boolean> {
+  const fn = getBindings()?.WindowIsMaximised;
+  if (!fn) return false;
+  return fn();
+}
+
+export async function windowClose(): Promise<void> {
+  await getBindings()?.WindowClose?.();
+}
+
+export async function openExternalURL(rawUrl: string): Promise<void> {
+  const bindings = getBindings();
+  if (bindings?.OpenExternalURL) {
+    await bindings.OpenExternalURL(rawUrl);
+    return;
+  }
+  window.open(rawUrl, "_blank", "noopener,noreferrer");
 }

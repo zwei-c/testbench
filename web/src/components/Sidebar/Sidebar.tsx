@@ -15,16 +15,12 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { Folder, SSHHost } from "../../api/types";
-import {
-  getRuntimeConfig,
-  isDesktop,
-  openDataDir,
-  pickExternalEditor,
-} from "../../runtime/desktop";
+import { getRuntimeConfig, isDesktop } from "../../runtime/desktop";
 import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useSftpStore } from "../../stores/sftpStore";
+import { useUpdaterStore } from "../../stores/updaterStore";
 import { HostContextMenu } from "./HostContextMenu";
 import { HostTree } from "./HostTree";
 import { SftpPane } from "./SftpPane";
@@ -50,6 +46,7 @@ interface SidebarProps {
   onNewFolder: () => void;
   onEditFolder: (folder: Folder) => void;
   onOpenManage: () => void;
+  onOpenUpdates?: () => void;
   onHostDeleted?: (hostId: string) => void;
 }
 
@@ -66,6 +63,7 @@ export function Sidebar({
   onNewFolder,
   onEditFolder,
   onOpenManage,
+  onOpenUpdates,
   onHostDeleted,
 }: SidebarProps) {
   const folders = useInventoryStore((s) => s.folders);
@@ -75,15 +73,11 @@ export function Sidebar({
   const fetchAllInventory = useInventoryStore((s) => s.fetchAll);
   const deleteHost = useInventoryStore((s) => s.deleteHost);
   const editSessions = useEditStore((s) => s.sessions);
-  const editorCmd = useEditStore((s) => s.editorCmd);
-  const doubleClickToEdit = useEditStore((s) => s.doubleClickToEdit);
-  const setEditorCmd = useEditStore((s) => s.setEditorCmd);
-  const setDoubleClickToEdit = useEditStore((s) => s.setDoubleClickToEdit);
   const syncEditSession = useEditStore((s) => s.syncSession);
   const setEditAutoSync = useEditStore((s) => s.setAutoSync);
   const reloadEditSession = useEditStore((s) => s.reloadSession);
   const closeEditSession = useEditStore((s) => s.closeSession);
-  const [editorSettingsOpen, setEditorSettingsOpen] = useState(false);
+  const updaterStatus = useUpdaterStore((s) => s.status);
   const runtimeCfg = getRuntimeConfig();
   const desktopMode = isDesktop();
   const sidebarMode = useSftpStore((s) => s.sidebarMode);
@@ -611,102 +605,31 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Desktop Data Directory & External Editor Prefs Footer */}
+      {/* Compact Desktop Runtime Status Footer */}
       {desktopMode && (
-        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]">
-          {editorSettingsOpen && (
-            <div className="mb-2 space-y-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[11px]">
-              <div className="flex items-center justify-between font-medium text-[var(--text-primary)]">
-                <span>外部編輯器偏好設定</span>
-                <button
-                  type="button"
-                  onClick={() => setEditorSettingsOpen(false)}
-                  aria-label="關閉外部編輯器偏好設定"
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X aria-hidden="true" className="h-3 w-3" />
-                </button>
-              </div>
-              <div className="flex items-center gap-1">
-                <span className="font-mono-tech min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]" title={editorCmd || "系統預設關聯程式"}>
-                  {editorCmd || "系統預設關聯程式"}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void pickExternalEditor()
-                      .then((picked) => {
-                        if (picked) {
-                          setEditorCmd(picked);
-                          showToast("success", "已更新外部編輯器", picked);
-                        }
-                      })
-                      .catch((err) => {
-                        showToast("error", "選擇編輯器失敗", err instanceof Error ? err.message : String(err));
-                      });
-                  }}
-                  className="shrink-0 rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  選擇程式
-                </button>
-                {editorCmd && (
-                  <button
-                    type="button"
-                    onClick={() => setEditorCmd("")}
-                    className="shrink-0 rounded px-1 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    重設
-                  </button>
-                )}
-              </div>
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={doubleClickToEdit}
-                  onChange={(e) => setDoubleClickToEdit(e.target.checked)}
-                  className="accent-[var(--accent)]"
-                />
-                SFTP 雙擊一般檔案改用外部編輯器開啟
-              </label>
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-1">
-            <span className="truncate" title={runtimeCfg.dataDir}>
-              {runtimeCfg.isPortable ? "Portable" : "Desktop"}
-              {runtimeCfg.version ? ` · v${runtimeCfg.version}` : ""}
-            </span>
-            <div className="flex shrink-0 items-center gap-1">
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+          <span className="truncate" title={runtimeCfg.dataDir}>
+            {runtimeCfg.isPortable ? "Portable" : "Desktop"}
+            {runtimeCfg.version ? ` · v${runtimeCfg.version}` : ""}
+          </span>
+          {(updaterStatus.state === "available" ||
+            updaterStatus.state === "ready") &&
+            updaterStatus.latest &&
+            onOpenUpdates && (
               <button
                 type="button"
-                onClick={() => setEditorSettingsOpen((v) => !v)}
-                title="外部編輯器偏好設定"
-                aria-label="外部編輯器偏好設定"
-                aria-expanded={editorSettingsOpen}
-                className={`rounded p-1 hover:bg-[var(--bg-hover)] ${
-                  editorSettingsOpen ? "text-[var(--accent)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                onClick={onOpenUpdates}
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                  updaterStatus.state === "ready"
+                    ? "bg-[var(--status-active)]/15 text-[var(--status-active)] hover:bg-[var(--status-active)]/25"
+                    : "bg-[var(--accent)]/15 text-[var(--accent)] hover:bg-[var(--accent)]/25"
                 }`}
               >
-                <FileEdit aria-hidden="true" className="h-3 w-3" />
+                {updaterStatus.state === "ready"
+                  ? `重啟更新 v${updaterStatus.latest.version}`
+                  : `新版 v${updaterStatus.latest.version}`}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void openDataDir().catch((err) => {
-                    showToast(
-                      "error",
-                      "無法開啟資料目錄",
-                      err instanceof Error ? err.message : String(err)
-                    );
-                  });
-                }}
-                title={runtimeCfg.dataDir || "開啟資料目錄"}
-                className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <FolderOpen aria-hidden="true" className="h-3 w-3" />
-                資料目錄
-              </button>
-            </div>
-          </div>
+            )}
         </div>
       )}
 

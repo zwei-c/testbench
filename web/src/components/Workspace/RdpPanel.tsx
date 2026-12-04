@@ -13,7 +13,13 @@ import { isDesktop } from "../../runtime/desktop";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { usePopoutStore } from "../../stores/popoutStore";
 import { useRdpStore } from "../../stores/rdpStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useSftpStore } from "../../stores/sftpStore";
+import { formatKeyCombo } from "../../utils/keybindings";
+import {
+  registerReconnectTarget,
+  unregisterReconnectTarget,
+} from "../../utils/reconnectRegistry";
 
 export interface RdpPanelParams {
   panelId: string;
@@ -48,6 +54,7 @@ export function RdpPanel({
   const updateEmbeddedBounds = useRdpStore((s) => s.updateEmbeddedBounds);
   const setWindowMode = useRdpStore((s) => s.setWindowMode);
   const focusPopout = useRdpStore((s) => s.focusPopout);
+  const reconnectCombo = useSettingsStore((s) => s.keybindings.reconnectSession);
 
   const [modeBusy, setModeBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -220,30 +227,42 @@ export function RdpPanel({
     }
   }, [info?.sftp_available, isXrdp, panelApi, params.hostId, state]);
 
-  function handleReconnect(promptCreds = false) {
-    setActionError(null);
-    const el = viewportRef.current;
-    const rect = el?.getBoundingClientRect() ?? {
-      left: 0,
-      top: 0,
-      width: 800,
-      height: 600,
-    };
-    void openEmbedded({
-      panel_id: params.panelId,
-      host_id: params.hostId,
-      prompt_credentials: promptCreds || Boolean(params.promptCredentials),
-      bounds: {
-        x: rect.left,
-        y: rect.top,
-        width: Math.max(rect.width, 64),
-        height: Math.max(rect.height, 64),
-        viewport_width: window.innerWidth,
-        viewport_height: window.innerHeight,
-        visible: Boolean(panelApi.isVisible),
-      },
-    }).catch(() => {});
-  }
+  const handleReconnect = useCallback(
+    (promptCreds = false) => {
+      setActionError(null);
+      const el = viewportRef.current;
+      const rect = el?.getBoundingClientRect() ?? {
+        left: 0,
+        top: 0,
+        width: 800,
+        height: 600,
+      };
+      void openEmbedded({
+        panel_id: params.panelId,
+        host_id: params.hostId,
+        prompt_credentials: promptCreds || Boolean(params.promptCredentials),
+        bounds: {
+          x: rect.left,
+          y: rect.top,
+          width: Math.max(rect.width, 64),
+          height: Math.max(rect.height, 64),
+          viewport_width: window.innerWidth,
+          viewport_height: window.innerHeight,
+          visible: Boolean(panelApi.isVisible),
+        },
+      }).catch(() => {});
+    },
+    [openEmbedded, panelApi, params.hostId, params.panelId, params.promptCredentials]
+  );
+
+  useEffect(() => {
+    registerReconnectTarget(params.panelId, {
+      isDisconnected: isEnded && !isPoppedOut,
+      isInputBlocked: false,
+      reconnect: () => handleReconnect(false),
+    });
+    return () => unregisterReconnectTarget(params.panelId);
+  }, [handleReconnect, isEnded, isPoppedOut, params.panelId]);
 
   async function handleSetWindowMode(targetMode: EmbedRDPWindowMode) {
     setModeBusy(true);
@@ -516,7 +535,7 @@ export function RdpPanel({
                 className="flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
               >
                 <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                重新連線
+                重新連線 ({formatKeyCombo(reconnectCombo)})
               </button>
               <button
                 type="button"

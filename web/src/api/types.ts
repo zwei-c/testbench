@@ -388,3 +388,46 @@ export interface PopoutEvent {
   host_id: string;
   session_id?: string;
 }
+
+export type UpdaterState =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "applying"
+  | "error";
+
+export interface UpdaterReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  notes: string;
+  html_url: string;
+  published_at: string;
+  asset_name: string;
+  asset_size: number;
+  download_url: string;
+  checksum_url: string;
+  expected_sha256: string;
+}
+
+export interface UpdaterStatus {
+  current_version: string;
+  state: UpdaterState;
+  can_self_update: boolean;
+  cant_self_update_reason?: string;
+  latest?: UpdaterReleaseInfo;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  staged_path?: string;
+  error?: string;
+  last_checked_at?: string;
+}
+
+export interface UpdaterEvent {
+  type: string;
+  status: UpdaterStatus;
+}

@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DockviewApi } from "dockview-react";
 import { Monitor, X } from "lucide-react";
 import type { Folder, SSHHost } from "./api/types";
+import { TitleBar } from "./components/Layout/TitleBar";
+import { AboutModal } from "./components/Modals/AboutModal";
 import { AuthChallengeModal } from "./components/Modals/AuthChallengeModal";
 import { FolderModal } from "./components/Modals/FolderModal";
 import { HostModal } from "./components/Modals/HostModal";
 import { ManageModal } from "./components/Modals/ManageModal";
 import { QuickSwitcherModal } from "./components/Modals/QuickSwitcherModal";
+import { SettingsModal, type SettingsTab } from "./components/Modals/SettingsModal";
 import { EditSyncToast } from "./components/Sidebar/EditSyncToast";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import { DockWorkspace } from "./components/Workspace/DockWorkspace";
@@ -18,8 +21,16 @@ import { useEditStore } from "./stores/editStore";
 import { useInventoryStore } from "./stores/inventoryStore";
 import { usePopoutStore } from "./stores/popoutStore";
 import { useRdpStore } from "./stores/rdpStore";
+import { useSettingsStore } from "./stores/settingsStore";
 import { useSftpStore } from "./stores/sftpStore";
+import { useUpdaterStore } from "./stores/updaterStore";
 import { terminalRegistry } from "./terminal/terminalRegistry";
+import {
+  comboHasModifier,
+  isEditableInputTarget,
+  matchesKeyCombo,
+} from "./utils/keybindings";
+import { getReconnectTarget } from "./utils/reconnectRegistry";
 
 export default function App() {
   const fetchAll = useInventoryStore((s) => s.fetchAll);
@@ -33,10 +44,14 @@ export default function App() {
   const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [aboutOpen, setAboutOpen] = useState(false);
 
   const otherModalOpenRef = useRef(false);
   const quickSwitcherOpenRef = useRef(false);
-  otherModalOpenRef.current = hostModalOpen || manageOpen || folderModalOpen;
+  otherModalOpenRef.current =
+    hostModalOpen || manageOpen || folderModalOpen || settingsOpen || aboutOpen;
   quickSwitcherOpenRef.current = quickSwitcherOpen;
 
   const autoReturnedNotice = useRdpStore((s) => s.autoReturnedNotice);
@@ -79,18 +94,54 @@ export default function App() {
 
   useEffect(() => {
     void fetchAll();
+    let autoCheckTimer: number | null = null;
+    let disposed = false;
+
+    void useSettingsStore
+      .getState()
+      .loadSettings()
+      .then(() => {
+        if (
+          disposed ||
+          !isDesktop() ||
+          isPopoutWindow() ||
+          !useSettingsStore.getState().autoCheckUpdates
+        ) {
+          return;
+        }
+        autoCheckTimer = window.setTimeout(() => {
+          if (!disposed) {
+            void useUpdaterStore.getState().checkForUpdates({ silent: true });
+          }
+        }, 2500);
+      });
+
     if (isDesktop()) {
       const stopRdp = useRdpStore.getState().connectEmbedEvents();
       const stopEdit = useEditStore.getState().connectEvents();
       const stopPopout = !isPopoutWindow()
         ? usePopoutStore.getState().connectEvents()
         : () => {};
+      const stopUpdater = !isPopoutWindow()
+        ? useUpdaterStore.getState().connectEvents()
+        : () => {};
       return () => {
+        disposed = true;
+        if (autoCheckTimer !== null) {
+          window.clearTimeout(autoCheckTimer);
+        }
         stopRdp();
         stopEdit();
         stopPopout();
+        stopUpdater();
       };
     }
+    return () => {
+      disposed = true;
+      if (autoCheckTimer !== null) {
+        window.clearTimeout(autoCheckTimer);
+      }
+    };
   }, [fetchAll]);
 
   useEffect(() => {
@@ -107,8 +158,11 @@ export default function App() {
   useEffect(() => {
     useRdpStore
       .getState()
-      .setOcclusionReason("modal", hostModalOpen || manageOpen || folderModalOpen);
-  }, [hostModalOpen, manageOpen, folderModalOpen]);
+      .setOcclusionReason(
+        "modal",
+        hostModalOpen || manageOpen || folderModalOpen || settingsOpen || aboutOpen
+      );
+  }, [hostModalOpen, manageOpen, folderModalOpen, settingsOpen, aboutOpen]);
 
   useEffect(() => {
     useRdpStore.getState().setOcclusionReason("quickSwitcher", quickSwitcherOpen);
@@ -116,36 +170,71 @@ export default function App() {
 
   useEffect(() => {
     function onGlobalKeyDown(e: KeyboardEvent) {
-      const ctrlOrMeta = e.ctrlKey || e.metaKey;
-      if (!ctrlOrMeta) return;
-      const key = e.key.toLowerCase();
-
       const hasBlockingDialog =
         otherModalOpenRef.current ||
-        Boolean(document.querySelector('[role="dialog"]:not([data-quick-switcher])'));
+        Boolean(document.querySelector('[role="dialog"]:not([data-quick-switcher])')) ||
+        Boolean(document.querySelector('[role="menu"]'));
       if (hasBlockingDialog) {
         return;
       }
 
-      // Ctrl+Shift+K / Ctrl+Shift+P (global) or Ctrl+K (outside terminal/inputs) -> Quick Switcher
-      if (e.shiftKey && (key === "k" || key === "p")) {
+      const kb = useSettingsStore.getState().keybindings;
+
+      // Reconnect active disconnected SSH/RDP/VNC panel (e.g. pressing R).
+      if (
+        !quickSwitcherOpenRef.current &&
+        !e.repeat &&
+        matchesKeyCombo(e, kb.reconnectSession)
+      ) {
+        const activePanelId = dockApiRef.current?.activePanel?.id;
+        const target = activePanelId ? getReconnectTarget(activePanelId) : undefined;
+        if (
+          target &&
+          target.isDisconnected &&
+          !target.isInputBlocked &&
+          !isEditableInputTarget(e.target, {
+            allowXtermTextarea: Boolean(target.isTerminal),
+          })
+        ) {
+          e.preventDefault();
+          target.reconnect();
+          return;
+        }
+      }
+
+      // Quick Switcher (configured combo, or fallback Ctrl+Shift+K / Ctrl+Shift+P when unassigned)
+      const isQuickCombo = matchesKeyCombo(e, kb.quickSwitcher);
+      const ctrlOrMeta = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const isFallbackQuick =
+        ctrlOrMeta &&
+        e.shiftKey &&
+        (key === "k" || key === "p") &&
+        !Object.values(kb).some(
+          (assigned) =>
+            assigned.toLowerCase() === `ctrl+shift+${key}`
+        );
+
+      if (isQuickCombo || isFallbackQuick) {
+        const needsNonInputFocus =
+          isQuickCombo &&
+          !e.shiftKey &&
+          !e.altKey &&
+          comboHasModifier(kb.quickSwitcher);
+        if (needsNonInputFocus) {
+          const el = document.activeElement as HTMLElement | null;
+          const inInput =
+            isEditableInputTarget(el) ||
+            Boolean(el?.closest(".xterm")) ||
+            Boolean(el?.closest(".vnc-canvas-root"));
+          if (!inInput) {
+            e.preventDefault();
+            setQuickSwitcherOpen((v) => !v);
+          }
+          return;
+        }
         e.preventDefault();
         setQuickSwitcherOpen((v) => !v);
-        return;
-      }
-      if (!e.shiftKey && !e.altKey && key === "k") {
-        const el = document.activeElement as HTMLElement | null;
-        const inInput =
-          el?.tagName === "INPUT" ||
-          el?.tagName === "TEXTAREA" ||
-          el?.tagName === "SELECT" ||
-          el?.isContentEditable ||
-          Boolean(el?.closest(".xterm")) ||
-          Boolean(el?.closest(".vnc-canvas-root"));
-        if (!inInput) {
-          e.preventDefault();
-          setQuickSwitcherOpen((v) => !v);
-        }
         return;
       }
 
@@ -153,22 +242,22 @@ export default function App() {
         return;
       }
 
-      // Ctrl+Shift+W -> close active Dockview panel
-      if (e.shiftKey && key === "w") {
+      // Close active Dockview panel
+      if (matchesKeyCombo(e, kb.closePanel)) {
         e.preventDefault();
         dockApiRef.current?.activePanel?.api.close();
         return;
       }
 
-      // Ctrl+Shift+B -> toggle sidebar
-      if (e.shiftKey && key === "b") {
+      // Toggle sidebar
+      if (matchesKeyCombo(e, kb.toggleSidebar)) {
         e.preventDefault();
         setSidebarCollapsed((c) => !c);
         return;
       }
 
-      // Ctrl+Shift+E -> toggle Hosts / SFTP sidebar tab
-      if (e.shiftKey && key === "e") {
+      // Toggle Hosts / SFTP sidebar tab
+      if (matchesKeyCombo(e, kb.toggleSidebarMode)) {
         e.preventDefault();
         setSidebarCollapsed(false);
         const sftp = useSftpStore.getState();
@@ -176,15 +265,17 @@ export default function App() {
         return;
       }
 
-      // Ctrl+Tab / Ctrl+Shift+Tab -> cycle open Dockview panels
-      if (e.ctrlKey && e.key === "Tab") {
+      // Cycle open Dockview panels forward / backward
+      const isNext = matchesKeyCombo(e, kb.nextPanel);
+      const isPrev = matchesKeyCombo(e, kb.prevPanel);
+      if (isNext || isPrev) {
         const api = dockApiRef.current;
         if (!api || api.panels.length <= 1) return;
         e.preventDefault();
         const curIdx = api.activePanel
           ? api.panels.findIndex((p) => p.id === api.activePanel?.id)
           : -1;
-        const delta = e.shiftKey ? -1 : 1;
+        const delta = isPrev ? -1 : 1;
         const nextIdx =
           curIdx === -1
             ? 0
@@ -279,7 +370,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <a
         href="#workspace-main"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:rounded focus:bg-[var(--accent)] focus:px-3 focus:py-1.5 focus:text-xs focus:font-medium focus:text-white"
@@ -287,65 +378,82 @@ export default function App() {
         跳至主要工作區
       </a>
 
-      <Sidebar
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-        onConnectHost={handleOpenHost}
-        onOpenRdpTab={handleOpenRdpTab}
-        onOpenVncTab={handleOpenVncTab}
-        onOpenSftp={handleOpenSftp}
-        onNewHost={() => {
-          setEditingHost(null);
-          setDuplicateHost(null);
-          setHostModalOpen(true);
-        }}
-        onEditHost={(h) => {
-          setEditingHost(h);
-          setDuplicateHost(null);
-          setHostModalOpen(true);
-        }}
-        onDuplicateHost={(h) => {
-          setEditingHost(null);
-          setDuplicateHost(h);
-          setHostModalOpen(true);
-        }}
-        onNewFolder={() => {
-          setEditingFolder(null);
-          setFolderModalOpen(true);
-        }}
-        onEditFolder={(f) => {
-          setEditingFolder(f);
-          setFolderModalOpen(true);
-        }}
-        onOpenManage={() => setManageOpen(true)}
-        onHostDeleted={(hostId) => {
-          const api = dockApiRef.current;
-          if (!api) return;
-          for (const panel of [...api.panels]) {
-            const params = panel.params as { hostId?: string } | undefined;
-            if (params?.hostId === hostId) {
-              panel.api.close();
-            }
-          }
-        }}
-      />
-
-      <main
-        id="workspace-main"
-        tabIndex={-1}
-        className="relative flex min-w-0 flex-1 overflow-hidden outline-none"
-      >
-        <DockWorkspace
-          onReady={(api) => {
-            dockApiRef.current = api;
+      {!isPopoutWindow() && (
+        <TitleBar
+          onOpenSettings={(tab = "general") => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
           }}
+          onOpenAbout={() => setAboutOpen(true)}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+        />
+      )}
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          onConnectHost={handleOpenHost}
+          onOpenRdpTab={handleOpenRdpTab}
+          onOpenVncTab={handleOpenVncTab}
+          onOpenSftp={handleOpenSftp}
           onNewHost={() => {
             setEditingHost(null);
             setDuplicateHost(null);
             setHostModalOpen(true);
           }}
+          onEditHost={(h) => {
+            setEditingHost(h);
+            setDuplicateHost(null);
+            setHostModalOpen(true);
+          }}
+          onDuplicateHost={(h) => {
+            setEditingHost(null);
+            setDuplicateHost(h);
+            setHostModalOpen(true);
+          }}
+          onNewFolder={() => {
+            setEditingFolder(null);
+            setFolderModalOpen(true);
+          }}
+          onEditFolder={(f) => {
+            setEditingFolder(f);
+            setFolderModalOpen(true);
+          }}
+          onOpenManage={() => setManageOpen(true)}
+          onOpenUpdates={() => {
+            setSettingsTab("updates");
+            setSettingsOpen(true);
+          }}
+          onHostDeleted={(hostId) => {
+            const api = dockApiRef.current;
+            if (!api) return;
+            for (const panel of [...api.panels]) {
+              const params = panel.params as { hostId?: string } | undefined;
+              if (params?.hostId === hostId) {
+                panel.api.close();
+              }
+            }
+          }}
         />
-      </main>
+
+        <main
+          id="workspace-main"
+          tabIndex={-1}
+          className="relative flex min-w-0 flex-1 overflow-hidden outline-none"
+        >
+          <DockWorkspace
+            onReady={(api) => {
+              dockApiRef.current = api;
+            }}
+            onNewHost={() => {
+              setEditingHost(null);
+              setDuplicateHost(null);
+              setHostModalOpen(true);
+            }}
+          />
+        </main>
+      </div>
 
       {hostModalOpen && (
         <HostModal
@@ -397,6 +505,33 @@ export default function App() {
           }}
           onOpenManage={() => setManageOpen(true)}
           onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
+          onOpenSettings={(tab = "keybindings") => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          initialTab={settingsTab}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {aboutOpen && (
+        <AboutModal
+          open={aboutOpen}
+          onClose={() => setAboutOpen(false)}
+          onOpenUpdates={() => {
+            setSettingsTab("updates");
+            setSettingsOpen(true);
+          }}
+          onOpenKeybindings={() => {
+            setSettingsTab("keybindings");
+            setSettingsOpen(true);
+          }}
         />
       )}
 

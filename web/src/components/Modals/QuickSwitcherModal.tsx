@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { DockviewApi } from "dockview-react";
 import {
+  Download,
   FileEdit,
   FolderOpen,
   FolderPlus,
@@ -9,18 +10,20 @@ import {
   Plus,
   ScreenShare,
   Search,
+  Settings,
   Settings2,
   Terminal,
 } from "lucide-react";
 import type { HostProtocol, SSHHost } from "../../api/types";
 import { useDialogA11y } from "../../hooks/useDialogA11y";
-import { isDesktop, pickExternalEditor } from "../../runtime/desktop";
-import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { useRdpStore } from "../../stores/rdpStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
+import { formatKeyCombo } from "../../utils/keybindings";
 import { hostSupportsSftp } from "../../utils/sftpHelpers";
+import type { SettingsTab } from "./SettingsModal";
 
 interface QuickSwitcherModalProps {
   open: boolean;
@@ -34,6 +37,7 @@ interface QuickSwitcherModalProps {
   onNewFolder: () => void;
   onOpenManage: () => void;
   onToggleSidebar: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
 }
 
 type SwitcherItem =
@@ -60,7 +64,7 @@ type SwitcherItem =
       id: string;
       title: string;
       subtitle: string;
-      icon: "host" | "folder" | "manage" | "sidebar" | "editor";
+      icon: "host" | "folder" | "manage" | "sidebar" | "editor" | "settings" | "updates";
       searchText: string;
       run: () => void;
     };
@@ -77,6 +81,7 @@ export function QuickSwitcherModal({
   onNewFolder,
   onOpenManage,
   onToggleSidebar,
+  onOpenSettings,
 }: QuickSwitcherModalProps) {
   const titleId = useId();
   const listboxId = useId();
@@ -87,6 +92,7 @@ export function QuickSwitcherModal({
   const termPanels = useTerminalStore((s) => s.panels);
   const embedRdpPanels = useRdpStore((s) => s.embedPanels);
   const vncPanels = useVncStore((s) => s.panels);
+  const keybindings = useSettingsStore((s) => s.keybindings);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -233,32 +239,29 @@ export function QuickSwitcherModal({
         searchText: "credentials backup manage 憑證 備份 管理",
         run: onOpenManage,
       },
-      ...(isDesktop()
-        ? [
-            {
-              kind: "action" as const,
-              id: "act:editor-prefs",
-              title: "設定外部編輯器",
-              subtitle: "選擇 SFTP 外部編輯器執行檔 (.exe)",
-              icon: "editor" as const,
-              searchText: "external editor config vscode notepad 外部編輯器 設定",
-              run: () => {
-                void pickExternalEditor()
-                  .then((picked) => {
-                    if (picked) {
-                      useEditStore.getState().setEditorCmd(picked);
-                    }
-                  })
-                  .catch(() => {});
-              },
-            },
-          ]
-        : []),
+      {
+        kind: "action",
+        id: "act:settings",
+        title: "偏好設定與快捷鍵",
+        subtitle: "自訂快捷鍵、外部編輯器與自動更新設定",
+        icon: "settings",
+        searchText: "settings preferences keybindings shortcuts 設定 快捷鍵 編輯器",
+        run: () => onOpenSettings("keybindings"),
+      },
+      {
+        kind: "action",
+        id: "act:updates",
+        title: "檢查軟體更新",
+        subtitle: "查看 GitHub Releases 最新版本與下載狀態",
+        icon: "updates",
+        searchText: "update check version github 更新 版本",
+        run: () => onOpenSettings("updates"),
+      },
       {
         kind: "action",
         id: "act:sidebar",
         title: "切換側邊欄顯示",
-        subtitle: "Ctrl+Shift+B",
+        subtitle: formatKeyCombo(keybindings.toggleSidebar),
         icon: "sidebar",
         searchText: "sidebar collapse toggle 側邊欄 收合 展開",
         run: onToggleSidebar,
@@ -279,9 +282,11 @@ export function QuickSwitcherModal({
     hosts,
     folderNameById,
     hostById,
+    keybindings.toggleSidebar,
     onNewHost,
     onNewFolder,
     onOpenManage,
+    onOpenSettings,
     onToggleSidebar,
   ]);
 
@@ -425,6 +430,10 @@ export function QuickSwitcherModal({
                       <Settings2 aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                     ) : item.icon === "editor" ? (
                       <FileEdit aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                    ) : item.icon === "settings" ? (
+                      <Settings aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                    ) : item.icon === "updates" ? (
+                      <Download aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                     ) : (
                       <PanelLeft aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                     )}
@@ -460,7 +469,7 @@ export function QuickSwitcherModal({
 
         <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
           <span>↑↓ 選擇 · Enter 執行 · Shift+Enter 開啟 SFTP</span>
-          <span className="font-mono-tech">Ctrl+Shift+K / Ctrl+K</span>
+          <span className="font-mono-tech">{formatKeyCombo(keybindings.quickSwitcher)}</span>
         </div>
       </div>
     </div>

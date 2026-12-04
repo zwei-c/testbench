@@ -607,6 +607,12 @@ CREATE TABLE IF NOT EXISTS ssh_sessions (
     ended_at       TEXT
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ssh_hosts_folder ON ssh_hosts(folder_id);
 CREATE INDEX IF NOT EXISTS idx_folder_jumps_jump ON folder_jumps(jump_host_id);
 CREATE INDEX IF NOT EXISTS idx_ssh_host_jumps_jump ON ssh_host_jumps(jump_host_id);

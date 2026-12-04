@@ -27,8 +27,14 @@ import { ApiError, api } from "../../api/client";
 import type { SSHHost, VNCAuthMode, VNCScaleMode } from "../../api/types";
 import { isDesktop, readClipboardText } from "../../runtime/desktop";
 import { useInventoryStore } from "../../stores/inventoryStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useSftpStore } from "../../stores/sftpStore";
 import { useVncStore } from "../../stores/vncStore";
+import { formatKeyCombo } from "../../utils/keybindings";
+import {
+  registerReconnectTarget,
+  unregisterReconnectTarget,
+} from "../../utils/reconnectRegistry";
 
 export interface VncPanelParams {
   panelId: string;
@@ -401,6 +407,23 @@ export function VncPanel({
   const isAuthRequired = state === "auth_required";
   const isEnded = state === "disconnected" || state === "error";
   const canOpenSsh = Boolean(host && host.username && host.credential_id && params.onOpenTerminal);
+  const reconnectCombo = useSettingsStore((s) => s.keybindings.reconnectSession);
+
+  useEffect(() => {
+    registerReconnectTarget(params.panelId, {
+      isDisconnected: isEnded,
+      isInputBlocked: isAuthRequired || keysMenuOpen || clipboardOpen,
+      reconnect: () => void startConnection(),
+    });
+    return () => unregisterReconnectTarget(params.panelId);
+  }, [
+    clipboardOpen,
+    isAuthRequired,
+    isEnded,
+    keysMenuOpen,
+    params.panelId,
+    startConnection,
+  ]);
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--bg-terminal)]">
@@ -787,7 +810,7 @@ export function VncPanel({
                   className="flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
                 >
                   <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                  重新連線
+                  重新連線 ({formatKeyCombo(reconnectCombo)})
                 </button>
                 {canOpenSsh && host && (
                   <button
