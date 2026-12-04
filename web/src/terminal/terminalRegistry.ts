@@ -4,7 +4,12 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { api } from "../api/client";
-import { isDesktop, readClipboardText, wsUrl } from "../runtime/desktop";
+import {
+  hasDesktopBindings,
+  isDesktop,
+  readClipboardText,
+  wsUrl,
+} from "../runtime/desktop";
 import { useSftpStore } from "../stores/sftpStore";
 import { useTerminalStore } from "../stores/terminalStore";
 
@@ -12,7 +17,7 @@ async function readClipboardTextSafely(): Promise<string> {
   try {
     return await navigator.clipboard.readText();
   } catch (err) {
-    if (isDesktop()) {
+    if (isDesktop() && hasDesktopBindings()) {
       return await readClipboardText();
     }
     throw err;
@@ -399,6 +404,53 @@ class TerminalRegistry {
       errorMessage: "",
     });
     this.openWebSocket(inst, sessionId, true);
+  }
+
+  detachForPopout(panelId: string): {
+    sessionId: string;
+    hostId: string;
+    hostName: string;
+    hostAddress: string;
+  } | null {
+    const inst = this.instances.get(panelId);
+    if (!inst || !inst.sessionId) {
+      return null;
+    }
+
+    inst.intentionalClose = true;
+    this.clearTimers(inst);
+    this.closeSocketOnly(inst);
+
+    return {
+      sessionId: inst.sessionId,
+      hostId: inst.hostId,
+      hostName: inst.hostName,
+      hostAddress: inst.hostAddress,
+    };
+  }
+
+  reattachFromPopout(panelId: string) {
+    const inst = this.instances.get(panelId);
+    if (!inst || !inst.sessionId) {
+      return;
+    }
+
+    this.clearTimers(inst);
+    this.closeSocketOnly(inst);
+
+    inst.intentionalClose = false;
+    inst.serverTerminated = false;
+    inst.isInitialReattach = false;
+    inst.expectReplayReset = true;
+    inst.retryAttempt = 0;
+
+    useTerminalStore.getState().updatePanel(panelId, {
+      status: "connecting",
+      errorMessage: "",
+    });
+
+    this.openWebSocket(inst, inst.sessionId, true);
+    this.fitAndSync(panelId, true);
   }
 
   private openWebSocket(

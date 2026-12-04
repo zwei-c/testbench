@@ -10,6 +10,7 @@ import {
   loadPersistedPanels,
   useTerminalStore,
 } from "../../stores/terminalStore";
+import { usePopoutStore } from "../../stores/popoutStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useVncStore } from "../../stores/vncStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
@@ -225,6 +226,9 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
           }
         };
 
+        if (usePopoutStore.getState().popouts[panel.id]) {
+          void usePopoutStore.getState().closePopout(panel.id).catch(() => {});
+        }
         if (panel.id.startsWith("rdp-")) {
           void useRdpStore.getState().closeEmbedded(panel.id);
           notifyIfAllSftpPanelsClosed();

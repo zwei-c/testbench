@@ -38,8 +38,13 @@ interface DesktopAppBindings {
   PickExternalEditor(): Promise<string>;
 }
 
+export interface PopoutRuntimeConfig extends RuntimeConfig {
+  isPopout?: boolean;
+}
+
 declare global {
   interface Window {
+    __TESTBENCH_POPOUT_RUNTIME__?: PopoutRuntimeConfig;
     go?: {
       main?: {
         DesktopApp?: DesktopAppBindings;
@@ -58,16 +63,41 @@ const DEFAULT_CONFIG: RuntimeConfig = {
 };
 
 let cachedConfig: RuntimeConfig = { ...DEFAULT_CONFIG };
+let popoutWindow = false;
 
 function getBindings(): DesktopAppBindings | undefined {
   return window.go?.main?.DesktopApp;
 }
 
+export function hasDesktopBindings(): boolean {
+  return Boolean(getBindings());
+}
+
+export function isPopoutWindow(): boolean {
+  return popoutWindow;
+}
+
 /**
- * Loads runtime config from Wails Go bindings when running inside the desktop shell.
- * Falls back cleanly to web defaults in regular browser environments.
+ * Loads runtime config from injected popout runtime or Wails Go bindings when
+ * running inside the desktop shell. Falls back cleanly to web defaults in
+ * regular browser environments.
  */
 export async function initRuntimeConfig(): Promise<RuntimeConfig> {
+  const popoutRt = window.__TESTBENCH_POPOUT_RUNTIME__;
+  if (popoutRt) {
+    popoutWindow = Boolean(popoutRt.isPopout);
+    cachedConfig = {
+      isDesktop: Boolean(popoutRt.isDesktop),
+      apiBaseUrl: (popoutRt.apiBaseUrl || "").replace(/\/+$/, ""),
+      token: popoutRt.token || "",
+      dataDir: popoutRt.dataDir || "",
+      isPortable: Boolean(popoutRt.isPortable),
+      version: popoutRt.version || "",
+    };
+    return cachedConfig;
+  }
+
+  popoutWindow = false;
   const bindings = getBindings();
   if (!bindings?.GetRuntimeConfig) {
     cachedConfig = { ...DEFAULT_CONFIG };

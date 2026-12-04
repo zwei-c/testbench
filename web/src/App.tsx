@@ -13,9 +13,10 @@ import { DockWorkspace } from "./components/Workspace/DockWorkspace";
 import type { TerminalPanelParams } from "./components/Workspace/TerminalPanel";
 import type { RdpPanelParams } from "./components/Workspace/RdpPanel";
 import type { VncPanelParams } from "./components/Workspace/VncPanel";
-import { isDesktop } from "./runtime/desktop";
+import { isDesktop, isPopoutWindow } from "./runtime/desktop";
 import { useEditStore } from "./stores/editStore";
 import { useInventoryStore } from "./stores/inventoryStore";
+import { usePopoutStore } from "./stores/popoutStore";
 import { useRdpStore } from "./stores/rdpStore";
 import { useSftpStore } from "./stores/sftpStore";
 import { terminalRegistry } from "./terminal/terminalRegistry";
@@ -81,9 +82,13 @@ export default function App() {
     if (isDesktop()) {
       const stopRdp = useRdpStore.getState().connectEmbedEvents();
       const stopEdit = useEditStore.getState().connectEvents();
+      const stopPopout = !isPopoutWindow()
+        ? usePopoutStore.getState().connectEvents()
+        : () => {};
       return () => {
         stopRdp();
         stopEdit();
+        stopPopout();
       };
     }
   }, [fetchAll]);

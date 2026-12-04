@@ -9,7 +9,9 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { EmbedRDPWindowMode } from "../../api/types";
+import { isDesktop } from "../../runtime/desktop";
 import { useInventoryStore } from "../../stores/inventoryStore";
+import { usePopoutStore } from "../../stores/popoutStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useSftpStore } from "../../stores/sftpStore";
 
@@ -30,6 +32,10 @@ export function RdpPanel({
   const sftpNotifiedRef = useRef(false);
 
   const info = useRdpStore((s) => s.embedPanels[params.panelId]);
+  const popoutInfo = usePopoutStore((s) => s.popouts[params.panelId]);
+  const popoutOpening = usePopoutStore((s) =>
+    Boolean(s.openingPanels[params.panelId])
+  );
   const host = useInventoryStore((s) =>
     s.hosts.find((h) => h.id === params.hostId)
   );
@@ -49,10 +55,19 @@ export function RdpPanel({
   const state = info?.state ?? "connecting";
   const windowMode: EmbedRDPWindowMode = info?.window_mode ?? "embedded";
   const isPoppedOutNative = !isXrdp && windowMode === "native-popout";
+  const isPoppedOutWeb =
+    isXrdp && (windowMode === "web-popout" || Boolean(popoutInfo));
+  const isPoppedOut = isPoppedOutNative || isPoppedOutWeb;
   const canPopoutNative =
     !isXrdp &&
     windowMode !== "native-popout" &&
     (state === "connected" || state === "active");
+  const canPopoutWeb =
+    isDesktop() &&
+    isXrdp &&
+    !isPoppedOutWeb &&
+    windowMode === "embedded" &&
+    state === "active";
   const isConnecting = state === "connecting" || state === "connected";
   const isEnded = state === "disconnected" || state === "error";
   const effectiveOccluded =
@@ -63,12 +78,17 @@ export function RdpPanel({
         : occluded;
 
   const prevWindowModeRef = useRef<EmbedRDPWindowMode>(windowMode);
+  const prevPoppedOutRef = useRef<boolean>(isPoppedOut);
 
   const measureAndSync = useCallback(() => {
     const currentMode =
       useRdpStore.getState().embedPanels[params.panelId]?.window_mode ??
       "embedded";
-    if (currentMode === "native-popout") {
+    if (
+      currentMode === "native-popout" ||
+      currentMode === "web-popout" ||
+      Boolean(usePopoutStore.getState().popouts[params.panelId])
+    ) {
       return;
     }
 
@@ -165,17 +185,23 @@ export function RdpPanel({
     scheduleSync,
   ]);
 
-  // Re-sync viewport bounds cleanly whenever returning from native-popout to embedded.
+  // Re-sync viewport bounds cleanly whenever returning from popout to embedded.
   useEffect(() => {
-    const prev = prevWindowModeRef.current;
+    const prevMode = prevWindowModeRef.current;
     prevWindowModeRef.current = windowMode;
-    if (prev !== windowMode) {
+    const prevPoppedOut = prevPoppedOutRef.current;
+    prevPoppedOutRef.current = isPoppedOut;
+    if (prevMode !== windowMode || prevPoppedOut !== isPoppedOut) {
       setActionError(null);
     }
-    if (prev === "native-popout" && windowMode === "embedded") {
+    if (
+      ((prevMode === "native-popout" || prevMode === "web-popout") &&
+        windowMode === "embedded") ||
+      (prevPoppedOut && !isPoppedOut)
+    ) {
       scheduleSync();
     }
-  }, [scheduleSync, windowMode]);
+  }, [isPoppedOut, scheduleSync, windowMode]);
 
   // Sync xRDP SFTP sidebar state when xRDP session becomes active (mirroring VncPanel.tsx).
   useEffect(() => {
@@ -237,10 +263,46 @@ export function RdpPanel({
     setModeBusy(true);
     setActionError(null);
     try {
-      await focusPopout(params.panelId);
+      if (isXrdp) {
+        await usePopoutStore.getState().focusPopout(params.panelId);
+      } else {
+        await focusPopout(params.panelId);
+      }
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : "無法顯示獨立視窗"
+      );
+    } finally {
+      setModeBusy(false);
+    }
+  }
+
+  async function handleOpenWebPopout() {
+    setActionError(null);
+    try {
+      await usePopoutStore.getState().openPopout({
+        kind: "xrdp",
+        panel_id: params.panelId,
+        host_id: params.hostId,
+        host_name: params.hostName,
+        host_address: params.hostAddress,
+        title: `${params.hostName} — xRDP — Testbench`,
+      });
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "無法開啟獨立視窗"
+      );
+    }
+  }
+
+  async function handleCloseWebPopout() {
+    setModeBusy(true);
+    setActionError(null);
+    try {
+      await usePopoutStore.getState().closePopout(params.panelId);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "無法收回主視窗"
       );
     } finally {
       setModeBusy(false);
@@ -288,7 +350,7 @@ export function RdpPanel({
                     ? "已中斷"
                     : "錯誤"}
           </span>
-          {!isPoppedOutNative && actionError && (
+          {!isPoppedOut && actionError && (
             <span
               role="alert"
               title={actionError}
@@ -312,7 +374,19 @@ export function RdpPanel({
               彈出獨立視窗
             </button>
           )}
-          {isPoppedOutNative && !isEnded && (
+          {canPopoutWeb && (
+            <button
+              type="button"
+              disabled={popoutOpening}
+              onClick={() => void handleOpenWebPopout()}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              title="彈出獨立視窗"
+            >
+              <ExternalLink aria-hidden="true" className="h-3 w-3" />
+              彈出獨立視窗
+            </button>
+          )}
+          {isPoppedOut && !isEnded && (
             <>
               <button
                 type="button"
@@ -327,7 +401,11 @@ export function RdpPanel({
               <button
                 type="button"
                 disabled={modeBusy}
-                onClick={() => void handleSetWindowMode("embedded")}
+                onClick={() =>
+                  void (isPoppedOutWeb
+                    ? handleCloseWebPopout()
+                    : handleSetWindowMode("embedded"))
+                }
                 className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 title="收回主視窗"
               >
@@ -353,13 +431,13 @@ export function RdpPanel({
         ref={viewportRef}
         className="relative flex flex-1 items-center justify-center overflow-hidden bg-[var(--bg-terminal)]"
       >
-        {isPoppedOutNative && !isEnded ? (
+        {isPoppedOut && !isEnded ? (
           <div className="z-10 max-w-md space-y-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 text-center shadow-xl ring-1 ring-[var(--border-highlight)]">
             <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-[var(--protocol-rdp)]/15 text-[var(--protocol-rdp)]">
               <Monitor aria-hidden="true" className="h-4 w-4" />
             </div>
             <div className="text-sm font-medium text-[var(--text-primary)]">
-              RDP 已在獨立視窗開啟
+              {isPoppedOutWeb ? "xRDP 已在獨立視窗開啟" : "RDP 已在獨立視窗開啟"}
             </div>
             <div className="text-xs text-[var(--text-muted)]">
               關閉獨立視窗或點擊下方按鈕可收回主工作區，連線不會中斷。
@@ -385,7 +463,11 @@ export function RdpPanel({
               <button
                 type="button"
                 disabled={modeBusy}
-                onClick={() => void handleSetWindowMode("embedded")}
+                onClick={() =>
+                  void (isPoppedOutWeb
+                    ? handleCloseWebPopout()
+                    : handleSetWindowMode("embedded"))
+                }
                 className="flex items-center gap-1 rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
               >
                 <Minimize2 aria-hidden="true" className="h-3.5 w-3.5" />

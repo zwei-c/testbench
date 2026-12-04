@@ -16,6 +16,8 @@ import type {
   Folder,
   FolderInput,
   HostTestResult,
+  PopoutInfo,
+  PopoutOpenRequest,
   SFTPEntry,
   SFTPListResponse,
   SFTPUploadResponse,
@@ -461,5 +463,23 @@ export const api = {
         method: "POST",
         body: JSON.stringify(input),
       }),
+  },
+
+  // Native Popout Windows
+  popout: {
+    open: (req: PopoutOpenRequest): Promise<PopoutInfo> =>
+      request<PopoutInfo>("/api/popout/open", {
+        method: "POST",
+        body: JSON.stringify(req),
+      }),
+    focus: (panelId: string): Promise<void> =>
+      request<void>(`/api/popout/${encodeURIComponent(panelId)}/focus`, {
+        method: "POST",
+      }),
+    close: (panelId: string): Promise<void> =>
+      request<void>(`/api/popout/${encodeURIComponent(panelId)}`, {
+        method: "DELETE",
+      }),
+    eventsUrl: (): string => sseUrl("/api/popout/events"),
   },
 };

@@ -357,3 +357,34 @@ export interface BackupImportSummary {
   hosts_skipped: number;
   missing_secret_credentials: string[];
 }
+
+export type PopoutKind = "ssh" | "xrdp";
+
+export interface PopoutOpenRequest {
+  kind: PopoutKind;
+  panel_id: string;
+  host_id: string;
+  host_name: string;
+  host_address: string;
+  session_id?: string;
+  title?: string;
+}
+
+export interface PopoutInfo {
+  panel_id: string;
+  kind: PopoutKind;
+  host_id: string;
+  host_name: string;
+  host_address: string;
+  session_id?: string;
+  title: string;
+  started_at: string;
+}
+
+export interface PopoutEvent {
+  type: "opened" | "closed";
+  panel_id: string;
+  kind: PopoutKind;
+  host_id: string;
+  session_id?: string;
+}

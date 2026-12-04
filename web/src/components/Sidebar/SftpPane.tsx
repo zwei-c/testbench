@@ -32,7 +32,9 @@ import {
 import { api } from "../../api/client";
 import type { SFTPEntry, SSHHost } from "../../api/types";
 import {
+  hasDesktopBindings,
   isDesktop,
+  isPopoutWindow,
   saveSFTPDirectoryZip,
   saveSFTPFile,
 } from "../../runtime/desktop";
@@ -59,6 +61,7 @@ import { UploadConflictModal } from "../Modals/UploadConflictModal";
 export interface SftpPaneProps {
   hostId?: string;
   terminalPanelId?: string;
+  rdpPanelId?: string;
   surfaceId: string;
   mode: "sidebar" | "popout";
   width: number;
@@ -263,6 +266,7 @@ function TransferQueueBar() {
 export function SftpPane({
   hostId,
   terminalPanelId,
+  rdpPanelId,
   surfaceId,
   mode,
   width,
@@ -461,15 +465,26 @@ export function SftpPane({
   }, [effectiveHostId, currentPath]);
 
   useEffect(() => {
-    if (mode !== "sidebar") return;
     const anyOverlay = Boolean(
       ctxMenu || nameModal || chmodEntry || deleteEntry || isMyConflict
     );
-    useRdpStore.getState().setOcclusionReason("sftpOverlay", anyOverlay);
-    return () => {
-      useRdpStore.getState().setOcclusionReason("sftpOverlay", false);
-    };
-  }, [mode, ctxMenu, nameModal, chmodEntry, deleteEntry, isMyConflict]);
+    if (mode === "sidebar") {
+      useRdpStore.getState().setOcclusionReason("sftpOverlay", anyOverlay);
+      return () => {
+        useRdpStore.getState().setOcclusionReason("sftpOverlay", false);
+      };
+    }
+    if (mode === "popout" && rdpPanelId) {
+      useRdpStore
+        .getState()
+        .setPanelOcclusionReason(rdpPanelId, "sftpOverlay", anyOverlay);
+      return () => {
+        useRdpStore
+          .getState()
+          .setPanelOcclusionReason(rdpPanelId, "sftpOverlay", false);
+      };
+    }
+  }, [mode, rdpPanelId, ctxMenu, nameModal, chmodEntry, deleteEntry, isMyConflict]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -576,7 +591,7 @@ export function SftpPane({
   }
 
   async function handleDownloadFile(targetHostId: string, remotePath: string, fileName: string) {
-    if (!isDesktop()) {
+    if (!isDesktop() || isPopoutWindow() || !hasDesktopBindings()) {
       triggerDownload(targetHostId, remotePath, fileName, paneRef.current?.ownerDocument ?? document);
       return;
     }
@@ -591,7 +606,7 @@ export function SftpPane({
   }
 
   async function handleDownloadZip(targetHostId: string, remotePath: string, dirName: string) {
-    if (!isDesktop()) {
+    if (!isDesktop() || isPopoutWindow() || !hasDesktopBindings()) {
       triggerZipDownload(targetHostId, remotePath, dirName, paneRef.current?.ownerDocument ?? document);
       return;
     }
