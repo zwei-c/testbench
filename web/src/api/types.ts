@@ -56,6 +56,9 @@ export interface RDPOptions {
   admin_session?: boolean;
   ignore_cert_warning?: boolean;
   audio_mode?: RDPAudioMode;
+  ssh_port?: number;
+  ssh_username?: string;
+  ssh_credential_id?: string;
 }
 
 export type EmbedRDPState =

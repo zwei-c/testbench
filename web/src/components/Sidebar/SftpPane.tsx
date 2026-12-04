@@ -44,7 +44,9 @@ import { useTerminalStore } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
+  EMPTY_SFTP_ENTRIES,
   clampMenuPosition,
+  hostSupportsSftp,
   joinPosixPath,
   parentPosixPath,
   posixSingleQuote,
@@ -54,9 +56,13 @@ import { ConfirmDeleteModal } from "../Modals/ConfirmDeleteModal";
 import { NameInputModal } from "../Modals/NameInputModal";
 import { UploadConflictModal } from "../Modals/UploadConflictModal";
 
-interface SftpPaneProps {
-  sidebarWidth: number;
-  onOpenTerminal: (host: SSHHost) => void;
+export interface SftpPaneProps {
+  hostId?: string;
+  terminalPanelId?: string;
+  surfaceId: string;
+  mode: "sidebar" | "popout";
+  width: number;
+  onOpenTerminal?: (host: SSHHost) => void;
   onNotice: (kind: "success" | "error" | "info", title: string, detail?: string) => void;
 }
 
@@ -87,24 +93,34 @@ function formatModTime(iso: string): string {
   return modTimeFormatter.format(d);
 }
 
-function triggerDownload(hostId: string, remotePath: string, fileName: string) {
-  const a = document.createElement("a");
+function triggerDownload(
+  hostId: string,
+  remotePath: string,
+  fileName: string,
+  ownerDoc: Document = document
+) {
+  const a = ownerDoc.createElement("a");
   a.href = api.sftp.downloadUrl(hostId, remotePath);
   a.download = fileName;
   a.style.display = "none";
-  document.body.appendChild(a);
+  ownerDoc.body.appendChild(a);
   a.click();
-  document.body.removeChild(a);
+  ownerDoc.body.removeChild(a);
 }
 
-function triggerZipDownload(hostId: string, remotePath: string, dirName: string) {
-  const a = document.createElement("a");
+function triggerZipDownload(
+  hostId: string,
+  remotePath: string,
+  dirName: string,
+  ownerDoc: Document = document
+) {
+  const a = ownerDoc.createElement("a");
   a.href = api.sftp.downloadZipUrl(hostId, remotePath);
   a.download = `${dirName}.zip`;
   a.style.display = "none";
-  document.body.appendChild(a);
+  ownerDoc.body.appendChild(a);
   a.click();
-  document.body.removeChild(a);
+  ownerDoc.body.removeChild(a);
 }
 
 function TransferQueueBar() {
@@ -244,24 +260,39 @@ function TransferQueueBar() {
   );
 }
 
-export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPaneProps) {
+export function SftpPane({
+  hostId,
+  terminalPanelId,
+  surfaceId,
+  mode,
+  width,
+  onOpenTerminal,
+  onNotice,
+}: SftpPaneProps) {
   const hosts = useInventoryStore((s) => s.hosts);
   const panels = useTerminalStore((s) => s.panels);
   const activePanelId = useTerminalStore((s) => s.activePanelId);
 
   const activeHostId = useSftpStore((s) => s.activeHostId);
+  const effectiveHostId = mode === "popout" ? (hostId ?? null) : activeHostId;
+
   const pinned = useSftpStore((s) => s.pinned);
-  const currentPath = useSftpStore((s) => s.currentPath);
-  const homeByHost = useSftpStore((s) => s.homeByHost);
-  const entries = useSftpStore((s) => s.entries);
-  const loading = useSftpStore((s) => s.loading);
-  const error = useSftpStore((s) => s.error);
-  const unsupported = useSftpStore((s) => s.unsupported);
-  const unsupportedReason = useSftpStore((s) => s.unsupportedReason);
+  const hostView = useSftpStore((s) =>
+    effectiveHostId ? s.viewsByHost[effectiveHostId] : undefined
+  );
+  const currentPath = hostView?.currentPath ?? "";
+  const homePath = hostView?.homeDir || "~";
+  const entries = hostView?.entries ?? EMPTY_SFTP_ENTRIES;
+  const loading = hostView?.loading ?? false;
+  const error = hostView?.error ?? null;
+  const unsupported = hostView?.unsupported ?? false;
+  const unsupportedReason = hostView?.unsupportedReason ?? null;
+
   const showHidden = useSftpStore((s) => s.showHidden);
   const sortBy = useSftpStore((s) => s.sortBy);
   const sortAsc = useSftpStore((s) => s.sortAsc);
   const conflictPrompt = useSftpStore((s) => s.conflictPrompt);
+  const isMyConflict = Boolean(conflictPrompt && conflictPrompt.surfaceId === surfaceId);
 
   const editSessions = useEditStore((s) => s.sessions);
   const doubleClickToEdit = useEditStore((s) => s.doubleClickToEdit);
@@ -323,23 +354,24 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   const ctxMenuRef = useRef<HTMLDivElement>(null);
 
   const activeHost = useMemo(
-    () => hosts.find((h) => h.id === activeHostId) ?? null,
-    [hosts, activeHostId]
+    () => hosts.find((h) => h.id === effectiveHostId) ?? null,
+    [hosts, effectiveHostId]
   );
 
   const activeEditPaths = useMemo(() => {
     const set = new Set<string>();
-    if (!activeHostId) return set;
+    if (!effectiveHostId) return set;
     for (const s of editSessions) {
-      if (s.host_id === activeHostId) {
+      if (s.host_id === effectiveHostId) {
         set.add(s.remote_path);
       }
     }
     return set;
-  }, [editSessions, activeHostId]);
+  }, [editSessions, effectiveHostId]);
 
-  // Group hosts with open terminal or VNC panels first in the dropdown.
+  // Group hosts with open terminal, VNC, or xRDP panels first in the dropdown.
   const vncPanels = useVncStore((s) => s.panels);
+  const embedPanels = useRdpStore((s) => s.embedPanels);
   const { connectedHosts, otherHosts } = useMemo(() => {
     const openHostIds = new Set<string>();
     for (const p of Object.values(panels)) {
@@ -352,17 +384,20 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
         openHostIds.add(p.hostId);
       }
     }
+    for (const p of Object.values(embedPanels)) {
+      if (p.state === "active" || p.state === "connected" || p.state === "connecting") {
+        openHostIds.add(p.host_id);
+      }
+    }
     const conn: SSHHost[] = [];
     const rest: SSHHost[] = [];
     for (const h of hosts) {
-      const proto = h.protocol ?? "ssh";
-      if (proto === "rdp") continue;
-      if (proto === "vnc" && (!h.username || !h.credential_id)) continue;
+      if (!hostSupportsSftp(h)) continue;
       if (openHostIds.has(h.id)) conn.push(h);
       else rest.push(h);
     }
     return { connectedHosts: conn, otherHosts: rest };
-  }, [hosts, panels, vncPanels]);
+  }, [hosts, panels, vncPanels, embedPanels]);
 
   const visibleEntries = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -406,24 +441,42 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }, [currentPath]);
 
   useEffect(() => {
-    setFilterQuery("");
-    setEditingPath(false);
-  }, [activeHostId, currentPath]);
+    useSftpStore.getState().registerSurface(surfaceId);
+    return () => {
+      useSftpStore.getState().unregisterSurface(surfaceId);
+    };
+  }, [surfaceId]);
 
   useEffect(() => {
+    if (mode !== "popout" || !hostId) return;
+    const existing = useSftpStore.getState().viewsByHost[hostId];
+    if (!existing) {
+      void useSftpStore.getState().fetchDir(hostId);
+    }
+  }, [mode, hostId]);
+
+  useEffect(() => {
+    setFilterQuery("");
+    setEditingPath(false);
+  }, [effectiveHostId, currentPath]);
+
+  useEffect(() => {
+    if (mode !== "sidebar") return;
     const anyOverlay = Boolean(
-      ctxMenu || nameModal || chmodEntry || deleteEntry || conflictPrompt
+      ctxMenu || nameModal || chmodEntry || deleteEntry || isMyConflict
     );
     useRdpStore.getState().setOcclusionReason("sftpOverlay", anyOverlay);
     return () => {
       useRdpStore.getState().setOcclusionReason("sftpOverlay", false);
     };
-  }, [ctxMenu, nameModal, chmodEntry, deleteEntry, conflictPrompt]);
+  }, [mode, ctxMenu, nameModal, chmodEntry, deleteEntry, isMyConflict]);
 
   useEffect(() => {
     if (!ctxMenu) return;
-    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
+    const ownerDoc = paneRef.current?.ownerDocument ?? document;
+    const ownerWin = ownerDoc.defaultView ?? window;
+    const prevActive = ownerDoc.activeElement instanceof HTMLElement ? ownerDoc.activeElement : null;
+    const rafId = ownerWin.requestAnimationFrame(() => {
       const first = ctxMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]');
       first?.focus();
     });
@@ -442,7 +495,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
       if (!ctxMenuRef.current) return;
       const items = Array.from(ctxMenuRef.current.querySelectorAll<HTMLElement>('[role="menuitem"]'));
       if (items.length === 0) return;
-      const idx = items.indexOf(document.activeElement as HTMLElement);
+      const idx = items.indexOf(ownerDoc.activeElement as HTMLElement);
       if (e.key === "ArrowDown") {
         e.preventDefault();
         items[(idx + 1) % items.length].focus();
@@ -457,15 +510,15 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
         items[items.length - 1].focus();
       }
     }
-    window.addEventListener("mousedown", onOutside);
-    window.addEventListener("keydown", onKeyDown);
+    ownerWin.addEventListener("mousedown", onOutside);
+    ownerWin.addEventListener("keydown", onKeyDown);
     return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener("mousedown", onOutside);
-      window.removeEventListener("keydown", onKeyDown);
-      if (prevActive && document.contains(prevActive)) {
-        window.requestAnimationFrame(() => {
-          if (document.contains(prevActive)) {
+      ownerWin.cancelAnimationFrame(rafId);
+      ownerWin.removeEventListener("mousedown", onOutside);
+      ownerWin.removeEventListener("keydown", onKeyDown);
+      if (prevActive && ownerDoc.contains(prevActive)) {
+        ownerWin.requestAnimationFrame(() => {
+          if (ownerDoc.contains(prevActive)) {
             prevActive.focus();
           }
         });
@@ -475,58 +528,60 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
   // Ctrl+L when focus is inside SFTP pane switches to editable path input.
   useEffect(() => {
+    const ownerDoc = paneRef.current?.ownerDocument ?? document;
+    const ownerWin = ownerDoc.defaultView ?? window;
     function onKeyDown(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-        if (paneRef.current && paneRef.current.contains(document.activeElement)) {
+        if (paneRef.current && paneRef.current.contains(ownerDoc.activeElement)) {
           e.preventDefault();
-          if (activeHostId) {
+          if (effectiveHostId) {
             setPathDraft(currentPath || "/");
             setEditingPath(true);
           }
         }
       }
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeHostId, currentPath]);
+    ownerWin.addEventListener("keydown", onKeyDown);
+    return () => ownerWin.removeEventListener("keydown", onKeyDown);
+  }, [effectiveHostId, currentPath]);
 
-  const isWide = sidebarWidth >= 440;
+  const isWide = width >= 440;
 
   function handleNavigate(targetPath: string) {
-    if (!activeHostId) return;
-    void fetchDir(activeHostId, targetPath);
+    if (!effectiveHostId) return;
+    void fetchDir(effectiveHostId, targetPath);
   }
 
   function handleEntryDoubleClick(entry: SFTPEntry) {
-    if (!activeHostId) return;
+    if (!effectiveHostId) return;
     if (entry.is_dir || entry.link_is_dir) {
-      void fetchDir(activeHostId, entry.path);
+      void fetchDir(effectiveHostId, entry.path);
       return;
     }
     if (desktopMode && doubleClickToEdit) {
-      void handleExternalEdit(activeHostId, entry.path, entry.name);
+      void handleExternalEdit(effectiveHostId, entry.path, entry.name);
       return;
     }
-    void handleDownloadFile(activeHostId, entry.path, entry.name);
+    void handleDownloadFile(effectiveHostId, entry.path, entry.name);
   }
 
-  async function handleExternalEdit(hostId: string, remotePath: string, fileName: string) {
+  async function handleExternalEdit(targetHostId: string, remotePath: string, fileName: string) {
     onNotice("info", `正在開啟外部編輯：${fileName}`, remotePath);
     try {
-      await openExternalEdit(hostId, remotePath);
+      await openExternalEdit(targetHostId, remotePath);
       onNotice("success", `已開啟外部編輯：${fileName}`, "存檔後會提示確認再上傳遠端");
     } catch (err) {
       onNotice("error", `無法開啟外部編輯：${fileName}`, err instanceof Error ? err.message : String(err));
     }
   }
 
-  async function handleDownloadFile(hostId: string, remotePath: string, fileName: string) {
+  async function handleDownloadFile(targetHostId: string, remotePath: string, fileName: string) {
     if (!isDesktop()) {
-      triggerDownload(hostId, remotePath, fileName);
+      triggerDownload(targetHostId, remotePath, fileName, paneRef.current?.ownerDocument ?? document);
       return;
     }
     try {
-      const res = await saveSFTPFile(hostId, remotePath, fileName);
+      const res = await saveSFTPFile(targetHostId, remotePath, fileName);
       if (!res.canceled) {
         onNotice("success", "已儲存檔案", res.path);
       }
@@ -535,13 +590,13 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
     }
   }
 
-  async function handleDownloadZip(hostId: string, remotePath: string, dirName: string) {
+  async function handleDownloadZip(targetHostId: string, remotePath: string, dirName: string) {
     if (!isDesktop()) {
-      triggerZipDownload(hostId, remotePath, dirName);
+      triggerZipDownload(targetHostId, remotePath, dirName, paneRef.current?.ownerDocument ?? document);
       return;
     }
     try {
-      const res = await saveSFTPDirectoryZip(hostId, remotePath, `${dirName}.zip`);
+      const res = await saveSFTPDirectoryZip(targetHostId, remotePath, `${dirName}.zip`);
       if (!res.canceled) {
         onNotice("success", "已儲存壓縮檔", res.path);
       }
@@ -551,8 +606,9 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   async function handleCopyPath(p: string) {
+    const ownerWin = paneRef.current?.ownerDocument.defaultView ?? window;
     try {
-      await navigator.clipboard.writeText(p);
+      await ownerWin.navigator.clipboard.writeText(p);
       onNotice("success", "已複製遠端路徑", p);
     } catch {
       onNotice("error", "複製失敗", "瀏覽器未授權剪貼簿存取");
@@ -560,13 +616,16 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   function handleCdInTerminal(targetDir: string) {
-    if (!activeHostId) return;
+    if (!effectiveHostId) return;
     const allPanels = Object.values(panels);
+    const boundPanel = terminalPanelId ? panels[terminalPanelId] : undefined;
     const activePanel = activePanelId ? panels[activePanelId] : undefined;
     const targetPanel =
-      activePanel && activePanel.hostId === activeHostId && activePanel.status === "active"
-        ? activePanel
-        : allPanels.find((p) => p.hostId === activeHostId && p.status === "active");
+      boundPanel && boundPanel.status === "active"
+        ? boundPanel
+        : activePanel && activePanel.hostId === effectiveHostId && activePanel.status === "active"
+          ? activePanel
+          : allPanels.find((p) => p.hostId === effectiveHostId && p.status === "active");
 
     if (!targetPanel) {
       onNotice("info", "沒有作用中的終端分頁", "請先開啟此主機的終端連線後再執行 cd");
@@ -589,18 +648,19 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   function handleEntryDragStart(e: React.DragEvent, entry: SFTPEntry) {
-    if (!activeHostId) return;
+    if (!effectiveHostId) return;
+    const ownerWin = paneRef.current?.ownerDocument.defaultView ?? window;
     draggingOutRef.current = true;
     const isDirLike = entry.is_dir || entry.link_is_dir;
     const safeName = (isDirLike ? `${entry.name}.zip` : entry.name).replace(/:/g, "_");
     const mime = isDirLike ? "application/zip" : "application/octet-stream";
     const relUrl = isDirLike
-      ? api.sftp.downloadZipUrl(activeHostId, entry.path)
-      : api.sftp.downloadUrl(activeHostId, entry.path);
+      ? api.sftp.downloadZipUrl(effectiveHostId, entry.path)
+      : api.sftp.downloadUrl(effectiveHostId, entry.path);
     const absUrl =
       relUrl.startsWith("http://") || relUrl.startsWith("https://")
         ? relUrl
-        : `${window.location.origin}${relUrl}`;
+        : `${ownerWin.location.origin}${relUrl}`;
 
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData("DownloadURL", `${mime}:${safeName}:${absUrl}`);
@@ -611,7 +671,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   function handleDragEnter(e: React.DragEvent) {
-    if (!activeHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current += 1;
@@ -619,7 +679,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   function handleDragOver(e: React.DragEvent) {
-    if (!activeHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
@@ -636,18 +696,16 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
   }
 
   function handleDrop(e: React.DragEvent) {
-    if (!activeHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files);
     if (files.length > 0) {
-      enqueueUploads(activeHostId, currentPath, files);
+      enqueueUploads(effectiveHostId, currentPath, files, surfaceId);
     }
   }
-
-  const homePath = activeHostId ? homeByHost[activeHostId] || "~" : "~";
 
   return (
     <div
@@ -659,77 +717,79 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
       onDrop={handleDrop}
       className="relative flex min-h-0 flex-1 flex-col outline-none"
     >
-      {/* Host Selector & Pin Controls */}
+      {/* Host Selector & Pin Controls (sidebar mode only) */}
       <div className="space-y-2 border-b border-[var(--border-subtle)] p-2.5">
-        <div className="flex items-center gap-1.5">
-          <select
-            aria-label="選擇 SFTP 主機"
-            value={activeHostId ?? ""}
-            onChange={(e) => {
-              if (e.target.value) selectHost(e.target.value);
-            }}
-            className="min-w-0 flex-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-          >
-            <option value="" disabled>
-              選擇 SFTP 主機…
-            </option>
-            {connectedHosts.length > 0 && (
-              <optgroup label="已開啟終端連線">
-                {connectedHosts.map((h) => (
-                  <option key={h.id} value={h.id}>
-                    ● {h.name} ({h.address})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            {otherHosts.length > 0 && (
-              <optgroup label="其他主機">
-                {otherHosts.map((h) => (
-                  <option key={h.id} value={h.id}>
-                    {h.name} ({h.address})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
+        {mode === "sidebar" && (
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="選擇 SFTP 主機"
+              value={effectiveHostId ?? ""}
+              onChange={(e) => {
+                if (e.target.value) selectHost(e.target.value);
+              }}
+              className="min-w-0 flex-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+            >
+              <option value="" disabled>
+                選擇 SFTP 主機…
+              </option>
+              {connectedHosts.length > 0 && (
+                <optgroup label="已連線主機">
+                  {connectedHosts.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      ● {h.name} ({h.address})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {otherHosts.length > 0 && (
+                <optgroup label="其他主機">
+                  {otherHosts.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name} ({h.address})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
 
-          <button
-            type="button"
-            onClick={togglePinned}
-            title={
-              pinned
-                ? "已釘選此 SFTP 視窗（點擊恢復跟隨作用中終端）"
-                : "跟隨作用中終端（點擊釘選鎖定目前主機）"
-            }
-            aria-label={pinned ? "解除釘選 SFTP 視窗" : "釘選 SFTP 視窗"}
-            aria-pressed={pinned}
-            className={`rounded border p-1.5 ${
-              pinned
-                ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]"
-                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {pinned ? <Pin aria-hidden="true" className="h-3.5 w-3.5" /> : <PinOff aria-hidden="true" className="h-3.5 w-3.5" />}
-          </button>
-
-          {activeHost && (
             <button
               type="button"
-              onClick={() => onOpenTerminal(activeHost)}
-              title={`開啟 ${activeHost.name} 的終端分頁`}
-              aria-label={`開啟 ${activeHost.name} 的終端分頁`}
-              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              onClick={togglePinned}
+              title={
+                pinned
+                  ? "已釘選此 SFTP 視窗（點擊恢復跟隨作用中終端）"
+                  : "跟隨作用中終端（點擊釘選鎖定目前主機）"
+              }
+              aria-label={pinned ? "解除釘選 SFTP 視窗" : "釘選 SFTP 視窗"}
+              aria-pressed={pinned}
+              className={`rounded border p-1.5 ${
+                pinned
+                  ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
             >
-              <Terminal aria-hidden="true" className="h-3.5 w-3.5" />
+              {pinned ? <Pin aria-hidden="true" className="h-3.5 w-3.5" /> : <PinOff aria-hidden="true" className="h-3.5 w-3.5" />}
             </button>
-          )}
-        </div>
+
+            {activeHost && onOpenTerminal && (
+              <button
+                type="button"
+                onClick={() => onOpenTerminal(activeHost)}
+                title={`開啟 ${activeHost.name} 的終端分頁`}
+                aria-label={`開啟 ${activeHost.name} 的終端分頁`}
+                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Terminal aria-hidden="true" className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Path Bar (Breadcrumb or Direct Edit) */}
         <div className="flex items-center gap-1">
           <button
             type="button"
-            disabled={!activeHostId}
+            disabled={!effectiveHostId}
             onClick={() => handleNavigate(homePath)}
             title="回到家目錄 (~)"
             aria-label="回到家目錄"
@@ -739,7 +799,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
           </button>
           <button
             type="button"
-            disabled={!activeHostId || !currentPath || currentPath === "/"}
+            disabled={!effectiveHostId || !currentPath || currentPath === "/"}
             onClick={() => handleNavigate(parentPosixPath(currentPath))}
             title="上一層目錄 (..)"
             aria-label="上一層目錄"
@@ -779,14 +839,14 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
             <div className="flex min-w-0 flex-1 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5">
               <div
                 onClick={() => {
-                  if (!activeHostId) return;
+                  if (!effectiveHostId) return;
                   setPathDraft(currentPath || "/");
                   setEditingPath(true);
                 }}
                 title="點擊編輯遠端路徑 (Ctrl+L)"
                 className="font-mono-tech flex min-w-0 flex-1 cursor-text items-center overflow-x-auto py-0.5 text-xs text-[var(--text-secondary)]"
               >
-                {!activeHostId ? (
+                {!effectiveHostId ? (
                   <span className="text-[var(--text-muted)]">尚未選擇主機</span>
                 ) : (
                   breadcrumbs.map((bc, idx) => (
@@ -806,7 +866,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                   ))
                 )}
               </div>
-              {activeHostId && (
+              {effectiveHostId && (
                 <button
                   type="button"
                   onClick={() => {
@@ -846,7 +906,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                 }
               }}
               placeholder="過濾目前目錄…"
-              disabled={!activeHostId}
+              disabled={!effectiveHostId}
               className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-1 pr-6 pl-6 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none disabled:opacity-50"
             />
             {filterQuery && (
@@ -863,8 +923,8 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
           <button
             type="button"
-            disabled={!activeHostId || loading}
-            onClick={() => void refresh()}
+            disabled={!effectiveHostId || loading}
+            onClick={() => void refresh(effectiveHostId ?? undefined)}
             title="重新整理"
             aria-label="重新整理目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -889,7 +949,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
           <button
             type="button"
-            disabled={!activeHostId || !currentPath}
+            disabled={!effectiveHostId || !currentPath}
             onClick={() => fileInputRef.current?.click()}
             title="上傳檔案至此目錄"
             aria-label="上傳檔案至此目錄"
@@ -900,12 +960,12 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
           <button
             type="button"
-            disabled={!activeHostId || !currentPath}
+            disabled={!effectiveHostId || !currentPath}
             onClick={() =>
-              activeHostId &&
+              effectiveHostId &&
               setNameModal({
                 mode: "touch",
-                hostId: activeHostId,
+                hostId: effectiveHostId,
                 basePath: currentPath || "/",
               })
             }
@@ -918,12 +978,12 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
           <button
             type="button"
-            disabled={!activeHostId || !currentPath}
+            disabled={!effectiveHostId || !currentPath}
             onClick={() =>
-              activeHostId &&
+              effectiveHostId &&
               setNameModal({
                 mode: "mkdir",
-                hostId: activeHostId,
+                hostId: effectiveHostId,
                 basePath: currentPath || "/",
               })
             }
@@ -934,10 +994,10 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
             <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />
           </button>
 
-          {activeHostId && (
+          {effectiveHostId && (
             <button
               type="button"
-              onClick={() => void disconnectHost(activeHostId)}
+              onClick={() => void disconnectHost(effectiveHostId)}
               title="重設 / 中斷並重新建立 SFTP 連線"
               aria-label="重設 SFTP 連線"
               className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -954,8 +1014,8 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
           className="hidden"
           onChange={(e) => {
             const list = e.target.files ? Array.from(e.target.files) : [];
-            if (list.length > 0 && activeHostId && currentPath) {
-              enqueueUploads(activeHostId, currentPath, list);
+            if (list.length > 0 && effectiveHostId && currentPath) {
+              enqueueUploads(effectiveHostId, currentPath, list, surfaceId);
             }
             e.target.value = "";
           }}
@@ -966,29 +1026,31 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
       <div
         className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1"
         onContextMenu={(e) => {
-          if (!activeHostId || !currentPath || unsupported || error) return;
+          if (!effectiveHostId || !currentPath || unsupported || error) return;
           e.preventDefault();
           setCtxMenu({
             kind: "empty",
-            hostId: activeHostId,
+            hostId: effectiveHostId,
             dirPath: currentPath,
             x: e.clientX,
             y: e.clientY,
           });
         }}
       >
-        {!activeHostId ? (
+        {!effectiveHostId ? (
           <div className="space-y-3 p-4 text-center text-xs leading-relaxed text-[var(--text-muted)]">
             <p>
               開啟任意 SSH 終端連線，或從「主機清單」右鍵選擇「開啟 SFTP 檔案瀏覽」即可檢視遠端檔案。
             </p>
-            <button
-              type="button"
-              onClick={() => setSidebarMode("hosts")}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              前往主機清單
-            </button>
+            {mode === "sidebar" && (
+              <button
+                type="button"
+                onClick={() => setSidebarMode("hosts")}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                前往主機清單
+              </button>
+            )}
           </div>
         ) : unsupported ? (
           <div className="m-2 space-y-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs text-[var(--text-secondary)]">
@@ -999,16 +1061,18 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
               {unsupportedReason || "終端機連線可正常使用；此主機未提供 SFTP 檔案傳輸功能。"}
             </div>
             <div className="flex flex-wrap gap-2 pt-0.5">
+              {mode === "sidebar" && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarMode("hosts")}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  切回主機清單
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setSidebarMode("hosts")}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                切回主機清單
-              </button>
-              <button
-                type="button"
-                onClick={() => void disconnectHost(activeHostId)}
+                onClick={() => void disconnectHost(effectiveHostId)}
                 className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 重新偵測
@@ -1021,7 +1085,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
             <div className="font-mono-tech break-all text-[11px] opacity-90">{error}</div>
             <button
               type="button"
-              onClick={() => void refresh()}
+              onClick={() => void refresh(effectiveHostId)}
               className="rounded border border-[var(--status-error)]/50 px-2.5 py-1 text-[11px] hover:bg-[var(--status-error)]/15"
             >
               重試連線
@@ -1092,11 +1156,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                     handleEntryDoubleClick(entry);
                   } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
                     e.preventDefault();
-                    if (!activeHostId) return;
+                    if (!effectiveHostId) return;
                     const rect = e.currentTarget.getBoundingClientRect();
                     setCtxMenu({
                       kind: "entry",
-                      hostId: activeHostId,
+                      hostId: effectiveHostId,
                       entry,
                       x: rect.left + 24,
                       y: rect.bottom,
@@ -1117,10 +1181,10 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        if (!activeHostId) return;
+                        if (!effectiveHostId) return;
                         setCtxMenu({
                           kind: "entry",
-                          hostId: activeHostId,
+                          hostId: effectiveHostId,
                           entry,
                           x: e.clientX,
                           y: e.clientY,
@@ -1154,8 +1218,8 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (!activeHostId) return;
-                              void handleExternalEdit(activeHostId, entry.path, entry.name);
+                              if (!effectiveHostId) return;
+                              void handleExternalEdit(effectiveHostId, entry.path, entry.name);
                             }}
                             title="用外部編輯器開啟"
                             aria-label={`用外部編輯器開啟 ${entry.name}`}
@@ -1172,11 +1236,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!activeHostId) return;
+                            if (!effectiveHostId) return;
                             if (isDirLike) {
-                              void handleDownloadZip(activeHostId, entry.path, entry.name);
+                              void handleDownloadZip(effectiveHostId, entry.path, entry.name);
                             } else {
-                              void handleDownloadFile(activeHostId, entry.path, entry.name);
+                              void handleDownloadFile(effectiveHostId, entry.path, entry.name);
                             }
                           }}
                           title={isDirLike ? "打包下載 (.zip)" : "下載"}
@@ -1189,11 +1253,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!activeHostId) return;
+                            if (!effectiveHostId) return;
                             const rect = e.currentTarget.getBoundingClientRect();
                             setCtxMenu({
                               kind: "entry",
-                              hostId: activeHostId,
+                              hostId: effectiveHostId,
                               entry,
                               x: rect.right,
                               y: rect.bottom,
@@ -1222,10 +1286,10 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (!activeHostId) return;
+                      if (!effectiveHostId) return;
                       setCtxMenu({
                         kind: "entry",
-                        hostId: activeHostId,
+                        hostId: effectiveHostId,
                         entry,
                         x: e.clientX,
                         y: e.clientY,
@@ -1265,8 +1329,8 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!activeHostId) return;
-                            void handleExternalEdit(activeHostId, entry.path, entry.name);
+                            if (!effectiveHostId) return;
+                            void handleExternalEdit(effectiveHostId, entry.path, entry.name);
                           }}
                           title="用外部編輯器開啟"
                           aria-label={`用外部編輯器開啟 ${entry.name}`}
@@ -1283,11 +1347,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (!activeHostId) return;
+                          if (!effectiveHostId) return;
                           if (isDirLike) {
-                            void handleDownloadZip(activeHostId, entry.path, entry.name);
+                            void handleDownloadZip(effectiveHostId, entry.path, entry.name);
                           } else {
-                            void handleDownloadFile(activeHostId, entry.path, entry.name);
+                            void handleDownloadFile(effectiveHostId, entry.path, entry.name);
                           }
                         }}
                         title={isDirLike ? "打包下載 (.zip)" : "下載"}
@@ -1300,11 +1364,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (!activeHostId) return;
+                          if (!effectiveHostId) return;
                           const rect = e.currentTarget.getBoundingClientRect();
                           setCtxMenu({
                             kind: "entry",
-                            hostId: activeHostId,
+                            hostId: effectiveHostId,
                             entry,
                             x: rect.right,
                             y: rect.bottom,
@@ -1329,7 +1393,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
       <TransferQueueBar />
 
       {/* Drag & Drop Upload Overlay */}
-      {dragOver && activeHostId && currentPath && (
+      {dragOver && effectiveHostId && currentPath && (
         <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center rounded-md border-2 border-dashed border-[var(--accent)] bg-[var(--bg-canvas)]/90 p-4 text-center backdrop-blur-xs">
           <Upload className="mb-2 h-6 w-6 text-[var(--accent)]" />
           <div className="text-xs font-medium text-[var(--text-primary)]">
@@ -1350,8 +1414,8 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
           style={clampMenuPosition(
             ctxMenu.x,
             ctxMenu.y,
-            window.innerWidth,
-            window.innerHeight
+            (paneRef.current?.ownerDocument.defaultView ?? window).innerWidth,
+            (paneRef.current?.ownerDocument.defaultView ?? window).innerHeight
           )}
           className="fixed z-50 w-52 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-xl ring-1 ring-[var(--border-highlight)]"
         >
@@ -1529,7 +1593,7 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
 
       {/* Modals */}
       <UploadConflictModal
-        open={Boolean(conflictPrompt)}
+        open={isMyConflict}
         fileName={conflictPrompt?.fileName ?? ""}
         dir={conflictPrompt?.dir ?? ""}
         remainingCount={conflictPrompt?.remainingCount ?? 0}
@@ -1543,23 +1607,21 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
         onClose={() => setNameModal(null)}
         onSubmit={async (val) => {
           if (!nameModal) return;
-          const { mode, hostId, basePath, entry } = nameModal;
-          if (mode === "mkdir") {
+          const { mode: opMode, hostId: targetHostId, basePath, entry } = nameModal;
+          if (opMode === "mkdir") {
             const target = joinPosixPath(basePath || "/", val);
-            await api.sftp.mkdir(hostId, target, true);
+            await api.sftp.mkdir(targetHostId, target, true);
             onNotice("success", "已建立資料夾", target);
-          } else if (mode === "touch") {
+          } else if (opMode === "touch") {
             const target = joinPosixPath(basePath || "/", val);
-            await api.sftp.touch(hostId, target);
+            await api.sftp.touch(targetHostId, target);
             onNotice("success", "已建立空白檔案", target);
           } else if (entry) {
             const target = joinPosixPath(parentPosixPath(entry.path), val);
-            await api.sftp.rename(hostId, entry.path, target);
+            await api.sftp.rename(targetHostId, entry.path, target);
             onNotice("success", "已重新命名", target);
           }
-          if (useSftpStore.getState().activeHostId === hostId) {
-            await refresh();
-          }
+          await useSftpStore.getState().refresh(targetHostId);
         }}
       />
 
@@ -1568,14 +1630,12 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
         targetPath={chmodEntry?.entry.path ?? ""}
         initialMode={chmodEntry?.entry.mode_octal ?? "0644"}
         onClose={() => setChmodEntry(null)}
-        onSubmit={async (mode) => {
+        onSubmit={async (modeVal) => {
           if (!chmodEntry) return;
-          const { hostId, entry } = chmodEntry;
-          await api.sftp.chmod(hostId, entry.path, mode);
-          onNotice("success", `已更新權限 (${mode})`, entry.path);
-          if (useSftpStore.getState().activeHostId === hostId) {
-            await refresh();
-          }
+          const { hostId: targetHostId, entry } = chmodEntry;
+          await api.sftp.chmod(targetHostId, entry.path, modeVal);
+          onNotice("success", `已更新權限 (${modeVal})`, entry.path);
+          await useSftpStore.getState().refresh(targetHostId);
         }}
       />
 
@@ -1587,13 +1647,11 @@ export function SftpPane({ sidebarWidth, onOpenTerminal, onNotice }: SftpPanePro
         onClose={() => setDeleteEntry(null)}
         onConfirm={async () => {
           if (!deleteEntry) return;
-          const { hostId, entry } = deleteEntry;
+          const { hostId: targetHostId, entry } = deleteEntry;
           const recursive = entry.is_dir && !entry.is_symlink;
-          await api.sftp.remove(hostId, entry.path, recursive);
+          await api.sftp.remove(targetHostId, entry.path, recursive);
           onNotice("info", "已刪除遠端項目", entry.path);
-          if (useSftpStore.getState().activeHostId === hostId) {
-            await refresh();
-          }
+          await useSftpStore.getState().refresh(targetHostId);
         }}
       />
     </div>

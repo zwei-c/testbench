@@ -1,12 +1,30 @@
 import { create } from "zustand";
 import { ApiError, UploadAbortedError, api } from "../api/client";
 import type { SFTPEntry, UploadTask } from "../api/types";
+import {
+  EMPTY_SFTP_ENTRIES,
+  type SftpHostView,
+  type SftpViewsByHost,
+  applyHostListError,
+  applyHostListSuccess,
+  applyHostUnsupported,
+  createEmptyHostView,
+  getSftpUnsupportedReason,
+  hostSupportsSftp,
+  isLatestHostRequestSeq,
+  nextHostRequestSeq,
+  releaseSurfaceFromConflict,
+  resolveConflictTargetSurface,
+  setHostViewLoading,
+  shouldRefreshDirOnUploadFinish,
+} from "../utils/sftpHelpers";
 import { capUploadHistory } from "../utils/uploadQueueHelpers";
 import { useInventoryStore } from "./inventoryStore";
 
 export type SidebarMode = "hosts" | "sftp";
 export type SFTPSortBy = "name" | "size" | "mod_time";
 export type ConflictChoice = "overwrite" | "overwrite_all" | "skip";
+export type { SftpHostView, SftpViewsByHost };
 
 export const MIN_SIDEBAR_WIDTH = 260;
 export const MAX_SIDEBAR_WIDTH = 560;
@@ -48,6 +66,7 @@ export interface ConflictPromptState {
   fileName: string;
   dir: string;
   remainingCount: number;
+  surfaceId: string;
   resolve: (choice: ConflictChoice) => void;
 }
 
@@ -58,16 +77,15 @@ interface SFTPStoreState {
 
   activeHostId: string | null;
   pinned: boolean;
-  pathByHost: Record<string, string>;
-  homeByHost: Record<string, string>;
+  viewsByHost: SftpViewsByHost;
 
+  // Projected view fields for activeHostId (kept in sync for backward compatibility).
   currentPath: string;
   entries: SFTPEntry[];
   loading: boolean;
   error: string | null;
   unsupported: boolean;
   unsupportedReason: string | null;
-  unsupportedByHost: Record<string, boolean>;
 
   showHidden: boolean;
   sortBy: SFTPSortBy;
@@ -75,6 +93,7 @@ interface SFTPStoreState {
 
   uploads: UploadTask[];
   conflictPrompt: ConflictPromptState | null;
+  mountedSurfaces: Set<string>;
 
   setSidebarMode: (mode: SidebarMode) => void;
   setSidebarWidth: (width: number) => void;
@@ -88,22 +107,53 @@ interface SFTPStoreState {
   onAllTerminalsClosed: () => void;
 
   fetchDir: (hostId: string, remotePath?: string) => Promise<void>;
-  refresh: () => Promise<void>;
+  refresh: (hostId?: string) => Promise<void>;
   setShowHidden: (show: boolean) => void;
   setSort: (by: SFTPSortBy) => void;
 
-  enqueueUploads: (hostId: string, dir: string, files: File[]) => void;
+  enqueueUploads: (hostId: string, dir: string, files: File[], surfaceId?: string) => void;
   cancelUpload: (taskId: string) => void;
   retryUpload: (taskId: string) => void;
   clearCompletedUploads: () => void;
   resolveConflict: (choice: ConflictChoice) => void;
+  registerSurface: (surfaceId: string) => void;
+  unregisterSurface: (surfaceId: string) => void;
   disconnectHost: (hostId: string) => Promise<void>;
 }
 
-let listRequestSeq = 0;
+const listRequestSeqByHost = new Map<string, number>();
 let queueRunning = false;
 const pendingFiles = new Map<string, File>();
+const taskSurfaceIds = new Map<string, string>();
 const activeAborts = new Map<string, () => void>();
+
+function projectActiveView(
+  activeHostId: string | null,
+  viewsByHost: SftpViewsByHost
+): Pick<
+  SFTPStoreState,
+  "currentPath" | "entries" | "loading" | "error" | "unsupported" | "unsupportedReason"
+> {
+  const view = activeHostId ? viewsByHost[activeHostId] : undefined;
+  if (!view) {
+    return {
+      currentPath: "",
+      entries: EMPTY_SFTP_ENTRIES,
+      loading: false,
+      error: null,
+      unsupported: false,
+      unsupportedReason: null,
+    };
+  }
+  return {
+    currentPath: view.currentPath,
+    entries: view.entries,
+    loading: view.loading,
+    error: view.error,
+    unsupported: view.unsupported,
+    unsupportedReason: view.unsupportedReason,
+  };
+}
 
 export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   sidebarMode: "hosts",
@@ -112,16 +162,14 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
 
   activeHostId: null,
   pinned: false,
-  pathByHost: {},
-  homeByHost: {},
+  viewsByHost: {},
 
   currentPath: "",
-  entries: [],
+  entries: EMPTY_SFTP_ENTRIES,
   loading: false,
   error: null,
   unsupported: false,
   unsupportedReason: null,
-  unsupportedByHost: {},
 
   showHidden: loadShowHidden(),
   sortBy: "name",
@@ -129,6 +177,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
 
   uploads: [],
   conflictPrompt: null,
+  mountedSurfaces: new Set<string>(),
 
   setSidebarMode: (mode) => set({ sidebarMode: mode }),
 
@@ -147,30 +196,48 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   togglePinned: () => set((s) => ({ pinned: !s.pinned })),
 
   selectHost: (hostId) => {
-    const cachedPath = get().pathByHost[hostId];
-    set({
-      activeHostId: hostId,
-      pinned: true,
-      currentPath: cachedPath ?? "",
-      entries: [],
-      error: null,
-      unsupported: false,
-      unsupportedReason: null,
+    const cachedPath = get().viewsByHost[hostId]?.currentPath || undefined;
+    set((s) => {
+      const prev = s.viewsByHost[hostId] ?? createEmptyHostView();
+      const nextViews: SftpViewsByHost = {
+        ...s.viewsByHost,
+        [hostId]: {
+          ...prev,
+          error: null,
+          unsupported: false,
+          unsupportedReason: null,
+        },
+      };
+      return {
+        activeHostId: hostId,
+        pinned: true,
+        viewsByHost: nextViews,
+        ...projectActiveView(hostId, nextViews),
+      };
     });
     void get().fetchDir(hostId, cachedPath);
   },
 
   openStandalone: (hostId) => {
-    const cachedPath = get().pathByHost[hostId];
-    set({
-      sidebarMode: "sftp",
-      activeHostId: hostId,
-      pinned: true,
-      currentPath: cachedPath ?? "",
-      entries: [],
-      error: null,
-      unsupported: false,
-      unsupportedReason: null,
+    const cachedPath = get().viewsByHost[hostId]?.currentPath || undefined;
+    set((s) => {
+      const prev = s.viewsByHost[hostId] ?? createEmptyHostView();
+      const nextViews: SftpViewsByHost = {
+        ...s.viewsByHost,
+        [hostId]: {
+          ...prev,
+          error: null,
+          unsupported: false,
+          unsupportedReason: null,
+        },
+      };
+      return {
+        sidebarMode: "sftp",
+        activeHostId: hostId,
+        pinned: true,
+        viewsByHost: nextViews,
+        ...projectActiveView(hostId, nextViews),
+      };
     });
     void get().fetchDir(hostId, cachedPath);
   },
@@ -179,42 +246,46 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     const state = get();
     const expanded = sidebarExpanded ?? !state.sidebarCollapsed;
     const host = useInventoryStore.getState().hosts.find((h) => h.id === hostId);
-    if (host?.disable_sftp || (host?.protocol === "vnc" && (!host.username || !host.credential_id))) {
-      const reason = host?.disable_sftp
-        ? "此主機已設定停用 SFTP（可在主機設定重新啟用）"
-        : "此 VNC 主機未設定 SSH 連線資訊，無法開啟 SFTP";
-      if (!state.pinned) {
-        set({
-          activeHostId: hostId,
-          currentPath: "",
-          entries: [],
-          loading: false,
-          error: null,
-          unsupported: true,
-          unsupportedReason: reason,
-        });
-      }
+    if (host && !hostSupportsSftp(host)) {
+      const reason = getSftpUnsupportedReason(host);
+      set((s) => {
+        const nextViews = applyHostUnsupported(s.viewsByHost, hostId, reason);
+        const nextActive = s.pinned ? s.activeHostId : hostId;
+        return {
+          activeHostId: nextActive,
+          viewsByHost: nextViews,
+          ...projectActiveView(nextActive, nextViews),
+        };
+      });
       return;
     }
 
+    const targetView = state.viewsByHost[hostId];
     if (state.pinned && state.activeHostId && state.activeHostId !== hostId) {
-      if (expanded && !state.unsupportedByHost[hostId]) {
+      if (expanded && !targetView?.unsupported) {
         set({ sidebarMode: "sftp" });
       }
       return;
     }
-    if (state.unsupportedByHost[hostId]) {
-      set({ activeHostId: hostId });
-      void get().fetchDir(hostId, state.pathByHost[hostId]);
+
+    if (targetView?.unsupported) {
+      set((s) => ({
+        activeHostId: hostId,
+        ...projectActiveView(hostId, s.viewsByHost),
+      }));
+      void get().fetchDir(hostId, targetView.currentPath || undefined);
       return;
     }
+
     const alreadyActiveOrLoading =
-      state.activeHostId === hostId && (state.entries.length > 0 || state.loading);
-    const cachedPath = state.pathByHost[hostId];
-    set({
+      state.activeHostId === hostId &&
+      Boolean(targetView && (targetView.entries.length > 0 || targetView.loading));
+    const cachedPath = targetView?.currentPath || undefined;
+    set((s) => ({
       activeHostId: hostId,
       ...(expanded ? { sidebarMode: "sftp" as const } : {}),
-    });
+      ...projectActiveView(hostId, s.viewsByHost),
+    }));
     if (!alreadyActiveOrLoading) {
       void get().fetchDir(hostId, cachedPath);
     }
@@ -226,124 +297,100 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     if (state.pinned) return;
 
     const host = useInventoryStore.getState().hosts.find((h) => h.id === hostId);
-    if (host?.disable_sftp || (host?.protocol === "vnc" && (!host.username || !host.credential_id))) {
-      const reason = host?.disable_sftp
-        ? "此主機已設定停用 SFTP（可在主機設定重新啟用）"
-        : "此 VNC 主機未設定 SSH 連線資訊，無法開啟 SFTP";
-      set({
-        activeHostId: hostId,
-        currentPath: "",
-        entries: [],
-        loading: false,
-        error: null,
-        unsupported: true,
-        unsupportedReason: reason,
+    if (host && !hostSupportsSftp(host)) {
+      const reason = getSftpUnsupportedReason(host);
+      set((s) => {
+        const nextViews = applyHostUnsupported(s.viewsByHost, hostId, reason);
+        return {
+          activeHostId: hostId,
+          viewsByHost: nextViews,
+          ...projectActiveView(hostId, nextViews),
+        };
       });
       return;
     }
 
+    const existing = state.viewsByHost[hostId];
     if (
       state.activeHostId === hostId &&
-      (state.entries.length > 0 || state.loading || state.unsupported)
+      existing &&
+      (existing.entries.length > 0 || existing.loading || existing.unsupported)
     ) {
       return;
     }
-    const cachedPath = state.pathByHost[hostId];
-    set({
+
+    const cachedPath = existing?.currentPath || undefined;
+    set((s) => ({
       activeHostId: hostId,
-      currentPath: cachedPath ?? "",
-      entries: [],
-      error: null,
-      unsupported: false,
-      unsupportedReason: null,
-    });
+      ...projectActiveView(hostId, s.viewsByHost),
+    }));
     void get().fetchDir(hostId, cachedPath);
   },
 
   onAllTerminalsClosed: () => {
     const state = get();
     if (state.pinned) return;
-    set({
+    set((s) => ({
       sidebarMode: "hosts",
       activeHostId: null,
-      currentPath: "",
-      entries: [],
-      error: null,
-      unsupported: false,
-      unsupportedReason: null,
-    });
+      ...projectActiveView(null, s.viewsByHost),
+    }));
   },
 
   fetchDir: async (hostId, remotePath) => {
     const host = useInventoryStore.getState().hosts.find((h) => h.id === hostId);
-    if (host?.disable_sftp || (host?.protocol === "vnc" && (!host.username || !host.credential_id))) {
-      const reason = host?.disable_sftp
-        ? "此主機已設定停用 SFTP（可在主機設定重新啟用）"
-        : "此 VNC 主機未設定 SSH 連線資訊，無法開啟 SFTP";
-      ++listRequestSeq;
-      set({
-        currentPath: "",
-        entries: [],
-        loading: false,
-        error: null,
-        unsupported: true,
-        unsupportedReason: reason,
+    if (host && !hostSupportsSftp(host)) {
+      const reason = getSftpUnsupportedReason(host);
+      nextHostRequestSeq(listRequestSeqByHost, hostId);
+      set((s) => {
+        const nextViews = applyHostUnsupported(s.viewsByHost, hostId, reason);
+        return {
+          viewsByHost: nextViews,
+          ...projectActiveView(s.activeHostId, nextViews),
+        };
       });
       return;
     }
 
-    const seq = ++listRequestSeq;
-    set({ loading: true, error: null, unsupported: false, unsupportedReason: null });
+    const seq = nextHostRequestSeq(listRequestSeqByHost, hostId);
+    set((s) => {
+      const nextViews = setHostViewLoading(s.viewsByHost, hostId, remotePath);
+      return {
+        viewsByHost: nextViews,
+        ...projectActiveView(s.activeHostId, nextViews),
+      };
+    });
+
     try {
       const res = await api.sftp.list(hostId, remotePath);
-      if (seq !== listRequestSeq) return;
-      if (get().activeHostId !== hostId) return;
-
-      if (res.supported === false) {
-        set((s) => ({
-          currentPath: "",
-          entries: [],
-          loading: false,
-          error: null,
-          unsupported: true,
-          unsupportedReason:
-            res.unsupported_reason ?? "此主機未啟用 SFTP 子系統，僅支援終端機連線",
-          unsupportedByHost: { ...s.unsupportedByHost, [hostId]: true },
-        }));
-        return;
-      }
+      if (!isLatestHostRequestSeq(listRequestSeqByHost, hostId, seq)) return;
 
       set((s) => {
-        const nextUnsupported = { ...s.unsupportedByHost };
-        delete nextUnsupported[hostId];
+        const nextViews = applyHostListSuccess(s.viewsByHost, hostId, res);
         return {
-          currentPath: res.path,
-          entries: res.entries,
-          loading: false,
-          error: null,
-          unsupported: false,
-          unsupportedReason: null,
-          unsupportedByHost: nextUnsupported,
-          pathByHost: { ...s.pathByHost, [hostId]: res.path },
-          homeByHost: { ...s.homeByHost, [hostId]: res.home_dir },
+          viewsByHost: nextViews,
+          ...projectActiveView(s.activeHostId, nextViews),
         };
       });
     } catch (err) {
-      if (seq !== listRequestSeq) return;
-      if (get().activeHostId !== hostId) return;
-      set({
-        loading: false,
-        unsupported: false,
-        unsupportedReason: null,
-        error: err instanceof Error ? err.message : "讀取遠端目錄失敗",
+      if (!isLatestHostRequestSeq(listRequestSeqByHost, hostId, seq)) return;
+      const message = err instanceof Error ? err.message : "讀取遠端目錄失敗";
+      set((s) => {
+        const nextViews = applyHostListError(s.viewsByHost, hostId, message);
+        return {
+          viewsByHost: nextViews,
+          ...projectActiveView(s.activeHostId, nextViews),
+        };
       });
     }
   },
 
-  refresh: async () => {
-    const { activeHostId, currentPath } = get();
-    if (!activeHostId) return;
-    await get().fetchDir(activeHostId, currentPath || undefined);
+  refresh: async (targetHostId) => {
+    const s = get();
+    const hostId = targetHostId ?? s.activeHostId;
+    if (!hostId) return;
+    const currentPath = s.viewsByHost[hostId]?.currentPath;
+    await s.fetchDir(hostId, currentPath || undefined);
   },
 
   setShowHidden: (show) => {
@@ -361,11 +408,12 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       sortAsc: s.sortBy === by ? !s.sortAsc : true,
     })),
 
-  enqueueUploads: (hostId, dir, files) => {
+  enqueueUploads: (hostId, dir, files, surfaceId = "sidebar") => {
     if (!files.length || !dir) return;
     const newTasks: UploadTask[] = files.map((file) => {
       const id = `up-${crypto.randomUUID().slice(0, 8)}`;
       pendingFiles.set(id, file);
+      taskSurfaceIds.set(id, surfaceId);
       return {
         id,
         hostId,
@@ -382,6 +430,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       const { kept, droppedIds } = capUploadHistory([...newTasks, ...s.uploads]);
       for (const id of droppedIds) {
         pendingFiles.delete(id);
+        taskSurfaceIds.delete(id);
       }
       return { uploads: kept };
     });
@@ -395,6 +444,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       activeAborts.delete(taskId);
     }
     pendingFiles.delete(taskId);
+    taskSurfaceIds.delete(taskId);
     set((s) => ({
       uploads: s.uploads.map((u) =>
         u.id === taskId && (u.status === "queued" || u.status === "uploading")
@@ -425,6 +475,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
           kept.push(u);
         } else {
           pendingFiles.delete(u.id);
+          taskSurfaceIds.delete(u.id);
         }
       }
       return { uploads: kept };
@@ -437,22 +488,53 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     prompt.resolve(choice);
   },
 
+  registerSurface: (surfaceId) =>
+    set((s) => {
+      if (s.mountedSurfaces.has(surfaceId)) return s;
+      const next = new Set(s.mountedSurfaces);
+      next.add(surfaceId);
+      return { mountedSurfaces: next };
+    }),
+
+  unregisterSurface: (surfaceId) => {
+    let toResolve: ConflictPromptState | null = null;
+    set((s) => {
+      const { nextMountedSurfaces, nextConflictPrompt, fallbackResolvePrompt } =
+        releaseSurfaceFromConflict(s.mountedSurfaces, surfaceId, s.conflictPrompt);
+      toResolve = fallbackResolvePrompt;
+      return {
+        mountedSurfaces: nextMountedSurfaces,
+        conflictPrompt: nextConflictPrompt,
+      };
+    });
+    if (toResolve) {
+      (toResolve as ConflictPromptState).resolve("skip");
+    }
+  },
+
   disconnectHost: async (hostId) => {
     set((s) => {
-      const nextUnsupported = { ...s.unsupportedByHost };
-      delete nextUnsupported[hostId];
+      const prev = s.viewsByHost[hostId];
+      if (!prev) return s;
+      const nextViews: SftpViewsByHost = {
+        ...s.viewsByHost,
+        [hostId]: {
+          ...prev,
+          unsupported: false,
+          unsupportedReason: null,
+        },
+      };
       return {
-        unsupportedByHost: nextUnsupported,
-        ...(s.activeHostId === hostId
-          ? { unsupported: false, unsupportedReason: null }
-          : {}),
+        viewsByHost: nextViews,
+        ...projectActiveView(s.activeHostId, nextViews),
       };
     });
     try {
       await api.sftp.disconnect(hostId);
     } finally {
-      if (get().activeHostId === hostId) {
-        await get().fetchDir(hostId, get().pathByHost[hostId]);
+      const cur = get();
+      if (cur.activeHostId === hostId || cur.viewsByHost[hostId]) {
+        await cur.fetchDir(hostId, cur.viewsByHost[hostId]?.currentPath || undefined);
       }
     }
   },
@@ -482,6 +564,7 @@ async function runUploadQueue() {
 
       const file = pendingFiles.get(next.id);
       if (!file) {
+        taskSurfaceIds.delete(next.id);
         updateTask(next.id, { status: "error", error: "找不到本地檔案參考" });
         continue;
       }
@@ -526,6 +609,7 @@ async function runUploadQueue() {
           await req.promise;
           activeAborts.delete(next.id);
           pendingFiles.delete(next.id);
+          taskSurfaceIds.delete(next.id);
           updateTask(next.id, {
             status: "done",
             loadedBytes: file.size,
@@ -541,6 +625,7 @@ async function runUploadQueue() {
 
           if (err instanceof UploadAbortedError) {
             pendingFiles.delete(next.id);
+            taskSurfaceIds.delete(next.id);
             updateTask(next.id, { status: "canceled" });
             finished = true;
             continue;
@@ -548,21 +633,28 @@ async function runUploadQueue() {
 
           if (err instanceof ApiError && err.status === 409 && !useOverwrite) {
             updateTask(next.id, { status: "conflict" });
-            const remaining = useSftpStore
-              .getState()
-              .uploads.filter((u) => u.status === "queued").length;
+            const curState = useSftpStore.getState();
+            const remaining = curState.uploads.filter((u) => u.status === "queued").length;
+            const requestedSurfaceId = taskSurfaceIds.get(next.id) ?? "sidebar";
+            const targetSurfaceId = resolveConflictTargetSurface(
+              requestedSurfaceId,
+              curState.mountedSurfaces
+            );
 
-            const choice = await new Promise<ConflictChoice>((resolve) => {
-              useSftpStore.setState({
-                conflictPrompt: {
-                  taskId: next.id,
-                  fileName: next.fileName,
-                  dir: next.dir,
-                  remainingCount: remaining,
-                  resolve,
-                },
-              });
-            });
+            const choice: ConflictChoice = targetSurfaceId
+              ? await new Promise<ConflictChoice>((resolve) => {
+                  useSftpStore.setState({
+                    conflictPrompt: {
+                      taskId: next.id,
+                      fileName: next.fileName,
+                      dir: next.dir,
+                      remainingCount: remaining,
+                      surfaceId: targetSurfaceId,
+                      resolve,
+                    },
+                  });
+                })
+              : "skip";
 
             if (choice === "overwrite_all") {
               overwriteAllBatchKeys.add(batchKey);
@@ -575,6 +667,7 @@ async function runUploadQueue() {
             }
 
             pendingFiles.delete(next.id);
+            taskSurfaceIds.delete(next.id);
             updateTask(next.id, { status: "skipped" });
             finished = true;
             continue;
@@ -592,7 +685,7 @@ async function runUploadQueue() {
     queueRunning = false;
     const cur = useSftpStore.getState();
     for (const target of dirsToRefresh.values()) {
-      if (cur.activeHostId === target.hostId && cur.currentPath === target.dir) {
+      if (shouldRefreshDirOnUploadFinish(cur.viewsByHost, target.hostId, target.dir)) {
         void cur.fetchDir(target.hostId, target.dir);
       }
     }

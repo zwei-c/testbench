@@ -48,6 +48,9 @@ export function HostModal({
   const audioId = useId();
   const rdpServerTypeId = useId();
   const rdpColorDepthId = useId();
+  const rdpSshPortId = useId();
+  const rdpSshUsernameId = useId();
+  const rdpSshCredId = useId();
   const vncSshPortId = useId();
   const vncCredId = useId();
   const vncScaleId = useId();
@@ -92,6 +95,9 @@ export function HostModal({
   const [rdpAdminSession, setRdpAdminSession] = useState(false);
   const [rdpIgnoreCertWarning, setRdpIgnoreCertWarning] = useState(true);
   const [rdpAudioMode, setRdpAudioMode] = useState<RDPAudioMode>("local");
+  const [rdpSshPortStr, setRdpSshPortStr] = useState("22");
+  const [rdpSshUsername, setRdpSshUsername] = useState("");
+  const [rdpSshCredentialId, setRdpSshCredentialId] = useState("");
 
   // VNC-specific options
   const [vncSshPortStr, setVncSshPortStr] = useState("22");
@@ -159,6 +165,9 @@ export function HostModal({
       setRdpAdminSession(Boolean(opts?.admin_session));
       setRdpIgnoreCertWarning(opts?.ignore_cert_warning ?? true);
       setRdpAudioMode(opts?.audio_mode ?? "local");
+      setRdpSshPortStr(String(opts?.ssh_port || 22));
+      setRdpSshUsername(opts?.ssh_username ?? "");
+      setRdpSshCredentialId(opts?.ssh_credential_id ?? "");
 
       setVncSshPortStr(String(vOpts?.ssh_port ?? 22));
       setVncTunnelViaSsh(vOpts?.tunnel_via_ssh ?? true);
@@ -193,6 +202,9 @@ export function HostModal({
       setRdpAdminSession(false);
       setRdpIgnoreCertWarning(true);
       setRdpAudioMode("local");
+      setRdpSshPortStr("22");
+      setRdpSshUsername("");
+      setRdpSshCredentialId("");
 
       setVncSshPortStr("22");
       setVncTunnelViaSsh(true);
@@ -230,6 +242,10 @@ export function HostModal({
             if (!cur) return "";
             const found = credentials.find((c) => c.id === cur);
             return found && found.auth_type === "password" ? cur : "";
+          });
+          setRdpSshCredentialId((cur) => {
+            if (!cur) return "";
+            return currentIds.has(cur) ? cur : "";
           });
         }
       } else if (credentials.length > 0) {
@@ -374,6 +390,19 @@ export function HostModal({
       setError("Port 必須為 1 到 65535 的整數");
       return;
     }
+    const isXrdp = isRdp && rdpServerType === "xrdp";
+    const parsedRdpSshPort = rdpSshPortStr.trim() === "" ? 22 : Number(rdpSshPortStr);
+    if (
+      isXrdp &&
+      (!Number.isInteger(parsedRdpSshPort) || parsedRdpSshPort < 1 || parsedRdpSshPort > 65535)
+    ) {
+      setError("SSH Port 必須為 1 到 65535 的整數");
+      return;
+    }
+    if (isXrdp && rdpSshCredentialId && !rdpSshUsername.trim() && !username.trim()) {
+      setError("選擇獨立 SSH 憑證時，請填寫 SSH 使用者名稱或 RDP 使用者名稱");
+      return;
+    }
     const parsedVncSshPort = vncSshPortStr.trim() === "" ? 22 : Number(vncSshPortStr);
     if (
       isVnc &&
@@ -408,7 +437,7 @@ export function HostModal({
         timeout_sec: Math.round(parsedTimeout),
         tags,
         notes,
-        disable_sftp: disableSftp,
+        disable_sftp: isRdp && !isXrdp ? false : disableSftp,
         ignore_folder_jumps: ignoreFolderJumps,
         rdp_options: isRdp
           ? {
@@ -420,6 +449,13 @@ export function HostModal({
               admin_session: rdpAdminSession,
               ignore_cert_warning: rdpIgnoreCertWarning,
               audio_mode: rdpAudioMode,
+              ...(isXrdp
+                ? {
+                    ssh_port: parsedRdpSshPort,
+                    ssh_username: rdpSshUsername.trim() || undefined,
+                    ssh_credential_id: rdpSshCredentialId || undefined,
+                  }
+                : {}),
             }
           : undefined,
         vnc_options: isVnc
@@ -940,6 +976,106 @@ export function HostModal({
                     </select>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {isRdp && rdpServerType === "xrdp" && (
+              <div className="space-y-3 rounded border border-[var(--protocol-rdp)]/30 bg-[var(--bg-canvas)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-primary)]">
+                    SSH / SFTP 設定
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    供 Linux (xrdp) 同步開啟 SFTP 檔案瀏覽使用
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label htmlFor={rdpSshPortId} className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      SSH Port
+                    </label>
+                    <input
+                      id={rdpSshPortId}
+                      name="rdp-ssh-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={rdpSshPortStr}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpSshPortStr(e.target.value);
+                      }}
+                      className="font-mono-tech w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs tabular-nums text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={rdpSshUsernameId} className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      SSH 使用者名稱（選填）
+                    </label>
+                    <input
+                      id={rdpSshUsernameId}
+                      name="rdp-ssh-username"
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={rdpSshUsername}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpSshUsername(e.target.value);
+                      }}
+                      placeholder="留空沿用 RDP 使用者名稱"
+                      className="font-mono-tech w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={rdpSshCredId} className="mb-1 block text-xs text-[var(--text-secondary)]">
+                      SSH / SFTP 認證憑證（選填）
+                    </label>
+                    <select
+                      id={rdpSshCredId}
+                      name="rdp-ssh-credential"
+                      value={rdpSshCredentialId}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpSshCredentialId(e.target.value);
+                      }}
+                      className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    >
+                      <option value="">沿用 RDP 密碼憑證（無則不啟用）</option>
+                      {credentials.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.auth_type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {!disableSftp && !rdpSshCredentialId && !(username.trim() && credentialId) && (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    目前尚未設定獨立 SSH 憑證且未綁定 RDP 密碼憑證；RDP 仍可手動輸入密碼連線，SFTP 將顯示「尚未設定 SSH / SFTP 認證」。
+                  </p>
+                )}
+
+                <label className="flex cursor-pointer items-center gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={disableSftp}
+                    onChange={(e) => {
+                      setDirty(true);
+                      setDisableSftp(e.target.checked);
+                    }}
+                  />
+                  <span>
+                    停用 SFTP 自動連線與瀏覽
+                    <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                      （勾選後不建立此 xRDP 主機的 SSH / SFTP 連線）
+                    </span>
+                  </span>
+                </label>
               </div>
             )}
 

@@ -408,7 +408,9 @@ export function Sidebar({
         </>
       ) : (
         <SftpPane
-          sidebarWidth={currentWidth}
+          surfaceId="sidebar"
+          mode="sidebar"
+          width={currentWidth}
           onOpenTerminal={onConnectHost}
           onNotice={showToast}
         />

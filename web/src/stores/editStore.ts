@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../api/client";
 import type { EditEvent, EditSessionInfo } from "../api/types";
+import { shouldRefreshDirOnEditSync } from "../utils/sftpHelpers";
 import { useSftpStore } from "./sftpStore";
 
 const PREFS_STORAGE_KEY = "testbench.externalEditor.v1";
@@ -30,13 +31,6 @@ function savePrefs(prefs: EditorPrefs) {
   } catch {
     // Ignore localStorage quota/availability errors.
   }
-}
-
-function parentPosixDir(p: string): string {
-  const trimmed = p.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return trimmed.slice(0, idx);
 }
 
 interface EditStoreState {
@@ -120,11 +114,13 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
 
         if (parsed.type === "synced") {
           const sftp = useSftpStore.getState();
-          if (
-            sftp.activeHostId === sess.host_id &&
-            sftp.currentPath === parentPosixDir(sess.remote_path)
-          ) {
-            void sftp.refresh();
+          const { shouldRefresh, targetDir } = shouldRefreshDirOnEditSync(
+            sftp.viewsByHost,
+            sess.host_id,
+            sess.remote_path
+          );
+          if (shouldRefresh) {
+            void sftp.fetchDir(sess.host_id, targetDir);
           }
         }
       } catch {

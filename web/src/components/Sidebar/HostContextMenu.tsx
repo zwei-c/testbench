@@ -12,7 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { SSHHost } from "../../api/types";
-import { clampMenuPosition } from "../../utils/sftpHelpers";
+import { clampMenuPosition, hostSupportsSftp } from "../../utils/sftpHelpers";
 
 interface HostContextMenuProps {
   host: SSHHost | null;
@@ -155,6 +155,21 @@ export function HostContextMenu({
               手動輸入帳密開啟 RDP
             </button>
           )}
+
+          {hostSupportsSftp(host) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onOpenSftp(host);
+                onClose();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+            >
+              <FolderOpen aria-hidden="true" className="h-3.5 w-3.5 text-[var(--accent)]" />
+              開啟 SFTP 檔案瀏覽
+            </button>
+          )}
         </>
       ) : isVnc ? (
         <>
@@ -187,7 +202,7 @@ export function HostContextMenu({
             </button>
           )}
 
-          {vncHasSsh && !host.disable_sftp && (
+          {hostSupportsSftp(host) && (
             <button
               type="button"
               role="menuitem"
