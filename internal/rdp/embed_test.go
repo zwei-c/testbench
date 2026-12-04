@@ -810,6 +810,23 @@ func TestEmbedManagerWindowModesSeqAndOcclusion(t *testing.T) {
 		t.Fatalf("create xrdp disabled sftp host: %v", err)
 	}
 
+	xrdpIndepSSHHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:     "ubuntu-xrdp-indep-ssh",
+		Protocol: store.ProtocolRDP,
+		Address:  "127.0.0.1",
+		Port:     3389,
+		Username: "rdpuser",
+		RDPOptions: &store.RDPOptions{
+			ServerType:      store.RDPServerXRDP,
+			SSHPort:         2222,
+			SSHUsername:     "sftpuser",
+			SSHCredentialID: xrdpCred.ID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create xrdp independent ssh host: %v", err)
+	}
+
 	backend := newFakeEmbedBackend()
 	mgr := NewEmbedManagerWithBackend(st, cipher, sshMgr, slog.New(slog.DiscardHandler), backend)
 	t.Cleanup(mgr.CloseAll)
@@ -849,6 +866,15 @@ func TestEmbedManagerWindowModesSeqAndOcclusion(t *testing.T) {
 	}
 	if xrdpNoSftpInfo.SFTPAvailable {
 		t.Fatalf("expected xrdp SFTPAvailable=false when DisableSFTP=true, got %+v", xrdpNoSftpInfo)
+	}
+	<-evCh
+
+	xrdpIndepInfo, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "xrdp-indep-ssh", HostID: xrdpIndepSSHHost.ID, Bounds: bounds})
+	if err != nil {
+		t.Fatalf("open xrdp-indep-ssh: %v", err)
+	}
+	if !xrdpIndepInfo.SFTPAvailable || xrdpIndepInfo.WindowMode != WindowModeEmbedded {
+		t.Fatalf("expected xrdp independent SSH SFTPAvailable=true and WindowModeEmbedded, got %+v", xrdpIndepInfo)
 	}
 	<-evCh
 

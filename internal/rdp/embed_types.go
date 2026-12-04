@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -300,7 +299,7 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		LocalAddr:     localAddr,
 		State:         "connecting",
 		WindowMode:    WindowModeEmbedded,
-		SFTPAvailable: computeRDPSFTPAvailable(target),
+		SFTPAvailable: target.SupportsSFTP(),
 		Tunneled:      forwarder != nil,
 		JumpCount:     len(jumpHops),
 		StartedAt:     time.Now().UTC().Format(time.RFC3339),
@@ -416,15 +415,6 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		WindowMode: info.WindowMode,
 	})
 	return info, nil
-}
-
-func computeRDPSFTPAvailable(target store.SSHHost) bool {
-	// TODO(integrate): switch to target.SupportsSFTP() after merging xrdp-backend
-	return !target.DisableSFTP &&
-		target.RDPOptions != nil &&
-		target.RDPOptions.ServerType == store.RDPServerXRDP &&
-		strings.TrimSpace(target.Username) != "" &&
-		strings.TrimSpace(target.CredentialID) != ""
 }
 
 func isValidWindowMode(mode WindowMode) bool {
