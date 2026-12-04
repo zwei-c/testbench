@@ -21,9 +21,12 @@ import (
 )
 
 type httpTestEmbedBackend struct {
-	mu       sync.Mutex
-	occluded bool
-	views    map[string]rdp.EmbedViewParams
+	mu            sync.Mutex
+	mainOccluded  bool
+	panelOccluded map[string]bool
+	windowModes   map[string]rdp.WindowMode
+	focused       []string
+	views         map[string]rdp.EmbedViewParams
 }
 
 func (b *httpTestEmbedBackend) Supported() bool { return true }
@@ -33,7 +36,11 @@ func (b *httpTestEmbedBackend) OpenView(p rdp.EmbedViewParams) error {
 	if b.views == nil {
 		b.views = make(map[string]rdp.EmbedViewParams)
 	}
+	if b.windowModes == nil {
+		b.windowModes = make(map[string]rdp.WindowMode)
+	}
 	b.views[p.PanelID] = p
+	b.windowModes[p.PanelID] = rdp.WindowModeEmbedded
 	return nil
 }
 func (b *httpTestEmbedBackend) UpdateBounds(panelID string, _ rdp.EmbedBounds) error {
@@ -44,19 +51,47 @@ func (b *httpTestEmbedBackend) UpdateBounds(panelID string, _ rdp.EmbedBounds) e
 	}
 	return nil
 }
-func (b *httpTestEmbedBackend) SetOccluded(occ bool) {
+func (b *httpTestEmbedBackend) SetWindowMode(panelID string, mode rdp.WindowMode, _ string) error {
 	b.mu.Lock()
-	b.occluded = occ
+	defer b.mu.Unlock()
+	if _, ok := b.views[panelID]; !ok {
+		return store.ErrNotFound
+	}
+	b.windowModes[panelID] = mode
+	return nil
+}
+func (b *httpTestEmbedBackend) FocusView(panelID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.views[panelID]; !ok {
+		return store.ErrNotFound
+	}
+	b.focused = append(b.focused, panelID)
+	return nil
+}
+func (b *httpTestEmbedBackend) SetMainOccluded(occ bool) {
+	b.mu.Lock()
+	b.mainOccluded = occ
+	b.mu.Unlock()
+}
+func (b *httpTestEmbedBackend) SetPanelOccluded(panelID string, occ bool) {
+	b.mu.Lock()
+	if b.panelOccluded == nil {
+		b.panelOccluded = make(map[string]bool)
+	}
+	b.panelOccluded[panelID] = occ
 	b.mu.Unlock()
 }
 func (b *httpTestEmbedBackend) CloseView(panelID string) {
 	b.mu.Lock()
 	delete(b.views, panelID)
+	delete(b.windowModes, panelID)
 	b.mu.Unlock()
 }
 func (b *httpTestEmbedBackend) CloseAll() {
 	b.mu.Lock()
 	clear(b.views)
+	clear(b.windowModes)
 	b.mu.Unlock()
 }
 
@@ -204,10 +239,67 @@ func TestEmbeddedRDPEndpoints(t *testing.T) {
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	fakeBackend.mu.Lock()
-	occluded := fakeBackend.occluded
+	occluded := fakeBackend.mainOccluded
 	fakeBackend.mu.Unlock()
 	if rec.Code != http.StatusNoContent || !occluded {
 		t.Fatalf("expected 204 occlude, got code=%d occluded=%v", rec.Code, occluded)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/rdp/embed/rdp-1/occlude", bytes.NewBufferString(`{"occluded":true}`))
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	fakeBackend.mu.Lock()
+	panelOccluded := fakeBackend.panelOccluded["rdp-1"]
+	fakeBackend.mu.Unlock()
+	if rec.Code != http.StatusNoContent || !panelOccluded {
+		t.Fatalf("expected 204 panel occlude, got code=%d panelOccluded=%v", rec.Code, panelOccluded)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/rdp/embed/rdp-1/window-mode", bytes.NewBufferString(`{"window_mode":"native-popout","seq":5}`))
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 window-mode, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var modeInfo rdp.EmbedSessionInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &modeInfo); err != nil || modeInfo.WindowMode != rdp.WindowModeNativePopout {
+		t.Fatalf("unexpected window-mode response: %+v err=%v", modeInfo, err)
+	}
+
+	// Stale seq on bounds and window-mode must return 409 Conflict.
+	staleBoundsBody, _ := json.Marshal(rdp.EmbedBounds{X: 1, Y: 2, Width: 500, Height: 400, Visible: true, Seq: 4})
+	req = httptest.NewRequest(http.MethodPut, "/api/rdp/embed/rdp-1/bounds", bytes.NewReader(staleBoundsBody))
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on stale bounds seq, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/rdp/embed/rdp-1/window-mode", bytes.NewBufferString(`{"window_mode":"embedded","seq":3}`))
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on stale window-mode seq, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/rdp/embed/rdp-1/focus", nil)
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 focus, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/rdp/embed/missing/focus", nil)
+	req.Header.Set("X-Testbench-Token", "secret-token")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 focus missing panel, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/rdp/embed/sessions", nil)

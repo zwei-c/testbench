@@ -23,19 +23,26 @@ import (
 )
 
 type fakeEmbedBackend struct {
-	mu         sync.Mutex
-	opened     map[string]EmbedViewParams
-	bounds     map[string]EmbedBounds
-	occluded   []bool
-	closed     []string
-	closeAll   int
-	onOpenView func(EmbedViewParams) error
+	mu            sync.Mutex
+	opened        map[string]EmbedViewParams
+	bounds        map[string]EmbedBounds
+	windowModes   map[string]WindowMode
+	titles        map[string]string
+	focused       []string
+	mainOccluded  []bool
+	panelOccluded map[string][]bool
+	closed        []string
+	closeAll      int
+	onOpenView    func(EmbedViewParams) error
 }
 
 func newFakeEmbedBackend() *fakeEmbedBackend {
 	return &fakeEmbedBackend{
-		opened: make(map[string]EmbedViewParams),
-		bounds: make(map[string]EmbedBounds),
+		opened:        make(map[string]EmbedViewParams),
+		bounds:        make(map[string]EmbedBounds),
+		windowModes:   make(map[string]WindowMode),
+		titles:        make(map[string]string),
+		panelOccluded: make(map[string][]bool),
 	}
 }
 
@@ -53,6 +60,7 @@ func (f *fakeEmbedBackend) OpenView(params EmbedViewParams) error {
 	f.mu.Lock()
 	f.opened[params.PanelID] = params
 	f.bounds[params.PanelID] = params.Bounds
+	f.windowModes[params.PanelID] = WindowModeEmbedded
 	f.mu.Unlock()
 	return nil
 }
@@ -67,15 +75,44 @@ func (f *fakeEmbedBackend) UpdateBounds(panelID string, bounds EmbedBounds) erro
 	return nil
 }
 
-func (f *fakeEmbedBackend) SetOccluded(occluded bool) {
+func (f *fakeEmbedBackend) SetWindowMode(panelID string, mode WindowMode, title string) error {
 	f.mu.Lock()
-	f.occluded = append(f.occluded, occluded)
+	defer f.mu.Unlock()
+	if _, ok := f.opened[panelID]; !ok {
+		return store.ErrNotFound
+	}
+	f.windowModes[panelID] = mode
+	f.titles[panelID] = title
+	return nil
+}
+
+func (f *fakeEmbedBackend) FocusView(panelID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.opened[panelID]; !ok {
+		return store.ErrNotFound
+	}
+	f.focused = append(f.focused, panelID)
+	return nil
+}
+
+func (f *fakeEmbedBackend) SetMainOccluded(occluded bool) {
+	f.mu.Lock()
+	f.mainOccluded = append(f.mainOccluded, occluded)
+	f.mu.Unlock()
+}
+
+func (f *fakeEmbedBackend) SetPanelOccluded(panelID string, occluded bool) {
+	f.mu.Lock()
+	f.panelOccluded[panelID] = append(f.panelOccluded[panelID], occluded)
 	f.mu.Unlock()
 }
 
 func (f *fakeEmbedBackend) CloseView(panelID string) {
 	f.mu.Lock()
 	delete(f.opened, panelID)
+	delete(f.windowModes, panelID)
+	delete(f.titles, panelID)
 	f.closed = append(f.closed, panelID)
 	f.mu.Unlock()
 }
@@ -729,5 +766,205 @@ func TestEmbedManagerCloseHostSessionsSSEBroadcast(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for CloseAll disconnected SSE event")
+	}
+}
+
+func TestEmbedManagerWindowModesSeqAndOcclusion(t *testing.T) {
+	st, cipher, sshMgr, winHost, _ := setupEmbedTestEnv(t)
+	ctx := context.Background()
+
+	encPass, _ := cipher.Encrypt([]byte("xrdp-secret"))
+	xrdpCred, err := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "xrdp-cred",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: encPass,
+	})
+	if err != nil {
+		t.Fatalf("create xrdp cred: %v", err)
+	}
+
+	xrdpHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "ubuntu-xrdp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "ubuntu",
+		CredentialID: xrdpCred.ID,
+		RDPOptions:   &store.RDPOptions{ServerType: store.RDPServerXRDP},
+	})
+	if err != nil {
+		t.Fatalf("create xrdp host: %v", err)
+	}
+
+	xrdpDisabledHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:         "ubuntu-xrdp-nosftp",
+		Protocol:     store.ProtocolRDP,
+		Address:      "127.0.0.1",
+		Port:         3389,
+		Username:     "ubuntu",
+		CredentialID: xrdpCred.ID,
+		DisableSFTP:  true,
+		RDPOptions:   &store.RDPOptions{ServerType: store.RDPServerXRDP},
+	})
+	if err != nil {
+		t.Fatalf("create xrdp disabled sftp host: %v", err)
+	}
+
+	backend := newFakeEmbedBackend()
+	mgr := NewEmbedManagerWithBackend(st, cipher, sshMgr, slog.New(slog.DiscardHandler), backend)
+	t.Cleanup(mgr.CloseAll)
+
+	evCh, unsub := mgr.Subscribe()
+	defer unsub()
+
+	bounds := EmbedBounds{
+		X: 100, Y: 50, Width: 900, Height: 650,
+		ViewportWidth: 1400, ViewportHeight: 900, Visible: true,
+		Seq: 10, SurfaceID: "main",
+	}
+	winInfo, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "win-1", HostID: winHost.ID, Bounds: bounds})
+	if err != nil {
+		t.Fatalf("open win-1: %v", err)
+	}
+	if winInfo.WindowMode != WindowModeEmbedded || winInfo.SFTPAvailable {
+		t.Fatalf("unexpected winInfo defaults: %+v", winInfo)
+	}
+	ev := <-evCh
+	if ev.WindowMode != WindowModeEmbedded || ev.State != "connecting" {
+		t.Fatalf("expected initial embedded connecting event, got %+v", ev)
+	}
+
+	xrdpInfo, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "xrdp-1", HostID: xrdpHost.ID, Bounds: bounds})
+	if err != nil {
+		t.Fatalf("open xrdp-1: %v", err)
+	}
+	if !xrdpInfo.SFTPAvailable || xrdpInfo.WindowMode != WindowModeEmbedded {
+		t.Fatalf("expected xrdp SFTPAvailable=true and WindowModeEmbedded, got %+v", xrdpInfo)
+	}
+	<-evCh
+
+	xrdpNoSftpInfo, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "xrdp-nosftp", HostID: xrdpDisabledHost.ID, Bounds: bounds})
+	if err != nil {
+		t.Fatalf("open xrdp-nosftp: %v", err)
+	}
+	if xrdpNoSftpInfo.SFTPAvailable {
+		t.Fatalf("expected xrdp SFTPAvailable=false when DisableSFTP=true, got %+v", xrdpNoSftpInfo)
+	}
+	<-evCh
+
+	// xRDP must reject native-popout.
+	if _, err := mgr.SetWindowMode("xrdp-1", WindowModeNativePopout, 11); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for xrdp native-popout, got %v", err)
+	}
+	// Invalid window mode must be rejected.
+	if _, err := mgr.SetWindowMode("win-1", WindowMode("bogus"), 11); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bogus mode, got %v", err)
+	}
+
+	// Windows RDP: embedded -> native-popout -> embedded.
+	popInfo, err := mgr.SetWindowMode("win-1", WindowModeNativePopout, 20)
+	if err != nil {
+		t.Fatalf("SetWindowMode native-popout: %v", err)
+	}
+	if popInfo.WindowMode != WindowModeNativePopout {
+		t.Fatalf("expected native-popout mode, got %+v", popInfo)
+	}
+	backend.mu.Lock()
+	gotMode := backend.windowModes["win-1"]
+	gotTitle := backend.titles["win-1"]
+	backend.mu.Unlock()
+	if gotMode != WindowModeNativePopout || gotTitle != "win-embed-1 — RDP — Testbench" {
+		t.Fatalf("unexpected backend state mode=%q title=%q", gotMode, gotTitle)
+	}
+	ev = <-evCh
+	if ev.PanelID != "win-1" || ev.WindowMode != WindowModeNativePopout {
+		t.Fatalf("expected SSE native-popout event, got %+v", ev)
+	}
+
+	// Stale seq must be rejected on UpdateBounds and SetWindowMode without overwriting newer state.
+	if err := mgr.UpdateBounds("win-1", EmbedBounds{X: 1, Y: 1, Width: 200, Height: 200, Visible: true, Seq: 19}); !errors.Is(err, ErrStaleSeq) || !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrStaleSeq/ErrConflict on stale UpdateBounds, got %v", err)
+	}
+	backend.mu.Lock()
+	curBounds := backend.bounds["win-1"]
+	backend.mu.Unlock()
+	if curBounds.Width != 900 || curBounds.Seq != 10 {
+		t.Fatalf("stale UpdateBounds overwrote backend bounds: %+v", curBounds)
+	}
+	if _, err := mgr.SetWindowMode("win-1", WindowModeEmbedded, 15); !errors.Is(err, ErrStaleSeq) {
+		t.Fatalf("expected ErrStaleSeq on stale SetWindowMode, got %v", err)
+	}
+
+	// FocusView succeeds on active panel and returns ErrNotFound on missing panel.
+	if err := mgr.FocusView("win-1"); err != nil {
+		t.Fatalf("FocusView win-1: %v", err)
+	}
+	if err := mgr.FocusView("missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing FocusView, got %v", err)
+	}
+
+	// Native WM_CLOSE callback resets WindowMode to embedded without disconnecting or closing forwarder.
+	backend.mu.Lock()
+	winParams := backend.opened["win-1"]
+	backend.mu.Unlock()
+	winParams.OnWindowModeChange(WindowModeEmbedded)
+	ev = <-evCh
+	if ev.PanelID != "win-1" || ev.WindowMode != WindowModeEmbedded || ev.State != "connecting" {
+		t.Fatalf("expected SSE embedded mode reset without disconnect, got %+v", ev)
+	}
+	c, err := net.DialTimeout("tcp", winInfo.LocalAddr, time.Second)
+	if err != nil {
+		t.Fatalf("expected forwarder to stay alive after native WM_CLOSE: %v", err)
+	}
+	_ = c.Close()
+
+	// Pop out again, then simulate remote disconnect -> must auto-reset to embedded in SSE and close forwarder.
+	if _, err := mgr.SetWindowMode("win-1", WindowModeNativePopout, 25); err != nil {
+		t.Fatalf("re-popout win-1: %v", err)
+	}
+	<-evCh
+	winParams.OnEvent("disconnected", "remote closed", 3)
+	ev = <-evCh
+	if ev.State != "disconnected" || ev.WindowMode != WindowModeEmbedded {
+		t.Fatalf("expected disconnected event to reset native-popout -> embedded, got %+v", ev)
+	}
+	if conn, err := net.DialTimeout("tcp", winInfo.LocalAddr, 150*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatalf("expected forwarder %s to be closed after remote disconnect", winInfo.LocalAddr)
+	}
+
+	// xRDP: embedded -> web-popout -> disconnect keeps web-popout mode; SetMainOccluded and SetPanelOccluded route independently.
+	if _, err := mgr.SetWindowMode("xrdp-1", WindowModeWebPopout, 30); err != nil {
+		t.Fatalf("SetWindowMode web-popout: %v", err)
+	}
+	ev = <-evCh
+	if ev.WindowMode != WindowModeWebPopout {
+		t.Fatalf("expected web-popout SSE event, got %+v", ev)
+	}
+	mgr.SetMainOccluded(true)
+	mgr.SetPanelOccluded("xrdp-1", true)
+	mgr.SetPanelOccluded("xrdp-1", false)
+	backend.mu.Lock()
+	xrdpParams := backend.opened["xrdp-1"]
+	mainOcc := append([]bool(nil), backend.mainOccluded...)
+	panelOcc := append([]bool(nil), backend.panelOccluded["xrdp-1"]...)
+	backend.mu.Unlock()
+	if len(mainOcc) != 1 || !mainOcc[0] {
+		t.Fatalf("unexpected mainOccluded log: %v", mainOcc)
+	}
+	if len(panelOcc) != 2 || !panelOcc[0] || panelOcc[1] {
+		t.Fatalf("unexpected panelOccluded log: %v", panelOcc)
+	}
+
+	xrdpParams.OnEvent("disconnected", "xrdp closed", 2)
+	ev = <-evCh
+	if ev.State != "disconnected" || ev.WindowMode != WindowModeWebPopout {
+		t.Fatalf("expected web-popout to preserve WindowModeWebPopout on disconnect, got %+v", ev)
+	}
+
+	// CloseAll cleans up remaining sessions.
+	mgr.CloseAll()
+	if len(mgr.ListSessions()) != 0 {
+		t.Fatalf("expected 0 sessions after CloseAll, got %d", len(mgr.ListSessions()))
 	}
 }

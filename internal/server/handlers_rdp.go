@@ -14,6 +14,11 @@ type rdpEmbedOccludeRequest struct {
 	Occluded bool `json:"occluded"`
 }
 
+type rdpEmbedWindowModeRequest struct {
+	WindowMode rdp.WindowMode `json:"window_mode"`
+	Seq        uint64         `json:"seq,omitempty"`
+}
+
 func (s *Server) handleRDPEmbedOpen(w http.ResponseWriter, r *http.Request) {
 	if s.embedRdpMgr == nil {
 		writeError(w, http.StatusNotImplemented, "內嵌 RDP 功能未啟用")
@@ -63,6 +68,61 @@ func (s *Server) handleRDPEmbedBounds(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleRDPEmbedWindowMode(w http.ResponseWriter, r *http.Request) {
+	if s.embedRdpMgr == nil {
+		writeError(w, http.StatusNotImplemented, "內嵌 RDP 功能未啟用")
+		return
+	}
+	panelID := r.PathValue("panelId")
+	var req rdpEmbedWindowModeRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	info, err := s.embedRdpMgr.SetWindowMode(panelID, req.WindowMode, req.Seq)
+	if err != nil {
+		if errors.Is(err, rdp.ErrUnsupportedPlatform) {
+			writeError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleRDPEmbedFocus(w http.ResponseWriter, r *http.Request) {
+	if s.embedRdpMgr == nil {
+		writeError(w, http.StatusNotImplemented, "內嵌 RDP 功能未啟用")
+		return
+	}
+	panelID := r.PathValue("panelId")
+	if err := s.embedRdpMgr.FocusView(panelID); err != nil {
+		if errors.Is(err, rdp.ErrUnsupportedPlatform) {
+			writeError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRDPEmbedPanelOcclude(w http.ResponseWriter, r *http.Request) {
+	if s.embedRdpMgr == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	panelID := r.PathValue("panelId")
+	var req rdpEmbedOccludeRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	s.embedRdpMgr.SetPanelOccluded(panelID, req.Occluded)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleRDPEmbedOcclude(w http.ResponseWriter, r *http.Request) {
 	if s.embedRdpMgr == nil {
 		w.WriteHeader(http.StatusNoContent)
@@ -73,7 +133,7 @@ func (s *Server) handleRDPEmbedOcclude(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
-	s.embedRdpMgr.SetOccluded(req.Occluded)
+	s.embedRdpMgr.SetMainOccluded(req.Occluded)
 	w.WriteHeader(http.StatusNoContent)
 }
 

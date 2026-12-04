@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,18 @@ import (
 // ErrUnsupportedPlatform is returned when embedded RDP is requested on non-Windows OSes.
 var ErrUnsupportedPlatform = errors.New("embedded RDP is only supported on Windows desktop")
 
+// ErrStaleSeq is returned when a bounds or window-mode update arrives out of order.
+var ErrStaleSeq = fmt.Errorf("%w: stale sequence number", store.ErrConflict)
+
+// WindowMode describes where an embedded RDP view is hosted.
+type WindowMode string
+
+const (
+	WindowModeEmbedded     WindowMode = "embedded"
+	WindowModeNativePopout WindowMode = "native-popout"
+	WindowModeWebPopout    WindowMode = "web-popout"
+)
+
 // EmbedBounds describes the Dockview panel's viewport geometry in CSS pixels relative
 // to the web viewport, used to position the native Windows RDP overlay.
 type EmbedBounds struct {
@@ -28,6 +41,8 @@ type EmbedBounds struct {
 	ViewportWidth  float64 `json:"viewport_width"`
 	ViewportHeight float64 `json:"viewport_height"`
 	Visible        bool    `json:"visible"`
+	Seq            uint64  `json:"seq,omitempty"`
+	SurfaceID      string  `json:"surface_id,omitempty"`
 }
 
 // EmbedOpenRequest opens or reconnects an embedded RDP panel inside the desktop workspace.
@@ -40,40 +55,44 @@ type EmbedOpenRequest struct {
 
 // EmbedSessionInfo represents an active or closed embedded RDP Dockview panel session.
 type EmbedSessionInfo struct {
-	PanelID        string `json:"panel_id"`
-	HostID         string `json:"host_id"`
-	HostName       string `json:"host_name"`
-	TargetAddr     string `json:"target_addr"`
-	LocalAddr      string `json:"local_addr"`
-	State          string `json:"state"`
-	Error          string `json:"error,omitempty"`
-	DisconnectCode int    `json:"disconnect_code,omitempty"`
-	Tunneled       bool   `json:"tunneled"`
-	JumpCount      int    `json:"jump_count"`
-	StartedAt      string `json:"started_at"`
+	PanelID        string     `json:"panel_id"`
+	HostID         string     `json:"host_id"`
+	HostName       string     `json:"host_name"`
+	TargetAddr     string     `json:"target_addr"`
+	LocalAddr      string     `json:"local_addr"`
+	State          string     `json:"state"`
+	WindowMode     WindowMode `json:"window_mode"`
+	SFTPAvailable  bool       `json:"sftp_available"`
+	Error          string     `json:"error,omitempty"`
+	DisconnectCode int        `json:"disconnect_code,omitempty"`
+	Tunneled       bool       `json:"tunneled"`
+	JumpCount      int        `json:"jump_count"`
+	StartedAt      string     `json:"started_at"`
 }
 
 // EmbedStatusEvent is broadcast via SSE when an embedded RDP panel changes state.
 type EmbedStatusEvent struct {
-	PanelID        string `json:"panel_id"`
-	HostID         string `json:"host_id"`
-	State          string `json:"state"`
-	Error          string `json:"error,omitempty"`
-	DisconnectCode int    `json:"disconnect_code,omitempty"`
+	PanelID        string     `json:"panel_id"`
+	HostID         string     `json:"host_id"`
+	State          string     `json:"state"`
+	WindowMode     WindowMode `json:"window_mode,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	DisconnectCode int        `json:"disconnect_code,omitempty"`
 }
 
 // EmbedViewParams passes resolved host credentials, display options, and callbacks to EmbedBackend.
 type EmbedViewParams struct {
-	PanelID           string
-	ConnectHost       string
-	ConnectPort       int
-	Username          string
-	Domain            string
-	Password          string
-	PromptCredentials bool
-	Options           store.RDPOptions
-	Bounds            EmbedBounds
-	OnEvent           func(state, errMsg string, discCode int)
+	PanelID            string
+	ConnectHost        string
+	ConnectPort        int
+	Username           string
+	Domain             string
+	Password           string
+	PromptCredentials  bool
+	Options            store.RDPOptions
+	Bounds             EmbedBounds
+	OnEvent            func(state, errMsg string, discCode int)
+	OnWindowModeChange func(mode WindowMode)
 }
 
 // EmbedBackend abstracts platform-specific embedded RDP active view rendering.
@@ -81,13 +100,18 @@ type EmbedBackend interface {
 	Supported() bool
 	OpenView(params EmbedViewParams) error
 	UpdateBounds(panelID string, bounds EmbedBounds) error
-	SetOccluded(occluded bool)
+	SetWindowMode(panelID string, mode WindowMode, title string) error
+	FocusView(panelID string) error
+	SetMainOccluded(occluded bool)
+	SetPanelOccluded(panelID string, occluded bool)
 	CloseView(panelID string)
 	CloseAll()
 }
 
 type embedSession struct {
 	info       EmbedSessionInfo
+	serverType store.RDPServerType
+	lastSeq    uint64
 	forwarder  *LocalForwarder
 	jumpHandle *ssh.TargetHandle
 	closed     bool
@@ -269,15 +293,17 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 	}
 
 	info := EmbedSessionInfo{
-		PanelID:    req.PanelID,
-		HostID:     target.ID,
-		HostName:   target.Name,
-		TargetAddr: targetAddr,
-		LocalAddr:  localAddr,
-		State:      "connecting",
-		Tunneled:   forwarder != nil,
-		JumpCount:  len(jumpHops),
-		StartedAt:  time.Now().UTC().Format(time.RFC3339),
+		PanelID:       req.PanelID,
+		HostID:        target.ID,
+		HostName:      target.Name,
+		TargetAddr:    targetAddr,
+		LocalAddr:     localAddr,
+		State:         "connecting",
+		WindowMode:    WindowModeEmbedded,
+		SFTPAvailable: computeRDPSFTPAvailable(target),
+		Tunneled:      forwarder != nil,
+		JumpCount:     len(jumpHops),
+		StartedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 
 	pmu := m.panelLock(req.PanelID)
@@ -295,6 +321,11 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		return EmbedSessionInfo{}, context.Canceled
 	}
 	sess.info = info
+	sess.serverType = rdpOpts.ServerType
+	if sess.serverType == "" {
+		sess.serverType = store.RDPServerWindows
+	}
+	sess.lastSeq = req.Bounds.Seq
 	sess.forwarder = forwarder
 	sess.jumpHandle = jumpHandle
 
@@ -339,6 +370,9 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		OnEvent: func(state, errMsg string, discCode int) {
 			m.handleSessionEvent(sess, state, errMsg, discCode)
 		},
+		OnWindowModeChange: func(mode WindowMode) {
+			m.handleWindowModeChange(sess, mode)
+		},
 	})
 	if err != nil {
 		m.mu.Lock()
@@ -376,11 +410,30 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 	pmu.Unlock()
 
 	m.broadcast(EmbedStatusEvent{
-		PanelID: info.PanelID,
-		HostID:  info.HostID,
-		State:   info.State,
+		PanelID:    info.PanelID,
+		HostID:     info.HostID,
+		State:      info.State,
+		WindowMode: info.WindowMode,
 	})
 	return info, nil
+}
+
+func computeRDPSFTPAvailable(target store.SSHHost) bool {
+	// TODO(integrate): switch to target.SupportsSFTP() after merging xrdp-backend
+	return !target.DisableSFTP &&
+		target.RDPOptions != nil &&
+		target.RDPOptions.ServerType == store.RDPServerXRDP &&
+		strings.TrimSpace(target.Username) != "" &&
+		strings.TrimSpace(target.CredentialID) != ""
+}
+
+func isValidWindowMode(mode WindowMode) bool {
+	switch mode {
+	case WindowModeEmbedded, WindowModeNativePopout, WindowModeWebPopout:
+		return true
+	default:
+		return false
+	}
 }
 
 // UpdateBounds updates the native overlay window coordinates for an embedded panel.
@@ -388,19 +441,134 @@ func (m *EmbedManager) UpdateBounds(panelID string, bounds EmbedBounds) error {
 	if m.backend == nil || !m.backend.Supported() {
 		return ErrUnsupportedPlatform
 	}
+	pmu := m.panelLock(panelID)
+	pmu.Lock()
+	defer pmu.Unlock()
+
 	m.mu.Lock()
-	_, ok := m.sessions[panelID]
-	m.mu.Unlock()
-	if !ok {
+	sess, ok := m.sessions[panelID]
+	if !ok || sess.closed {
+		m.mu.Unlock()
 		return store.ErrNotFound
 	}
+	if bounds.Seq != 0 && bounds.Seq < sess.lastSeq {
+		lastSeq := sess.lastSeq
+		m.mu.Unlock()
+		return fmt.Errorf("%w: bounds seq %d < %d", ErrStaleSeq, bounds.Seq, lastSeq)
+	}
+	if bounds.Seq > sess.lastSeq {
+		sess.lastSeq = bounds.Seq
+	}
+	m.mu.Unlock()
+
 	return m.backend.UpdateBounds(panelID, bounds)
 }
 
-// SetOccluded temporarily hides/restores all native RDP overlays when web modals/menus cover them.
-func (m *EmbedManager) SetOccluded(occluded bool) {
+// SetWindowMode transitions an active RDP view between embedded, native-popout, and web-popout modes.
+func (m *EmbedManager) SetWindowMode(panelID string, mode WindowMode, seq uint64) (EmbedSessionInfo, error) {
+	if m.backend == nil || !m.backend.Supported() {
+		return EmbedSessionInfo{}, ErrUnsupportedPlatform
+	}
+	if !isValidWindowMode(mode) {
+		return EmbedSessionInfo{}, fmt.Errorf("%w: invalid window_mode %q", store.ErrInvalid, mode)
+	}
+
+	pmu := m.panelLock(panelID)
+	pmu.Lock()
+	defer pmu.Unlock()
+
+	m.mu.Lock()
+	sess, ok := m.sessions[panelID]
+	if !ok || sess.closed {
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, store.ErrNotFound
+	}
+	if mode == WindowModeNativePopout && sess.serverType == store.RDPServerXRDP {
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, fmt.Errorf("%w: native-popout is only supported for Windows RDP hosts", store.ErrInvalid)
+	}
+	if seq != 0 && seq < sess.lastSeq {
+		lastSeq := sess.lastSeq
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, fmt.Errorf("%w: window_mode seq %d < %d", ErrStaleSeq, seq, lastSeq)
+	}
+	if mode != WindowModeEmbedded && (sess.info.State == "disconnected" || sess.info.State == "error") {
+		state := sess.info.State
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, fmt.Errorf("%w: cannot change window mode while session is %s", store.ErrConflict, state)
+	}
+	hostName := sess.info.HostName
+	m.mu.Unlock()
+
+	title := ""
+	if mode == WindowModeNativePopout {
+		title = fmt.Sprintf("%s — RDP — Testbench", hostName)
+	}
+	if err := m.backend.SetWindowMode(panelID, mode, title); err != nil {
+		return EmbedSessionInfo{}, err
+	}
+
+	m.mu.Lock()
+	cur, ok := m.sessions[panelID]
+	if !ok || cur != sess || sess.closed {
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, store.ErrNotFound
+	}
+	if seq != 0 && seq < sess.lastSeq {
+		lastSeq := sess.lastSeq
+		m.mu.Unlock()
+		return EmbedSessionInfo{}, fmt.Errorf("%w: window_mode seq %d < %d", ErrStaleSeq, seq, lastSeq)
+	}
+	if seq > sess.lastSeq {
+		sess.lastSeq = seq
+	}
+	sess.info.WindowMode = mode
+	info := sess.info
+	ev := EmbedStatusEvent{
+		PanelID:        info.PanelID,
+		HostID:         info.HostID,
+		State:          info.State,
+		WindowMode:     info.WindowMode,
+		Error:          info.Error,
+		DisconnectCode: info.DisconnectCode,
+	}
+	m.mu.Unlock()
+
+	m.broadcast(ev)
+	return info, nil
+}
+
+// FocusView brings a panel's native RDP window or host window into focus.
+func (m *EmbedManager) FocusView(panelID string) error {
+	if m.backend == nil || !m.backend.Supported() {
+		return ErrUnsupportedPlatform
+	}
+	m.mu.Lock()
+	sess, ok := m.sessions[panelID]
+	closed := !ok || sess.closed
+	m.mu.Unlock()
+	if closed {
+		return store.ErrNotFound
+	}
+	return m.backend.FocusView(panelID)
+}
+
+// SetMainOccluded temporarily hides/restores embedded RDP overlays when main-window modals/menus cover them.
+func (m *EmbedManager) SetMainOccluded(occluded bool) {
 	if m.backend != nil && m.backend.Supported() {
-		m.backend.SetOccluded(occluded)
+		m.backend.SetMainOccluded(occluded)
+	}
+}
+
+// SetOccluded delegates to SetMainOccluded for backward compatibility.
+func (m *EmbedManager) SetOccluded(occluded bool) {
+	m.SetMainOccluded(occluded)
+}
+
+// SetPanelOccluded temporarily hides/restores a non-native-popout panel overlay when panel-local UI covers it.
+func (m *EmbedManager) SetPanelOccluded(panelID string, occluded bool) {
+	if m.backend != nil && m.backend.Supported() {
+		m.backend.SetPanelOccluded(panelID, occluded)
 	}
 }
 
@@ -442,9 +610,10 @@ func (m *EmbedManager) closeInternal(panelID string, broadcastDisconnect bool) e
 	}
 	if broadcastDisconnect {
 		m.broadcast(EmbedStatusEvent{
-			PanelID: panelID,
-			HostID:  hostID,
-			State:   "disconnected",
+			PanelID:    panelID,
+			HostID:     hostID,
+			State:      "disconnected",
+			WindowMode: WindowModeEmbedded,
 		})
 	}
 	return nil
@@ -501,9 +670,10 @@ func (m *EmbedManager) CloseAll() {
 			item.jh.Release()
 		}
 		m.broadcast(EmbedStatusEvent{
-			PanelID: item.panelID,
-			HostID:  item.hostID,
-			State:   "disconnected",
+			PanelID:    item.panelID,
+			HostID:     item.hostID,
+			State:      "disconnected",
+			WindowMode: WindowModeEmbedded,
 		})
 	}
 }
@@ -561,20 +731,24 @@ func (m *EmbedManager) handleSessionEvent(sess *embedSession, state, errMsg stri
 			sess.info.State = state
 			sess.info.Error = errMsg
 			sess.info.DisconnectCode = discCode
-			ev = EmbedStatusEvent{
-				PanelID:        panelID,
-				HostID:         sess.info.HostID,
-				State:          state,
-				Error:          errMsg,
-				DisconnectCode: discCode,
-			}
-			shouldPub = true
 			if state == "disconnected" || state == "error" {
+				if sess.info.WindowMode == WindowModeNativePopout {
+					sess.info.WindowMode = WindowModeEmbedded
+				}
 				fwd = sess.forwarder
 				jh = sess.jumpHandle
 				sess.forwarder = nil
 				sess.jumpHandle = nil
 			}
+			ev = EmbedStatusEvent{
+				PanelID:        panelID,
+				HostID:         sess.info.HostID,
+				State:          state,
+				WindowMode:     sess.info.WindowMode,
+				Error:          errMsg,
+				DisconnectCode: discCode,
+			}
+			shouldPub = true
 		}
 	}
 	m.mu.Unlock()
@@ -589,6 +763,37 @@ func (m *EmbedManager) handleSessionEvent(sess *embedSession, state, errMsg stri
 		m.broadcast(ev)
 	}
 	return shouldPub
+}
+
+func (m *EmbedManager) handleWindowModeChange(sess *embedSession, mode WindowMode) {
+	if sess == nil || !isValidWindowMode(mode) {
+		return
+	}
+	var (
+		ev        EmbedStatusEvent
+		shouldPub bool
+	)
+	m.mu.Lock()
+	if !sess.closed {
+		panelID := sess.info.PanelID
+		if cur, ok := m.sessions[panelID]; ok && cur == sess && sess.info.WindowMode != mode {
+			sess.info.WindowMode = mode
+			ev = EmbedStatusEvent{
+				PanelID:        panelID,
+				HostID:         sess.info.HostID,
+				State:          sess.info.State,
+				WindowMode:     mode,
+				Error:          sess.info.Error,
+				DisconnectCode: sess.info.DisconnectCode,
+			}
+			shouldPub = true
+		}
+	}
+	m.mu.Unlock()
+
+	if shouldPub {
+		m.broadcast(ev)
+	}
 }
 
 func (m *EmbedManager) broadcast(ev EmbedStatusEvent) {

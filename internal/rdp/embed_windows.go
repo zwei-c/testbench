@@ -24,18 +24,32 @@ import (
 )
 
 const (
-	wsPopup        = 0x80000000
-	wsClipChildren = 0x02000000
-	wsClipSiblings = 0x04000000
-	wsExToolWindow = 0x00000080
+	embeddedRDPHostClass = "TestbenchEmbeddedRDPHost"
+
+	wsOverlapped       = 0x00000000
+	wsPopup            = 0x80000000
+	wsCaption          = 0x00C00000
+	wsSysMenu          = 0x00080000
+	wsThickFrame       = 0x00040000
+	wsMinimizeBox      = 0x00020000
+	wsMaximizeBox      = 0x00010000
+	wsOverlappedWindow = wsOverlapped | wsCaption | wsSysMenu | wsThickFrame | wsMinimizeBox | wsMaximizeBox
+	wsClipChildren     = 0x02000000
+	wsClipSiblings     = 0x04000000
+	wsExToolWindow     = 0x00000080
+	wsExAppWindow      = 0x00040000
 
 	swHide           = 0
 	swShowNoActivate = 4
 	swShow           = 5
+	swRestore        = 9
 
-	swpNoZOrder   = 0x0004
-	swpNoActivate = 0x0010
-	swpShowWindow = 0x0040
+	swpNoSize       = 0x0001
+	swpNoMove       = 0x0002
+	swpNoZOrder     = 0x0004
+	swpNoActivate   = 0x0010
+	swpFrameChanged = 0x0020
+	swpShowWindow   = 0x0040
 
 	rdwInvalidate  = 0x0001
 	rdwErase       = 0x0004
@@ -44,12 +58,19 @@ const (
 
 	gwHwndPrev     = 3
 	gwOwner        = 4
-	gwlpHwndParent = ^uintptr(7) // -8 (GWLP_HWNDPARENT)
+	gwlStyle       = ^uintptr(15) // -16 (GWL_STYLE)
+	gwlExStyle     = ^uintptr(19) // -20 (GWL_EXSTYLE)
+	gwlpHwndParent = ^uintptr(7)  // -8 (GWLP_HWNDPARENT)
 
-	wmClose   = 0x0010
-	wmDestroy = 0x0002
-	wmApp     = 0x8000
-	wmRunTask = wmApp + 1
+	wmDestroy       = 0x0002
+	wmSize          = 0x0005
+	wmClose         = 0x0010
+	wmGetMinMaxInfo = 0x0024
+	wmDpiChanged    = 0x02E0
+	wmApp           = 0x8000
+	wmRunTask       = wmApp + 1
+
+	sizeMinimized = 1
 
 	hwndMessage = ^uintptr(2) // HWND_MESSAGE ((HWND)-3)
 
@@ -84,9 +105,14 @@ var (
 	procCreateWindowExW         = user32.NewProc("CreateWindowExW")
 	procDestroyWindow           = user32.NewProc("DestroyWindow")
 	procShowWindow              = user32.NewProc("ShowWindow")
-	procSetWindowPos            = user32.NewProc("SetWindowPos")
-	procSetWindowLongPtrW       = user32.NewProc("SetWindowLongPtrW")
-	procRedrawWindow            = user32.NewProc("RedrawWindow")
+	procSetWindowPos          = user32.NewProc("SetWindowPos")
+	procGetWindowLongPtrW     = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW     = user32.NewProc("SetWindowLongPtrW")
+	procSetWindowTextW        = user32.NewProc("SetWindowTextW")
+	procGetClassNameW         = user32.NewProc("GetClassNameW")
+	procAdjustWindowRectEx    = user32.NewProc("AdjustWindowRectEx")
+	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
+	procRedrawWindow          = user32.NewProc("RedrawWindow")
 	procGetClientRect           = user32.NewProc("GetClientRect")
 	procClientToScreen          = user32.NewProc("ClientToScreen")
 	procGetMessageW             = user32.NewProc("GetMessageW")
@@ -138,6 +164,14 @@ type winRECT struct {
 type winPOINT struct {
 	X int32
 	Y int32
+}
+
+type winMINMAXINFO struct {
+	PtReserved     winPOINT
+	PtMaxSize      winPOINT
+	PtMaxPosition  winPOINT
+	PtMinTrackSize winPOINT
+	PtMaxTrackSize winPOINT
 }
 
 type winMSG struct {
@@ -213,9 +247,10 @@ var (
 	comInPlaceFrameVtbl [15]uintptr
 	comEventSinkVtbl    [7]uintptr
 
-	staLock     sync.Mutex
-	staViews    = make(map[uintptr]*embeddedView)
-	staBackends = make(map[uintptr]*windowsEmbedBackend) // keyed by mainHwnd
+	staLock      sync.Mutex
+	staViews     = make(map[uintptr]*embeddedView)
+	staHwndViews = make(map[uintptr]*embeddedView)       // keyed by hostHwnd
+	staBackends  = make(map[uintptr]*windowsEmbedBackend) // keyed by mainHwnd
 
 	enumWinMu        sync.Mutex
 	enumWinTargetPID uint32
@@ -312,6 +347,8 @@ type embeddedView struct {
 	adviseCookie  uint32
 
 	bounds        EmbedBounds
+	windowMode    WindowMode
+	panelOccluded bool
 	state         string
 	readyToShow   bool
 	ownerAttached bool
@@ -369,7 +406,7 @@ func ensureWindowClass() (*uint16, error) {
 	initStaticCOMTables()
 	winClassOnce.Do(func() {
 		hInst, _, _ := procGetModuleHandleW.Call(0)
-		className, _ := windows.UTF16PtrFromString("TestbenchEmbeddedRDPHost")
+		className, _ := windows.UTF16PtrFromString(embeddedRDPHostClass)
 		bgBrush, _, _ := procCreateSolidBrush.Call(0x0016110E) // #0e1116 BGR
 		wc := wndClassExW{
 			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -408,9 +445,9 @@ type viewWorker struct {
 type windowsEmbedBackend struct {
 	logger *slog.Logger
 
-	hookOnce sync.Once
-	mainHwnd atomic.Uintptr
-	occluded atomic.Bool
+	hookOnce     sync.Once
+	mainHwnd     atomic.Uintptr
+	mainOccluded atomic.Bool
 
 	cachedCLSID atomic.Pointer[ole.GUID]
 
@@ -729,8 +766,32 @@ func (b *windowsEmbedBackend) UpdateBounds(panelID string, bounds EmbedBounds) e
 	return nil
 }
 
-func (b *windowsEmbedBackend) SetOccluded(occluded bool) {
-	b.occluded.Store(occluded)
+func (b *windowsEmbedBackend) SetWindowMode(panelID string, mode WindowMode, title string) error {
+	b.mu.Lock()
+	w, ok := b.workers[panelID]
+	b.mu.Unlock()
+	if !ok {
+		return store.ErrNotFound
+	}
+	return w.call(func() error {
+		return w.setWindowModeOnSTA(mode, title)
+	})
+}
+
+func (b *windowsEmbedBackend) FocusView(panelID string) error {
+	b.mu.Lock()
+	w, ok := b.workers[panelID]
+	b.mu.Unlock()
+	if !ok {
+		return store.ErrNotFound
+	}
+	return w.call(func() error {
+		return w.focusOnSTA()
+	})
+}
+
+func (b *windowsEmbedBackend) SetMainOccluded(occluded bool) {
+	b.mainOccluded.Store(occluded)
 	b.mu.Lock()
 	workers := make([]*viewWorker, 0, len(b.workers))
 	for _, w := range b.workers {
@@ -740,9 +801,31 @@ func (b *windowsEmbedBackend) SetOccluded(occluded bool) {
 
 	for _, w := range workers {
 		w.post(func() {
+			if w.view == nil || w.view.windowMode != WindowModeEmbedded {
+				return
+			}
 			w.syncPositionOnSTA(false)
 		})
 	}
+}
+
+func (b *windowsEmbedBackend) SetPanelOccluded(panelID string, occluded bool) {
+	b.mu.Lock()
+	w, ok := b.workers[panelID]
+	b.mu.Unlock()
+	if !ok {
+		return
+	}
+	w.post(func() {
+		if w.view == nil || w.view.closing || w.view.destroyed {
+			return
+		}
+		w.view.panelOccluded = occluded
+		if w.view.windowMode == WindowModeNativePopout {
+			return
+		}
+		w.syncPositionOnSTA(false)
+	})
 }
 
 func (b *windowsEmbedBackend) CloseView(panelID string) {
@@ -853,13 +936,14 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	}
 
 	v := &embeddedView{
-		backend:  b,
-		worker:   w,
-		params:   params,
-		comBlock: comBlock,
-		hostHwnd: hostHwnd,
-		bounds:   params.Bounds,
-		state:    "connecting",
+		backend:    b,
+		worker:     w,
+		params:     params,
+		comBlock:   comBlock,
+		hostHwnd:   hostHwnd,
+		bounds:     params.Bounds,
+		windowMode: WindowModeEmbedded,
+		state:      "connecting",
 	}
 	v.refCount.Store(1)
 	w.view = v
@@ -876,6 +960,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	v.ptrEventSink = uintptr(unsafe.Pointer(&heads.eventSink))
 
 	staLock.Lock()
+	staHwndViews[hostHwnd] = v
 	staViews[v.ptrClientSite] = v
 	staViews[v.ptrInPlaceSite] = v
 	staViews[v.ptrInPlaceFrame] = v
@@ -1079,9 +1164,181 @@ func configureRDPDispatch(v *embeddedView, params EmbedViewParams, deskW, deskH 
 	return nil
 }
 
+func setWindowTitleW(hwnd uintptr, title string) {
+	if hwnd == 0 {
+		return
+	}
+	ptr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	_, _, _ = procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(ptr)))
+}
+
+func (w *viewWorker) updateActiveXRectOnSTA(v *embeddedView) {
+	if v == nil || v.inPlaceObj == nil || v.hostHwnd == 0 {
+		return
+	}
+	var rc winRECT
+	_, _, _ = procGetClientRect.Call(v.hostHwnd, uintptr(unsafe.Pointer(&rc)))
+	if rc.Right <= 0 || rc.Bottom <= 0 {
+		return
+	}
+	_ = callComHR(
+		vtblSlot(v.inPlaceObj, 7),
+		uintptr(unsafe.Pointer(v.inPlaceObj)),
+		uintptr(unsafe.Pointer(&rc)),
+		uintptr(unsafe.Pointer(&rc)),
+	)
+}
+
+func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
+	v := w.view
+	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+		return store.ErrNotFound
+	}
+	if v.windowMode == mode {
+		if mode == WindowModeNativePopout && title != "" {
+			setWindowTitleW(v.hostHwnd, title)
+		}
+		return nil
+	}
+
+	switch mode {
+	case WindowModeNativePopout:
+		var clientRC winRECT
+		_, _, _ = procGetClientRect.Call(v.hostHwnd, uintptr(unsafe.Pointer(&clientRC)))
+		clientW := clientRC.Right - clientRC.Left
+		clientH := clientRC.Bottom - clientRC.Top
+		var screenX, screenY int32
+		if v.bounds.Width >= 20 && v.bounds.Height >= 20 {
+			bx, by, bw, bh := w.backend.calcScreenRect(v.bounds)
+			screenX, screenY = bx, by
+			if clientW <= 0 || clientH <= 0 || !v.shown {
+				clientW, clientH = bw, bh
+			}
+		} else {
+			pt := winPOINT{X: 0, Y: 0}
+			_, _, _ = procClientToScreen.Call(v.hostHwnd, uintptr(unsafe.Pointer(&pt)))
+			screenX, screenY = pt.X, pt.Y
+		}
+		clientW = max(clientW, 640)
+		clientH = max(clientH, 480)
+
+		style := uintptr(wsOverlappedWindow | wsClipChildren | wsClipSiblings)
+		exStyle := uintptr(wsExAppWindow)
+		adj := winRECT{Left: 0, Top: 0, Right: clientW, Bottom: clientH}
+		_, _, _ = procAdjustWindowRectEx.Call(
+			uintptr(unsafe.Pointer(&adj)),
+			style,
+			0,
+			exStyle,
+		)
+		winW := adj.Right - adj.Left
+		winH := adj.Bottom - adj.Top
+		winX := screenX + adj.Left
+		winY := screenY + adj.Top
+
+		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlStyle, style)
+		curEx, _, _ := procGetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle)
+		newEx := (curEx &^ uintptr(wsExToolWindow)) | exStyle
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle, newEx)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, 0)
+		v.ownerAttached = false
+
+		if title == "" {
+			title = "RDP — Testbench"
+		}
+		setWindowTitleW(v.hostHwnd, title)
+
+		_, _, _ = procSetWindowPos.Call(
+			v.hostHwnd,
+			0,
+			uintptr(winX),
+			uintptr(winY),
+			uintptr(winW),
+			uintptr(winH),
+			uintptr(swpFrameChanged|swpShowWindow),
+		)
+		_, _, _ = procShowWindow.Call(v.hostHwnd, swShow)
+		_, _, _ = procSetForegroundWindow.Call(v.hostHwnd)
+		v.windowMode = WindowModeNativePopout
+		v.shown = true
+
+		w.updateActiveXRectOnSTA(v)
+		if v.state == "active" && v.params.Options.ServerType != store.RDPServerXRDP {
+			w.scheduleDisplayResizeOnSTA(v, clientW, clientH)
+		}
+		return nil
+
+	case WindowModeEmbedded:
+		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
+		style := uintptr(wsPopup | wsClipChildren | wsClipSiblings)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlStyle, style)
+		curEx, _, _ := procGetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle)
+		newEx := (curEx &^ uintptr(wsExAppWindow)) | uintptr(wsExToolWindow)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle, newEx)
+
+		mainHwnd := w.backend.mainHwnd.Load()
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, mainHwnd)
+		v.ownerAttached = mainHwnd != 0
+		setWindowTitleW(v.hostHwnd, "")
+
+		_, _, _ = procSetWindowPos.Call(
+			v.hostHwnd,
+			0,
+			0, 0, 0, 0,
+			uintptr(swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged),
+		)
+		v.windowMode = WindowModeEmbedded
+		v.shown = false
+		w.syncPositionOnSTA(true)
+		return nil
+
+	case WindowModeWebPopout:
+		v.windowMode = WindowModeWebPopout
+		w.syncPositionOnSTA(false)
+		return nil
+
+	default:
+		return fmt.Errorf("%w: invalid window_mode %q", store.ErrInvalid, mode)
+	}
+}
+
+func (w *viewWorker) focusOnSTA() error {
+	v := w.view
+	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+		return store.ErrNotFound
+	}
+	if v.windowMode == WindowModeNativePopout {
+		iconic, _, _ := procIsIconic.Call(v.hostHwnd)
+		if iconic != 0 {
+			_, _, _ = procShowWindow.Call(v.hostHwnd, swRestore)
+		} else if !v.shown {
+			_, _, _ = procShowWindow.Call(v.hostHwnd, swShow)
+			v.shown = true
+		}
+		_, _, _ = procSetForegroundWindow.Call(v.hostHwnd)
+		return nil
+	}
+	mainHwnd := w.backend.mainHwnd.Load()
+	if mainHwnd != 0 {
+		iconic, _, _ := procIsIconic.Call(mainHwnd)
+		if iconic != 0 {
+			_, _, _ = procShowWindow.Call(mainHwnd, swRestore)
+		}
+		_, _, _ = procSetForegroundWindow.Call(mainHwnd)
+	}
+	return nil
+}
+
 func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 	v := w.view
 	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+		return
+	}
+	if v.windowMode == WindowModeNativePopout {
 		return
 	}
 	b := w.backend
@@ -1092,7 +1349,12 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 		minimized = r != 0
 	}
 
-	visible := v.readyToShow && v.bounds.Visible && !b.occluded.Load() && !minimized && v.bounds.Width >= 20 && v.bounds.Height >= 20
+	occluded := v.panelOccluded
+	if v.windowMode == WindowModeEmbedded {
+		occluded = occluded || b.mainOccluded.Load()
+	}
+
+	visible := v.readyToShow && v.bounds.Visible && !occluded && !minimized && v.bounds.Width >= 20 && v.bounds.Height >= 20
 	if !visible {
 		v.shown = false
 		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
@@ -1334,6 +1596,9 @@ func (w *viewWorker) finishCloseOnSTA() {
 		v.unk = nil
 	}
 	if v.hostHwnd != 0 {
+		staLock.Lock()
+		delete(staHwndViews, v.hostHwnd)
+		staLock.Unlock()
 		_, _, _ = procDestroyWindow.Call(v.hostHwnd)
 		v.hostHwnd = 0
 	}
@@ -1445,6 +1710,11 @@ func enumMainWindowProc(hwnd uintptr, _ uintptr) (ret uintptr) {
 	if owner != 0 {
 		return 1
 	}
+	clsBuf := make([]uint16, 128)
+	cn, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
+	if cn > 0 && windows.UTF16ToString(clsBuf[:cn]) == embeddedRDPHostClass {
+		return 1
+	}
 	buf := make([]uint16, 128)
 	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	title := windows.UTF16ToString(buf[:n])
@@ -1480,6 +1750,16 @@ func lookupView(this uintptr) *embeddedView {
 	return v
 }
 
+func lookupViewByHwnd(hwnd uintptr) *embeddedView {
+	if hwnd == 0 {
+		return nil
+	}
+	staLock.Lock()
+	v := staHwndViews[hwnd]
+	staLock.Unlock()
+	return v
+}
+
 func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1487,8 +1767,60 @@ func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 			logWin32CallbackPanic("hostWndProc", r)
 		}
 	}()
-	if msg == wmClose || msg == wmDestroy {
+	v := lookupViewByHwnd(hwnd)
+	switch msg {
+	case wmClose:
+		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout {
+			if v.worker != nil {
+				_ = v.worker.setWindowModeOnSTA(WindowModeEmbedded, "")
+			}
+			if v.params.OnWindowModeChange != nil {
+				go v.params.OnWindowModeChange(WindowModeEmbedded)
+			}
+		}
 		return 0
+	case wmDestroy:
+		return 0
+	case wmSize:
+		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout {
+			if wParam != sizeMinimized {
+				width := int32(lParam & 0xFFFF)
+				height := int32((lParam >> 16) & 0xFFFF)
+				if width > 0 && height > 0 && v.worker != nil {
+					v.worker.updateActiveXRectOnSTA(v)
+					if v.state == "active" && v.params.Options.ServerType != store.RDPServerXRDP {
+						v.worker.scheduleDisplayResizeOnSTA(v, width, height)
+					}
+				}
+			}
+		}
+		return 0
+	case wmGetMinMaxInfo:
+		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout && lParam != 0 {
+			mmi := *(**winMINMAXINFO)(unsafe.Pointer(&lParam))
+			mmi.PtMinTrackSize.X = 640
+			mmi.PtMinTrackSize.Y = 480
+			return 0
+		}
+	case wmDpiChanged:
+		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout && lParam != 0 {
+			suggested := *(**winRECT)(unsafe.Pointer(&lParam))
+			w := suggested.Right - suggested.Left
+			h := suggested.Bottom - suggested.Top
+			_, _, _ = procSetWindowPos.Call(
+				hwnd,
+				0,
+				uintptr(suggested.Left),
+				uintptr(suggested.Top),
+				uintptr(w),
+				uintptr(h),
+				uintptr(swpNoZOrder|swpNoActivate),
+			)
+			if v.worker != nil {
+				v.worker.updateActiveXRectOnSTA(v)
+			}
+			return 0
+		}
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 	return r
@@ -1516,6 +1848,9 @@ func mainWinEventHookProc(hook uintptr, event uint32, hwnd uintptr, idObject, id
 		b.mu.Unlock()
 		for _, w := range workers {
 			w.post(func() {
+				if w.view == nil || w.view.windowMode == WindowModeNativePopout {
+					return
+				}
 				w.syncPositionOnSTA(false)
 			})
 		}
@@ -1849,6 +2184,7 @@ func sinkInvoke(
 		}
 		errMsg := describeRDPDisconnect(v.disp, code)
 		v.state = "disconnected"
+		v.windowMode = WindowModeEmbedded
 		onEv := v.params.OnEvent
 		b := v.backend
 		w := v.worker
@@ -1875,6 +2211,7 @@ func sinkInvoke(
 			code = variantToInt(*pDispParams.Rgvarg)
 		}
 		v.state = "error"
+		v.windowMode = WindowModeEmbedded
 		errMsg := fmt.Sprintf("RDP 發生嚴重錯誤 (code %d)", code)
 		onEv := v.params.OnEvent
 		b := v.backend
