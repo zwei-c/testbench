@@ -339,6 +339,7 @@ type embeddedView struct {
 
 	refCount      atomic.Int32
 	hostHwnd      uintptr
+	popoutHwnd    uintptr
 	unk           *ole.IUnknown
 	disp          *ole.IDispatch
 	oleObj        *ole.IUnknown
@@ -346,8 +347,12 @@ type embeddedView struct {
 	connPoint     *ole.IConnectionPoint
 	adviseCookie  uint32
 
-	bounds        EmbedBounds
-	windowMode    WindowMode
+	bounds         EmbedBounds
+	embeddedBounds EmbedBounds
+	lastDeskW      int32
+	lastDeskH      int32
+	connectedAt    time.Time
+	windowMode     WindowMode
 	panelOccluded bool
 	state         string
 	readyToShow   bool
@@ -761,6 +766,9 @@ func (b *windowsEmbedBackend) UpdateBounds(panelID string, bounds EmbedBounds) e
 			return
 		}
 		w.view.bounds = bounds
+		if w.view.windowMode == WindowModeEmbedded {
+			w.view.embeddedBounds = bounds
+		}
 		w.syncPositionOnSTA(true)
 	})
 	return nil
@@ -774,7 +782,34 @@ func (b *windowsEmbedBackend) SetWindowMode(panelID string, mode WindowMode, tit
 		return store.ErrNotFound
 	}
 	return w.call(func() error {
-		return w.setWindowModeOnSTA(mode, title)
+		return w.setWindowModeWithHWNDOnSTA(mode, title, 0)
+	})
+}
+
+func (b *windowsEmbedBackend) SetWindowModeWithHWND(panelID string, mode WindowMode, targetHWND uintptr) error {
+	b.mu.Lock()
+	w, ok := b.workers[panelID]
+	b.mu.Unlock()
+	if !ok {
+		return store.ErrNotFound
+	}
+	return w.call(func() error {
+		return w.setWindowModeWithHWNDOnSTA(mode, "", targetHWND)
+	})
+}
+
+func (b *windowsEmbedBackend) NotifyPopoutMoved(panelID string) {
+	b.mu.Lock()
+	w, ok := b.workers[panelID]
+	b.mu.Unlock()
+	if !ok {
+		return
+	}
+	w.post(func() {
+		if w.view == nil || w.view.closing || w.view.destroyed || w.view.windowMode != WindowModeWebPopout {
+			return
+		}
+		w.syncPositionOnSTA(false)
 	})
 }
 
@@ -940,9 +975,10 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		worker:     w,
 		params:     params,
 		comBlock:   comBlock,
-		hostHwnd:   hostHwnd,
-		bounds:     params.Bounds,
-		windowMode: WindowModeEmbedded,
+		hostHwnd:       hostHwnd,
+		bounds:         params.Bounds,
+		embeddedBounds: params.Bounds,
+		windowMode:     WindowModeEmbedded,
 		state:      "connecting",
 	}
 	v.refCount.Store(1)
@@ -1016,6 +1052,8 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	}
 
 	deskW, deskH := clampDesktopSize(width, height)
+	v.lastDeskW = deskW
+	v.lastDeskH = deskH
 	if err := configureRDPDispatch(v, params, deskW, deskH); err != nil {
 		cleanupFailure()
 		return err
@@ -1193,6 +1231,10 @@ func (w *viewWorker) updateActiveXRectOnSTA(v *embeddedView) {
 }
 
 func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
+	return w.setWindowModeWithHWNDOnSTA(mode, title, 0)
+}
+
+func (w *viewWorker) setWindowModeWithHWNDOnSTA(mode WindowMode, title string, targetHWND uintptr) error {
 	v := w.view
 	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
 		return store.ErrNotFound
@@ -1200,12 +1242,18 @@ func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
 	if v.windowMode == mode {
 		if mode == WindowModeNativePopout && title != "" {
 			setWindowTitleW(v.hostHwnd, title)
+			return nil
 		}
-		return nil
+		if mode == WindowModeWebPopout && targetHWND != 0 && v.popoutHwnd != targetHWND {
+			// Fall through to attach to the new targetHWND.
+		} else {
+			return nil
+		}
 	}
 
 	switch mode {
 	case WindowModeNativePopout:
+		v.popoutHwnd = 0
 		var clientRC winRECT
 		_, _, _ = procGetClientRect.Call(v.hostHwnd, uintptr(unsafe.Pointer(&clientRC)))
 		clientW := clientRC.Right - clientRC.Left
@@ -1273,7 +1321,10 @@ func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
 		return nil
 
 	case WindowModeEmbedded:
+		v.popoutHwnd = 0
 		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, 0)
+		v.ownerAttached = false
 		style := uintptr(wsPopup | wsClipChildren | wsClipSiblings)
 		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlStyle, style)
 		curEx, _, _ := procGetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle)
@@ -1281,8 +1332,10 @@ func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
 		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle, newEx)
 
 		mainHwnd := w.backend.mainHwnd.Load()
-		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, mainHwnd)
-		v.ownerAttached = mainHwnd != 0
+		if mainHwnd != 0 {
+			_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, mainHwnd)
+			v.ownerAttached = true
+		}
 		setWindowTitleW(v.hostHwnd, "")
 
 		_, _, _ = procSetWindowPos.Call(
@@ -1292,12 +1345,34 @@ func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
 			uintptr(swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged),
 		)
 		v.windowMode = WindowModeEmbedded
+		v.bounds = v.embeddedBounds
 		v.shown = false
 		w.syncPositionOnSTA(true)
 		return nil
 
 	case WindowModeWebPopout:
+		_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, 0)
+		v.ownerAttached = false
+		if targetHWND != 0 {
+			v.popoutHwnd = targetHWND
+			style := uintptr(wsPopup | wsClipChildren | wsClipSiblings)
+			_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlStyle, style)
+			curEx, _, _ := procGetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle)
+			newEx := (curEx &^ uintptr(wsExAppWindow)) | uintptr(wsExToolWindow)
+			_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlExStyle, newEx)
+			_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, targetHWND)
+			v.ownerAttached = true
+			_, _, _ = procSetWindowPos.Call(
+				v.hostHwnd,
+				0,
+				0, 0, 0, 0,
+				uintptr(swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged),
+			)
+		}
 		v.windowMode = WindowModeWebPopout
+		v.bounds.Visible = false
+		v.shown = false
 		w.syncPositionOnSTA(false)
 		return nil
 
@@ -1342,10 +1417,19 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 		return
 	}
 	b := w.backend
-	mainHwnd := b.mainHwnd.Load()
+	targetHwnd := b.mainHwnd.Load()
+	if v.windowMode == WindowModeWebPopout {
+		if v.popoutHwnd == 0 {
+			v.shown = false
+			_, _, _ = procShowWindow.Call(v.hostHwnd, swHide)
+			return
+		}
+		targetHwnd = v.popoutHwnd
+	}
+
 	minimized := false
-	if mainHwnd != 0 {
-		r, _, _ := procIsIconic.Call(mainHwnd)
+	if targetHwnd != 0 {
+		r, _, _ := procIsIconic.Call(targetHwnd)
 		minimized = r != 0
 	}
 
@@ -1363,8 +1447,8 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 
 	wasShown := v.shown
 	newlyAttached := false
-	if !v.ownerAttached && mainHwnd != 0 {
-		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, mainHwnd)
+	if !v.ownerAttached && targetHwnd != 0 {
+		_, _, _ = procSetWindowLongPtrW.Call(v.hostHwnd, gwlpHwndParent, targetHwnd)
 		v.ownerAttached = true
 		newlyAttached = true
 	}
@@ -1372,8 +1456,8 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 	flags := uintptr(swpNoZOrder | swpNoActivate)
 	insertAfter := uintptr(0)
 	if !wasShown || newlyAttached {
-		if mainHwnd != 0 {
-			prev, _, _ := procGetWindow.Call(mainHwnd, gwHwndPrev)
+		if targetHwnd != 0 {
+			prev, _, _ := procGetWindow.Call(targetHwnd, gwHwndPrev)
 			if prev != v.hostHwnd {
 				insertAfter = prev
 				flags = uintptr(swpNoActivate | swpShowWindow)
@@ -1383,7 +1467,7 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 		}
 	}
 
-	x, y, width, height := b.calcScreenRect(v.bounds)
+	x, y, width, height := b.calcScreenRectForHWND(targetHwnd, v.bounds)
 	_, _, _ = procSetWindowPos.Call(
 		v.hostHwnd,
 		insertAfter,
@@ -1413,7 +1497,7 @@ func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 		)
 	}
 
-	if allowDisplayResize && v.state == "active" && v.params.Options.ServerType != store.RDPServerXRDP {
+	if allowDisplayResize && v.state == "active" {
 		w.scheduleDisplayResizeOnSTA(v, width, height)
 	}
 }
@@ -1423,7 +1507,21 @@ func (w *viewWorker) scheduleDisplayResizeOnSTA(v *embeddedView, width, height i
 		v.resizeTimer.Stop()
 	}
 	deskW, deskH := clampDesktopSize(width, height)
-	v.resizeTimer = time.AfterFunc(400*time.Millisecond, func() {
+	if deskW == v.lastDeskW && deskH == v.lastDeskH {
+		return
+	}
+	delay := 400 * time.Millisecond
+	if v.params.Options.ServerType == store.RDPServerXRDP {
+		delay = 500 * time.Millisecond
+		if !v.connectedAt.IsZero() {
+			if since := time.Since(v.connectedAt); since < 2*time.Second {
+				if remaining := 2*time.Second - since; remaining > delay {
+					delay = remaining
+				}
+			}
+		}
+	}
+	v.resizeTimer = time.AfterFunc(delay, func() {
 		w.post(func() {
 			if w.view != v || v.closing || v.destroyed || v.disp == nil || v.state != "active" {
 				return
@@ -1442,6 +1540,8 @@ func (w *viewWorker) scheduleDisplayResizeOnSTA(v *embeddedView, width, height i
 			if res != nil {
 				_ = res.Clear()
 			}
+			v.lastDeskW = deskW
+			v.lastDeskH = deskH
 		})
 	})
 }
@@ -1611,17 +1711,20 @@ func (w *viewWorker) finishCloseOnSTA() {
 }
 
 func (b *windowsEmbedBackend) calcScreenRect(bounds EmbedBounds) (x, y, w, h int32) {
+	return b.calcScreenRectForHWND(b.mainHwnd.Load(), bounds)
+}
+
+func (b *windowsEmbedBackend) calcScreenRectForHWND(targetHwnd uintptr, bounds EmbedBounds) (x, y, w, h int32) {
 	w = int32(math.Round(bounds.Width))
 	h = int32(math.Round(bounds.Height))
-	mainHwnd := b.mainHwnd.Load()
-	if mainHwnd == 0 {
+	if targetHwnd == 0 {
 		return int32(math.Round(bounds.X)), int32(math.Round(bounds.Y)), max(w, 64), max(h, 64)
 	}
 
 	var client winRECT
-	_, _, _ = procGetClientRect.Call(mainHwnd, uintptr(unsafe.Pointer(&client)))
+	_, _, _ = procGetClientRect.Call(targetHwnd, uintptr(unsafe.Pointer(&client)))
 	origin := winPOINT{X: 0, Y: 0}
-	_, _, _ = procClientToScreen.Call(mainHwnd, uintptr(unsafe.Pointer(&origin)))
+	_, _, _ = procClientToScreen.Call(targetHwnd, uintptr(unsafe.Pointer(&origin)))
 
 	scaleX := 1.0
 	scaleY := 1.0
@@ -1643,6 +1746,7 @@ func clampDesktopSize(w, h int32) (int32, int32) {
 	dw := max(w, 640)
 	dw -= dw % 4
 	dh := max(h, 480)
+	dh -= dh % 2
 	return dw, dh
 }
 
@@ -2124,6 +2228,7 @@ func sinkInvoke(
 				if w.view != v || v.closing || v.destroyed {
 					return
 				}
+				v.connectedAt = time.Now()
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
 				if !isXRDP && v.state == "connected" {
@@ -2162,6 +2267,7 @@ func sinkInvoke(
 					v.activeTimer.Stop()
 					v.activeTimer = nil
 				}
+				v.connectedAt = time.Now()
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
 				if v.shown && v.hostHwnd != 0 {

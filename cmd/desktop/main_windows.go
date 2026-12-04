@@ -29,6 +29,7 @@ import (
 	"testbench/internal/app"
 	"testbench/internal/config"
 	"testbench/internal/edit"
+	"testbench/internal/popout"
 	"testbench/internal/server"
 	"testbench/web"
 )
@@ -61,6 +62,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		logger.Error("listen loopback failed", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法啟動本機連接埠：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+	apiBaseURL := "http://" + ln.Addr().String()
+
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err != nil {
+		_ = ln.Close()
+		logger.Error("embed web/dist missing", "err", err)
+		showFatalError("Testbench 啟動失敗", fmt.Sprintf("找不到內嵌前端資源：%v", err), cfg.LogFile)
+		os.Exit(1)
+	}
+
 	core, err := app.NewCore(context.Background(), app.CoreConfig{
 		DBPath:       cfg.DBPath,
 		KeyFile:      cfg.KeyFile,
@@ -74,28 +91,32 @@ func main() {
 				"http://wails.localhost",
 				"https://wails.localhost",
 				"wails://wails.localhost",
+				apiBaseURL,
 			},
 			ExtraWSOriginPatterns: []string{
 				"wails.localhost",
 				"wails.localhost:*",
 			},
+			StaticFS: distFS,
 		},
 	}, logger)
 	if err != nil {
+		_ = ln.Close()
 		logger.Error("init core failed", "err", err)
 		showFatalError("Testbench 啟動失敗", fmt.Sprintf("初始化資料庫或核心服務失敗：%v", err), cfg.LogFile)
 		os.Exit(1)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		core.Close()
-		logger.Error("listen loopback failed", "err", err)
-		showFatalError("Testbench 啟動失敗", fmt.Sprintf("無法啟動本機連接埠：%v", err), cfg.LogFile)
-		os.Exit(1)
-	}
+	popoutMgr := popout.NewManager(core.EmbedRDPMgr, popout.RuntimeInjectConfig{
+		APIBaseURL: apiBaseURL,
+		Token:      sessionToken,
+		DataDir:    cfg.DataDir,
+		IsPortable: cfg.IsPortable,
+		Version:    appVersion,
+		WebViewDir: cfg.WebViewDir,
+	}, logger)
+	core.Server.SetPopoutManager(popoutMgr)
 
-	apiBaseURL := "http://" + ln.Addr().String()
 	serverBaseCtx, cancelServerBase := context.WithCancel(context.Background())
 	defer cancelServerBase()
 	httpServer := &http.Server{
@@ -112,16 +133,6 @@ func main() {
 			logger.Error("desktop loopback server error", "err", serveErr)
 		}
 	}()
-
-	distFS, err := fs.Sub(web.DistFS, "dist")
-	if err != nil {
-		cancelServerBase()
-		_ = httpServer.Close()
-		core.Close()
-		logger.Error("embed web/dist missing", "err", err)
-		showFatalError("Testbench 啟動失敗", fmt.Sprintf("找不到內嵌前端資源：%v", err), cfg.LogFile)
-		os.Exit(1)
-	}
 
 	desktopApp := newDesktopApp(core, cfg, apiBaseURL, sessionToken, appVersion)
 
@@ -182,6 +193,7 @@ func main() {
 		},
 		OnShutdown: func(_ context.Context) {
 			logger.Info("shutting down testbench desktop")
+			popoutMgr.CloseAll()
 			cancelServerBase()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,8 @@ type EmbedBackend interface {
 	OpenView(params EmbedViewParams) error
 	UpdateBounds(panelID string, bounds EmbedBounds) error
 	SetWindowMode(panelID string, mode WindowMode, title string) error
+	SetWindowModeWithHWND(panelID string, mode WindowMode, targetHWND uintptr) error
+	NotifyPopoutMoved(panelID string)
 	FocusView(panelID string) error
 	SetMainOccluded(occluded bool)
 	SetPanelOccluded(panelID string, occluded bool)
@@ -441,6 +444,14 @@ func (m *EmbedManager) UpdateBounds(panelID string, bounds EmbedBounds) error {
 		m.mu.Unlock()
 		return store.ErrNotFound
 	}
+	if sess.info.WindowMode == WindowModeWebPopout && !strings.HasPrefix(bounds.SurfaceID, "popout-") {
+		m.mu.Unlock()
+		return nil
+	}
+	if sess.info.WindowMode == WindowModeEmbedded && strings.HasPrefix(bounds.SurfaceID, "popout-") {
+		m.mu.Unlock()
+		return nil
+	}
 	if bounds.Seq != 0 && bounds.Seq < sess.lastSeq {
 		lastSeq := sess.lastSeq
 		m.mu.Unlock()
@@ -512,6 +523,9 @@ func (m *EmbedManager) SetWindowMode(panelID string, mode WindowMode, seq uint64
 	if seq > sess.lastSeq {
 		sess.lastSeq = seq
 	}
+	if sess.info.WindowMode != mode && (mode == WindowModeWebPopout || sess.info.WindowMode == WindowModeWebPopout) {
+		sess.lastSeq = 0
+	}
 	sess.info.WindowMode = mode
 	info := sess.info
 	ev := EmbedStatusEvent{
@@ -526,6 +540,76 @@ func (m *EmbedManager) SetWindowMode(panelID string, mode WindowMode, seq uint64
 
 	m.broadcast(ev)
 	return info, nil
+}
+
+// SetWindowModeWithHWND transitions an active RDP view to mode, optionally attaching to an explicit targetHWND for web-popout.
+func (m *EmbedManager) SetWindowModeWithHWND(panelID string, mode WindowMode, targetHWND uintptr) error {
+	if m.backend == nil || !m.backend.Supported() {
+		return ErrUnsupportedPlatform
+	}
+	if !isValidWindowMode(mode) {
+		return fmt.Errorf("%w: invalid window_mode %q", store.ErrInvalid, mode)
+	}
+
+	pmu := m.panelLock(panelID)
+	pmu.Lock()
+	defer pmu.Unlock()
+
+	m.mu.Lock()
+	sess, ok := m.sessions[panelID]
+	if !ok || sess.closed {
+		m.mu.Unlock()
+		return store.ErrNotFound
+	}
+	if mode == WindowModeWebPopout && sess.serverType != store.RDPServerXRDP {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: web-popout is only supported for xrdp hosts", store.ErrInvalid)
+	}
+	if mode == WindowModeNativePopout && sess.serverType == store.RDPServerXRDP {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: native-popout is only supported for Windows RDP hosts", store.ErrInvalid)
+	}
+	if mode != WindowModeEmbedded && (sess.info.State == "disconnected" || sess.info.State == "error") {
+		state := sess.info.State
+		m.mu.Unlock()
+		return fmt.Errorf("%w: cannot change window mode while session is %s", store.ErrConflict, state)
+	}
+	m.mu.Unlock()
+
+	if err := m.backend.SetWindowModeWithHWND(panelID, mode, targetHWND); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	cur, ok := m.sessions[panelID]
+	if !ok || cur != sess || sess.closed {
+		m.mu.Unlock()
+		return store.ErrNotFound
+	}
+	if sess.info.WindowMode != mode && (mode == WindowModeWebPopout || sess.info.WindowMode == WindowModeWebPopout) {
+		sess.lastSeq = 0
+	}
+	sess.info.WindowMode = mode
+	info := sess.info
+	ev := EmbedStatusEvent{
+		PanelID:        info.PanelID,
+		HostID:         info.HostID,
+		State:          info.State,
+		WindowMode:     info.WindowMode,
+		Error:          info.Error,
+		DisconnectCode: info.DisconnectCode,
+	}
+	m.mu.Unlock()
+
+	m.broadcast(ev)
+	return nil
+}
+
+// NotifyPopoutMoved notifies the backend that a web-popout host window moved or resized.
+func (m *EmbedManager) NotifyPopoutMoved(panelID string) {
+	if m.backend != nil && m.backend.Supported() {
+		m.backend.NotifyPopoutMoved(panelID)
+	}
 }
 
 // FocusView brings a panel's native RDP window or host window into focus.

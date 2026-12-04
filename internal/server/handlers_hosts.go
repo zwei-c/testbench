@@ -56,6 +56,9 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if s.popoutMgr != nil {
+		s.popoutMgr.CloseHost(id)
+	}
 	if s.embedRdpMgr != nil {
 		s.embedRdpMgr.CloseHostSessions(id)
 	}

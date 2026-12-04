@@ -315,6 +315,9 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if in.Mode == store.BackupModeReplace || in.Conflict == store.BackupConflictOverwrite {
+		if s.popoutMgr != nil {
+			s.popoutMgr.CloseAll()
+		}
 		if s.embedRdpMgr != nil {
 			s.embedRdpMgr.CloseAll()
 		}

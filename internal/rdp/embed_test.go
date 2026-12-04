@@ -27,6 +27,8 @@ type fakeEmbedBackend struct {
 	opened        map[string]EmbedViewParams
 	bounds        map[string]EmbedBounds
 	windowModes   map[string]WindowMode
+	windowHWNDs   map[string]uintptr
+	popoutMoves   []string
 	titles        map[string]string
 	focused       []string
 	mainOccluded  []bool
@@ -41,6 +43,7 @@ func newFakeEmbedBackend() *fakeEmbedBackend {
 		opened:        make(map[string]EmbedViewParams),
 		bounds:        make(map[string]EmbedBounds),
 		windowModes:   make(map[string]WindowMode),
+		windowHWNDs:   make(map[string]uintptr),
 		titles:        make(map[string]string),
 		panelOccluded: make(map[string][]bool),
 	}
@@ -84,6 +87,23 @@ func (f *fakeEmbedBackend) SetWindowMode(panelID string, mode WindowMode, title 
 	f.windowModes[panelID] = mode
 	f.titles[panelID] = title
 	return nil
+}
+
+func (f *fakeEmbedBackend) SetWindowModeWithHWND(panelID string, mode WindowMode, targetHWND uintptr) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.opened[panelID]; !ok {
+		return store.ErrNotFound
+	}
+	f.windowModes[panelID] = mode
+	f.windowHWNDs[panelID] = targetHWND
+	return nil
+}
+
+func (f *fakeEmbedBackend) NotifyPopoutMoved(panelID string) {
+	f.mu.Lock()
+	f.popoutMoves = append(f.popoutMoves, panelID)
+	f.mu.Unlock()
 }
 
 func (f *fakeEmbedBackend) FocusView(panelID string) error {
@@ -992,5 +1012,228 @@ func TestEmbedManagerWindowModesSeqAndOcclusion(t *testing.T) {
 	mgr.CloseAll()
 	if len(mgr.ListSessions()) != 0 {
 		t.Fatalf("expected 0 sessions after CloseAll, got %d", len(mgr.ListSessions()))
+	}
+}
+
+func TestEmbedManagerSetWindowModeWithHWND(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+
+	cipher, err := crypto.NewCipher(bytes.Repeat([]byte{0x53}, 32))
+	if err != nil {
+		t.Fatalf("init cipher: %v", err)
+	}
+	st, err := store.Open(ctx, filepath.Join(tmpRoot, "testbench.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sshMgr := ssh.NewConnectionManager(st, cipher, slog.New(slog.DiscardHandler))
+	t.Cleanup(sshMgr.CloseAll)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	echoAddr := "127.0.0.1"
+	echoPort := ln.Addr().(*net.TCPAddr).Port
+	winHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "win-hwnd",
+		Protocol:   store.ProtocolRDP,
+		Address:    echoAddr,
+		Port:       echoPort,
+		Username:   "Admin",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerWindows},
+	})
+	if err != nil {
+		t.Fatalf("create win host: %v", err)
+	}
+	xrdpHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-hwnd",
+		Protocol:   store.ProtocolRDP,
+		Address:    echoAddr,
+		Port:       echoPort,
+		Username:   "ubuntu",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerXRDP},
+	})
+	if err != nil {
+		t.Fatalf("create xrdp host: %v", err)
+	}
+
+	backend := newFakeEmbedBackend()
+	mgr := NewEmbedManagerWithBackend(st, cipher, sshMgr, slog.New(slog.DiscardHandler), backend)
+	t.Cleanup(mgr.CloseAll)
+
+	evCh, unsub := mgr.Subscribe()
+	defer unsub()
+
+	bounds := EmbedBounds{X: 0, Y: 0, Width: 800, Height: 600, ViewportWidth: 1200, ViewportHeight: 800, Visible: true}
+	if _, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "win-1", HostID: winHost.ID, PromptCredentials: true, Bounds: bounds}); err != nil {
+		t.Fatalf("open win-1: %v", err)
+	}
+	<-evCh
+	if _, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "xrdp-1", HostID: xrdpHost.ID, PromptCredentials: true, Bounds: bounds}); err != nil {
+		t.Fatalf("open xrdp-1: %v", err)
+	}
+	<-evCh
+
+	// Windows RDP rejects web-popout.
+	if err := mgr.SetWindowModeWithHWND("win-1", WindowModeWebPopout, 0x1234); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for win-1 web-popout, got %v", err)
+	}
+	// xRDP rejects native-popout.
+	if err := mgr.SetWindowModeWithHWND("xrdp-1", WindowModeNativePopout, 0); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for xrdp-1 native-popout, got %v", err)
+	}
+	// xRDP accepts web-popout with targetHWND and broadcasts SSE.
+	if err := mgr.SetWindowModeWithHWND("xrdp-1", WindowModeWebPopout, 0xBEEF); err != nil {
+		t.Fatalf("SetWindowModeWithHWND xrdp-1 web-popout: %v", err)
+	}
+	ev := <-evCh
+	if ev.PanelID != "xrdp-1" || ev.WindowMode != WindowModeWebPopout {
+		t.Fatalf("expected web-popout SSE event, got %+v", ev)
+	}
+	backend.mu.Lock()
+	gotHWND := backend.windowHWNDs["xrdp-1"]
+	backend.mu.Unlock()
+	if gotHWND != 0xBEEF {
+		t.Fatalf("expected backend hwnd 0xBEEF, got %#x", gotHWND)
+	}
+
+	mgr.NotifyPopoutMoved("xrdp-1")
+	backend.mu.Lock()
+	moves := append([]string(nil), backend.popoutMoves...)
+	backend.mu.Unlock()
+	if len(moves) != 1 || moves[0] != "xrdp-1" {
+		t.Fatalf("expected NotifyPopoutMoved for xrdp-1, got %v", moves)
+	}
+
+	// Switch back to embedded clears hwnd.
+	if err := mgr.SetWindowModeWithHWND("xrdp-1", WindowModeEmbedded, 0); err != nil {
+		t.Fatalf("SetWindowModeWithHWND xrdp-1 embedded: %v", err)
+	}
+	ev = <-evCh
+	if ev.PanelID != "xrdp-1" || ev.WindowMode != WindowModeEmbedded {
+		t.Fatalf("expected embedded SSE event, got %+v", ev)
+	}
+}
+
+func TestEmbedManagerWebPopoutSeqAndSurfaceIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+
+	cipher, err := crypto.NewCipher(bytes.Repeat([]byte{0x54}, 32))
+	if err != nil {
+		t.Fatalf("init cipher: %v", err)
+	}
+	st, err := store.Open(ctx, filepath.Join(tmpRoot, "testbench.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sshMgr := ssh.NewConnectionManager(st, cipher, slog.New(slog.DiscardHandler))
+	t.Cleanup(sshMgr.CloseAll)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	echoAddr := "127.0.0.1"
+	echoPort := ln.Addr().(*net.TCPAddr).Port
+	xrdpHost, err := st.CreateHost(ctx, store.HostInput{
+		Name:       "xrdp-seq",
+		Protocol:   store.ProtocolRDP,
+		Address:    echoAddr,
+		Port:       echoPort,
+		Username:   "ubuntu",
+		RDPOptions: &store.RDPOptions{ServerType: store.RDPServerXRDP},
+	})
+	if err != nil {
+		t.Fatalf("create xrdp host: %v", err)
+	}
+
+	backend := newFakeEmbedBackend()
+	mgr := NewEmbedManagerWithBackend(st, cipher, sshMgr, slog.New(slog.DiscardHandler), backend)
+	t.Cleanup(mgr.CloseAll)
+
+	mainBounds := EmbedBounds{
+		X: 10, Y: 20, Width: 800, Height: 600,
+		ViewportWidth: 1200, ViewportHeight: 800,
+		Visible: true, Seq: 50, SurfaceID: "main-1",
+	}
+	if _, err := mgr.Open(ctx, EmbedOpenRequest{PanelID: "xrdp-seq-1", HostID: xrdpHost.ID, PromptCredentials: true, Bounds: mainBounds}); err != nil {
+		t.Fatalf("open xrdp-seq-1: %v", err)
+	}
+
+	// Switch to web-popout: resets lastSeq to 0 so PopoutApp can start seq from 1.
+	if err := mgr.SetWindowModeWithHWND("xrdp-seq-1", WindowModeWebPopout, 0xCAFE); err != nil {
+		t.Fatalf("SetWindowModeWithHWND web-popout: %v", err)
+	}
+
+	// Stale/delayed main-window bounds (even with higher seq) must be ignored in web-popout mode.
+	staleMain := EmbedBounds{
+		X: 99, Y: 99, Width: 500, Height: 400,
+		ViewportWidth: 1200, ViewportHeight: 800,
+		Visible: true, Seq: 51, SurfaceID: "main-1",
+	}
+	if err := mgr.UpdateBounds("xrdp-seq-1", staleMain); err != nil {
+		t.Fatalf("expected nil when ignoring main-window bounds in web-popout, got %v", err)
+	}
+	backend.mu.Lock()
+	gotBounds := backend.bounds["xrdp-seq-1"]
+	backend.mu.Unlock()
+	if gotBounds.SurfaceID != "main-1" || gotBounds.Seq != 50 {
+		t.Fatalf("expected backend bounds untouched by ignored main update, got %+v", gotBounds)
+	}
+
+	// Popout bounds starting at seq=1 must be accepted (proving lastSeq was reset and not polluted by seq=51).
+	popoutBounds := EmbedBounds{
+		X: 0, Y: 36, Width: 1160, Height: 704,
+		ViewportWidth: 1160, ViewportHeight: 740,
+		Visible: true, Seq: 1, SurfaceID: "popout-xrdp-seq-1",
+	}
+	if err := mgr.UpdateBounds("xrdp-seq-1", popoutBounds); err != nil {
+		t.Fatalf("expected popout UpdateBounds seq=1 to succeed, got %v", err)
+	}
+	backend.mu.Lock()
+	gotBounds = backend.bounds["xrdp-seq-1"]
+	backend.mu.Unlock()
+	if gotBounds.SurfaceID != "popout-xrdp-seq-1" || gotBounds.Seq != 1 {
+		t.Fatalf("expected popout bounds applied, got %+v", gotBounds)
+	}
+
+	// Switch back to embedded: resets lastSeq to 0.
+	if err := mgr.SetWindowModeWithHWND("xrdp-seq-1", WindowModeEmbedded, 0); err != nil {
+		t.Fatalf("SetWindowModeWithHWND embedded: %v", err)
+	}
+
+	// Delayed popout bounds (even with higher seq) must be ignored in embedded mode.
+	stalePopout := EmbedBounds{
+		X: 0, Y: 36, Width: 1160, Height: 704,
+		ViewportWidth: 1160, ViewportHeight: 740,
+		Visible: true, Seq: 99, SurfaceID: "popout-xrdp-seq-1",
+	}
+	if err := mgr.UpdateBounds("xrdp-seq-1", stalePopout); err != nil {
+		t.Fatalf("expected nil when ignoring popout bounds in embedded, got %v", err)
+	}
+
+	// Main-window bounds starting at seq=1 must be accepted after switching back to embedded.
+	mainResume := EmbedBounds{
+		X: 20, Y: 30, Width: 820, Height: 620,
+		ViewportWidth: 1200, ViewportHeight: 800,
+		Visible: true, Seq: 1, SurfaceID: "main-1",
+	}
+	if err := mgr.UpdateBounds("xrdp-seq-1", mainResume); err != nil {
+		t.Fatalf("expected main UpdateBounds seq=1 to succeed after returning to embedded, got %v", err)
+	}
+	backend.mu.Lock()
+	gotBounds = backend.bounds["xrdp-seq-1"]
+	backend.mu.Unlock()
+	if gotBounds.SurfaceID != "main-1" || gotBounds.Seq != 1 || gotBounds.Width != 820 {
+		t.Fatalf("expected resumed main bounds applied, got %+v", gotBounds)
 	}
 }

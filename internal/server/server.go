@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 
 	"testbench/internal/edit"
+	"testbench/internal/popout"
 	"testbench/internal/rdp"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
@@ -31,6 +34,10 @@ type Options struct {
 	VNCManager *vnc.Manager
 	// EditManager optionally wires Windows external editor sync endpoints.
 	EditManager *edit.Manager
+	// PopoutManager optionally wires native popout window endpoints.
+	PopoutManager *popout.Manager
+	// StaticFS optionally serves embedded SPA static files for non-API/WS routes.
+	StaticFS fs.FS
 }
 
 // Server exposes the REST API, WebSocket terminal endpoints, and embedded SPA.
@@ -43,6 +50,7 @@ type Server struct {
 	embedRdpMgr *rdp.EmbedManager
 	vncMgr      *vnc.Manager
 	editMgr     *edit.Manager
+	popoutMgr   *popout.Manager
 	logger      *slog.Logger
 	opts        Options
 	mux         *http.ServeMux
@@ -88,12 +96,17 @@ func NewWithOptions(
 		embedRdpMgr: opts.EmbedRDPManager,
 		vncMgr:      opts.VNCManager,
 		editMgr:     opts.EditManager,
+		popoutMgr:   opts.PopoutManager,
 		logger:      logger,
 		opts:        opts,
 		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) SetPopoutManager(mgr *popout.Manager) {
+	s.popoutMgr = mgr
 }
 
 func (s *Server) Handler() http.Handler {
@@ -161,7 +174,7 @@ func allowsQueryToken(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" {
+	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" || p == "/api/popout/events" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/ws/sessions/"); ok {
@@ -237,10 +250,41 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth-challenges/stream", s.handleStreamAuthChallenges)
 	s.mux.HandleFunc("POST /api/auth-challenges/{id}", s.handleRespondAuthChallenge)
 
+	s.mux.HandleFunc("POST /api/popout/open", s.handlePopoutOpen)
+	s.mux.HandleFunc("POST /api/popout/{panelId}/focus", s.handlePopoutFocus)
+	s.mux.HandleFunc("DELETE /api/popout/{panelId}", s.handlePopoutClose)
+	s.mux.HandleFunc("GET /api/popout/events", s.handlePopoutEvents)
+
 	s.mux.HandleFunc("POST /api/backup/export", s.handleBackupExport)
 	s.mux.HandleFunc("POST /api/backup/import", s.handleBackupImport)
 
+	var staticHandler http.Handler
+	if s.opts.StaticFS != nil {
+		staticHandler = http.FileServer(http.FS(s.opts.StaticFS))
+	}
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if staticHandler != nil &&
+			(r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!strings.HasPrefix(p, "/api/") &&
+			!strings.HasPrefix(p, "/ws/") {
+			clean := strings.TrimPrefix(path.Clean("/"+p), "/")
+			if clean == "" {
+				clean = "index.html"
+			}
+			if _, err := fs.Stat(s.opts.StaticFS, clean); err == nil {
+				staticHandler.ServeHTTP(w, r)
+				return
+			}
+			if path.Ext(clean) == "" {
+				r2 := r.Clone(r.Context())
+				u := *r.URL
+				u.Path = "/"
+				r2.URL = &u
+				staticHandler.ServeHTTP(w, r2)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "endpoint not found")
 	})
 }

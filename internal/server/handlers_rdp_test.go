@@ -60,6 +60,10 @@ func (b *httpTestEmbedBackend) SetWindowMode(panelID string, mode rdp.WindowMode
 	b.windowModes[panelID] = mode
 	return nil
 }
+func (b *httpTestEmbedBackend) SetWindowModeWithHWND(panelID string, mode rdp.WindowMode, _ uintptr) error {
+	return b.SetWindowMode(panelID, mode, "")
+}
+func (b *httpTestEmbedBackend) NotifyPopoutMoved(_ string) {}
 func (b *httpTestEmbedBackend) FocusView(panelID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

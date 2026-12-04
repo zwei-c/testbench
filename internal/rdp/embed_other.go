@@ -16,6 +16,10 @@ func (unsupportedEmbedBackend) UpdateBounds(_ string, _ EmbedBounds) error   { r
 func (unsupportedEmbedBackend) SetWindowMode(_ string, _ WindowMode, _ string) error {
 	return ErrUnsupportedPlatform
 }
+func (unsupportedEmbedBackend) SetWindowModeWithHWND(_ string, _ WindowMode, _ uintptr) error {
+	return ErrUnsupportedPlatform
+}
+func (unsupportedEmbedBackend) NotifyPopoutMoved(_ string)    {}
 func (unsupportedEmbedBackend) FocusView(_ string) error      { return ErrUnsupportedPlatform }
 func (unsupportedEmbedBackend) SetMainOccluded(_ bool)        {}
 func (unsupportedEmbedBackend) SetPanelOccluded(_ string, _ bool) {}
