@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,6 +75,49 @@ type SessionInfo struct {
 	HostID       string `json:"host_id"`
 	Status       string `json:"status"`
 	RemoteBanner string `json:"remote_banner"`
+}
+
+// DisconnectReason classifies why an SSH TerminalSession terminated.
+type DisconnectReason string
+
+const (
+	ReasonCleanExit        DisconnectReason = "clean_exit"
+	ReasonUserClosed       DisconnectReason = "user_closed"
+	ReasonHostDeleted      DisconnectReason = "host_deleted"
+	ReasonServerShutdown   DisconnectReason = "server_shutdown"
+	ReasonDetachedExpired  DisconnectReason = "detached_expired"
+	ReasonKeepaliveTimeout DisconnectReason = "keepalive_timeout"
+	ReasonRemoteTerminated DisconnectReason = "remote_terminated"
+	ReasonTransportClosed  DisconnectReason = "transport_closed"
+)
+
+// IsRetryableDisconnectReason reports whether an automatic reconnect is safe for reason.
+func IsRetryableDisconnectReason(reason DisconnectReason) bool {
+	switch reason {
+	case ReasonKeepaliveTimeout, ReasonRemoteTerminated, ReasonTransportClosed:
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifyDialErrorCode returns a structured non-retryable error code for auth/2FA failures,
+// or an empty string for transient transport/dial failures that can be retried automatically.
+func ClassifyDialErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrAuthChallengeCanceled) {
+		return "ssh_auth_canceled"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "unable to authenticate") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "no supported methods remain") ||
+		strings.Contains(msg, "decrypt") {
+		return "ssh_auth_failed"
+	}
+	return ""
 }
 
 // TerminalSession represents a live PTY SSH session with a 64KB ring buffer and detach TTL.
@@ -164,14 +208,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, hostID string, cols,
 
 		handle, err = m.connMgr.AcquireTarget(ctx, hostID, func(kaErr error) {
 			if ts := tsPtr.Load(); ts != nil {
-				ts.Close(kaErr.Error())
+				ts.CloseWithReason(ReasonKeepaliveTimeout, kaErr.Error())
 				return
 			}
 			earlyMu.Lock()
 			earlyDisc = kaErr.Error()
 			earlyMu.Unlock()
 			if ts := tsPtr.Load(); ts != nil {
-				ts.Close(kaErr.Error())
+				ts.CloseWithReason(ReasonKeepaliveTimeout, kaErr.Error())
 			}
 		})
 		if err != nil {
@@ -274,7 +318,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, hostID string, cols,
 	ts.mu.Lock()
 	if !ts.closed {
 		ts.detachTimer = time.AfterFunc(ts.detachTTL, func() {
-			ts.Close("detached session expired")
+			ts.CloseWithReason(ReasonDetachedExpired, "detached session expired")
 		})
 	}
 	ts.mu.Unlock()
@@ -309,7 +353,7 @@ func (m *SessionManager) Delete(sessionID string) error {
 	if !ok {
 		return store.ErrNotFound
 	}
-	ts.Close("")
+	ts.CloseWithReason(ReasonUserClosed, "")
 	return nil
 }
 
@@ -328,7 +372,7 @@ func (m *SessionManager) CloseHost(hostID string) {
 	m.mu.RUnlock()
 
 	for _, ts := range list {
-		ts.Close("host deleted or invalidated")
+		ts.CloseWithReason(ReasonHostDeleted, "host deleted or invalidated")
 	}
 }
 
@@ -342,7 +386,7 @@ func (m *SessionManager) CloseAll() {
 	m.mu.RUnlock()
 
 	for _, ts := range list {
-		ts.Close("server shutting down")
+		ts.CloseWithReason(ReasonServerShutdown, "server shutting down")
 	}
 
 	if len(list) == 0 {
@@ -402,11 +446,20 @@ func (ts *TerminalSession) waitRemote() {
 	if ts.ctx.Err() != nil {
 		return
 	}
-	if err != nil {
-		ts.Close("remote shell exited: " + err.Error())
-	} else {
-		ts.Close("")
+	if err == nil {
+		ts.CloseWithReason(ReasonCleanExit, "")
+		return
 	}
+	var exitErr *ssh.ExitError
+	if errors.As(err, &exitErr) {
+		if exitErr.Signal() != "" {
+			ts.CloseWithReason(ReasonRemoteTerminated, "remote shell exited: "+err.Error())
+		} else {
+			ts.CloseWithReason(ReasonCleanExit, "remote shell exited: "+err.Error())
+		}
+		return
+	}
+	ts.CloseWithReason(ReasonTransportClosed, "remote shell exited: "+err.Error())
 }
 
 // Attach binds a WebSocket subscriber atomically and returns the 64KB RingBuffer snapshot.
@@ -449,7 +502,7 @@ func (ts *TerminalSession) Detach(sub *WSSubscriber) {
 		ts.detachTimer.Stop()
 	}
 	ts.detachTimer = time.AfterFunc(ts.detachTTL, func() {
-		ts.Close("detached session expired")
+		ts.CloseWithReason(ReasonDetachedExpired, "detached session expired")
 	})
 	ts.mu.Unlock()
 
@@ -492,6 +545,16 @@ func (ts *TerminalSession) Resize(cols, rows int) error {
 // Close tears down the SSH session, notifies any attached subscriber, releases jump refcounts,
 // and records the final status in SQLite.
 func (ts *TerminalSession) Close(errMsg string) {
+	if errMsg != "" {
+		ts.CloseWithReason(ReasonTransportClosed, errMsg)
+		return
+	}
+	ts.CloseWithReason(ReasonCleanExit, "")
+}
+
+// CloseWithReason tears down the SSH session with an explicit disconnect reason so clients can
+// decide whether automatic reconnection is appropriate.
+func (ts *TerminalSession) CloseWithReason(reason DisconnectReason, errMsg string) {
 	ts.mu.Lock()
 	if ts.closed {
 		ts.mu.Unlock()
@@ -512,17 +575,22 @@ func (ts *TerminalSession) Close(errMsg string) {
 	ts.mu.Unlock()
 
 	if sub != nil {
+		retryable := IsRetryableDisconnectReason(reason)
 		if errMsg != "" {
-			if payload, err := json.Marshal(map[string]string{
-				"type":    "error",
-				"message": errMsg,
+			if payload, err := json.Marshal(map[string]any{
+				"type":      "error",
+				"message":   errMsg,
+				"reason":    string(reason),
+				"retryable": retryable,
 			}); err == nil {
 				sub.trySend(WSFrame{Binary: false, Data: payload})
 			}
 		} else {
-			if payload, err := json.Marshal(map[string]string{
-				"type":  "status",
-				"state": "disconnected",
+			if payload, err := json.Marshal(map[string]any{
+				"type":      "status",
+				"state":     "disconnected",
+				"reason":    string(reason),
+				"retryable": retryable,
 			}); err == nil {
 				sub.trySend(WSFrame{Binary: false, Data: payload})
 			}

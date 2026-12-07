@@ -32,6 +32,28 @@ func (s *Server) handlePopoutOpen(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
+func (s *Server) handlePopoutDropAtCursor(w http.ResponseWriter, r *http.Request) {
+	if s.popoutMgr == nil {
+		writeError(w, http.StatusNotImplemented, popout.ErrUnsupportedPlatform.Error())
+		return
+	}
+	var req popout.OpenRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	res, err := s.popoutMgr.DropAtCursor(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, popout.ErrUnsupportedPlatform) {
+			writeError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handlePopoutFocus(w http.ResponseWriter, r *http.Request) {
 	if s.popoutMgr == nil {
 		writeError(w, http.StatusNotImplemented, popout.ErrUnsupportedPlatform.Error())
@@ -49,19 +71,78 @@ func (s *Server) handlePopoutFocus(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handlePopoutUpdateSession(w http.ResponseWriter, r *http.Request) {
+	if s.popoutMgr == nil {
+		writeError(w, http.StatusNotImplemented, popout.ErrUnsupportedPlatform.Error())
+		return
+	}
+	panelID := r.PathValue("panelId")
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	info, err := s.popoutMgr.UpdateSession(panelID, req.SessionID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
 func (s *Server) handlePopoutClose(w http.ResponseWriter, r *http.Request) {
 	if s.popoutMgr == nil {
 		writeError(w, http.StatusNotImplemented, popout.ErrUnsupportedPlatform.Error())
 		return
 	}
 	panelID := r.PathValue("panelId")
-	if err := s.popoutMgr.Close(panelID); err != nil {
+	dispose := r.URL.Query().Get("dispose") == "1" || r.URL.Query().Get("dispose") == "true"
+	var disposedInfo popout.PopoutInfo
+	var hasInfo bool
+	if dispose {
+		disposedInfo, hasInfo = s.popoutMgr.Get(panelID)
+	}
+	if err := s.popoutMgr.ClosePanel(panelID, dispose); err != nil {
 		if errors.Is(err, popout.ErrUnsupportedPlatform) {
 			writeError(w, http.StatusNotImplemented, err.Error())
 			return
 		}
 		writeStoreError(w, err)
 		return
+	}
+	if dispose && hasInfo && disposedInfo.Kind == popout.KindSSH && disposedInfo.SessionID != "" && s.sesMgr != nil {
+		_ = s.sesMgr.Delete(disposedInfo.SessionID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handlePopoutCloseWindow(w http.ResponseWriter, r *http.Request) {
+	if s.popoutMgr == nil {
+		writeError(w, http.StatusNotImplemented, popout.ErrUnsupportedPlatform.Error())
+		return
+	}
+	windowID := r.PathValue("windowId")
+	dispose := r.URL.Query().Get("dispose") == "1" || r.URL.Query().Get("dispose") == "true"
+	var disposedTabs []popout.PopoutInfo
+	if dispose {
+		disposedTabs = s.popoutMgr.ListByWindow(windowID)
+	}
+	if err := s.popoutMgr.CloseWindow(windowID, dispose); err != nil {
+		if errors.Is(err, popout.ErrUnsupportedPlatform) {
+			writeError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+	if dispose && s.sesMgr != nil {
+		for _, tab := range disposedTabs {
+			if tab.Kind == popout.KindSSH && tab.SessionID != "" {
+				_ = s.sesMgr.Delete(tab.SessionID)
+			}
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -3,7 +3,10 @@ import test from "node:test";
 import {
   TERMINAL_SIZE_PRESETS,
   computeFixedFontSize,
+  isTerminalDeviceResponse,
+  isTerminalSizeMode,
   parseFixedSizeMode,
+  sanitizeHostSizeModes,
   shouldSendPtyResize,
 } from "./terminalSizing.ts";
 
@@ -175,4 +178,47 @@ test("shouldSendPtyResize prevents stale-dim suppression when socket was closed"
     }),
     true
   );
+});
+
+test("isTerminalSizeMode and sanitizeHostSizeModes filter valid fixed host modes", () => {
+  assert.equal(isTerminalSizeMode("auto"), true);
+  assert.equal(isTerminalSizeMode("80x24"), true);
+  assert.equal(isTerminalSizeMode("80x25"), true);
+  assert.equal(isTerminalSizeMode("100x31"), true);
+  assert.equal(isTerminalSizeMode("132x43"), true);
+  assert.equal(isTerminalSizeMode("999x999"), false);
+  assert.equal(isTerminalSizeMode(123), false);
+
+  assert.deepEqual(sanitizeHostSizeModes(null), {});
+  assert.deepEqual(sanitizeHostSizeModes(["80x24"]), {});
+  assert.deepEqual(
+    sanitizeHostSizeModes({
+      " host-1 ": "80x24",
+      "host-2": "100x31",
+      "host-auto": "auto",
+      "   ": "80x24",
+      "host-bad": "invalid",
+      "host-num": 80,
+    }),
+    {
+      "host-1": "80x24",
+      "host-2": "100x31",
+    }
+  );
+});
+
+test("isTerminalDeviceResponse detects terminal replies without matching normal user input", () => {
+  assert.equal(isTerminalDeviceResponse("\x1b[24;80R"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b[?62;c"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b[>1;10;0c"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b[0n"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b[3n"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b]10;rgb:e4e4/e8e8/f0f0\x07"), true);
+  assert.equal(isTerminalDeviceResponse("\x1b]11;rgb:0e0e/1111/1616\x1b\\"), true);
+
+  assert.equal(isTerminalDeviceResponse("ls -la\r"), false);
+  assert.equal(isTerminalDeviceResponse("\x1b[A"), false);
+  assert.equal(isTerminalDeviceResponse("\x03"), false);
+  assert.equal(isTerminalDeviceResponse("\x0c"), false);
+  assert.equal(isTerminalDeviceResponse("\x1b[<0;10;5M"), false);
 });

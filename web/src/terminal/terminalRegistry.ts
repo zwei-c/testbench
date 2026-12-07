@@ -10,12 +10,25 @@ import {
   readClipboardText,
   wsUrl,
 } from "../runtime/desktop";
+import { useBroadcastStore } from "../stores/broadcastStore";
+import { usePopoutStore } from "../stores/popoutStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useSftpStore } from "../stores/sftpStore";
 import { useTerminalStore } from "../stores/terminalStore";
+import {
+  computeReconnectDelayMs,
+  isRetryableSessionError,
+  isRetryableSshDisconnect,
+  shouldAutoReconnectAttempt,
+} from "../utils/autoReconnect";
+import {
+  resolveBroadcastTargets,
+  type BroadcastCandidatePanel,
+} from "../utils/broadcast";
 import { matchesKeyCombo } from "../utils/keybindings";
 import {
   computeFixedFontSize,
+  isTerminalDeviceResponse,
   parseFixedSizeMode,
   shouldSendPtyResize,
   type TerminalSizeMode,
@@ -37,6 +50,8 @@ interface ServerControlMsg {
   state?: "active" | "disconnected" | "error";
   banner?: string;
   message?: string;
+  reason?: string;
+  retryable?: boolean;
 }
 
 interface TerminalInstance {
@@ -59,9 +74,14 @@ interface TerminalInstance {
   ws: WebSocket | null;
   pingTimer: number | null;
   retryTimer: number | null;
+  autoReconnectTimer: number | null;
   nudgeTimer: number | null;
   retryAttempt: number;
   retryStartedAt: number;
+  autoReconnectAttempt: number;
+  autoReconnectSuppressed: boolean;
+  autoReconnectNoticePrinted: boolean;
+  connectSeq: number;
   intentionalClose: boolean;
   serverTerminated: boolean;
   expectReplayReset: boolean;
@@ -97,6 +117,7 @@ function loadFontSize(): number {
 class TerminalRegistry {
   private instances = new Map<string, TerminalInstance>();
   private fontSize = loadFontSize();
+  private suppressBroadcast = false;
 
   constructor() {
     if (typeof window !== "undefined") {
@@ -121,14 +142,57 @@ class TerminalRegistry {
     mq.addEventListener("change", onChange, { once: true });
   }
 
-  private refreshAllOpenedMetrics() {
-    for (const [id, inst] of this.instances) {
+  private invalidateTerminalRenderer(inst: TerminalInstance) {
+    if (!inst.opened) return;
+    const renderService = (inst.term as unknown as {
+      _core?: {
+        _renderService?: {
+          handleResize?: (cols: number, rows: number) => void;
+          clear?: () => void;
+        };
+      };
+    })._core?._renderService;
+    if (!renderService) return;
+    if (
+      inst.root.isConnected &&
+      inst.root.clientWidth > 0 &&
+      inst.root.clientHeight > 0 &&
+      inst.term.cols > 0 &&
+      inst.term.rows > 0 &&
+      typeof renderService.handleResize === "function"
+    ) {
+      renderService.handleResize(inst.term.cols, inst.term.rows);
+    } else if (typeof renderService.clear === "function") {
+      renderService.clear();
+    }
+  }
+
+  private clearAllTextureAtlasesSafely() {
+    for (const inst of this.instances.values()) {
       if (!inst.opened) continue;
-      inst.webglAddon?.clearTextureAtlas();
-      inst.term.clearTextureAtlas();
+      if (inst.webglAddon) {
+        inst.webglAddon.clearTextureAtlas();
+      } else {
+        inst.term.clearTextureAtlas();
+      }
+    }
+    for (const [id, inst] of this.instances) {
+      if (
+        !inst.opened ||
+        !inst.root.isConnected ||
+        inst.root.clientWidth <= 0 ||
+        inst.root.clientHeight <= 0
+      ) {
+        continue;
+      }
       this.fitAndSync(id);
+      this.invalidateTerminalRenderer(inst);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
     }
+  }
+
+  private refreshAllOpenedMetrics() {
+    this.clearAllTextureAtlasesSafely();
   }
 
   private setFontSize(nextSize: number) {
@@ -146,8 +210,17 @@ class TerminalRegistry {
       if (parseFixedSizeMode(inst.sizeMode) === null) {
         inst.term.options.fontSize = clamped;
       }
-      inst.webglAddon?.clearTextureAtlas();
       this.fitAndSync(id);
+      if (inst.opened) {
+        this.invalidateTerminalRenderer(inst);
+        if (
+          inst.root.isConnected &&
+          inst.root.clientWidth > 0 &&
+          inst.root.clientHeight > 0
+        ) {
+          inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+        }
+      }
     }
   }
 
@@ -162,8 +235,12 @@ class TerminalRegistry {
       return existing;
     }
 
+    const savedMode = useSettingsStore.getState().hostSizeModes[hostId] ?? "auto";
     const root = document.createElement("div");
     root.className = "xterm-mount-root";
+    if (parseFixedSizeMode(savedMode) !== null) {
+      root.classList.add("xterm-mount-root--fixed");
+    }
     const stage = document.createElement("div");
     stage.className = "xterm-mount-stage";
     root.appendChild(stage);
@@ -230,13 +307,18 @@ class TerminalRegistry {
       webglAddon: null,
       webglInitialized: false,
       opened: false,
-      sizeMode: "auto",
+      sizeMode: savedMode,
       ws: null,
       pingTimer: null,
       retryTimer: null,
+      autoReconnectTimer: null,
       nudgeTimer: null,
       retryAttempt: 0,
       retryStartedAt: 0,
+      autoReconnectAttempt: 0,
+      autoReconnectSuppressed: false,
+      autoReconnectNoticePrinted: false,
+      connectSeq: 0,
       intentionalClose: false,
       serverTerminated: false,
       expectReplayReset: false,
@@ -248,9 +330,7 @@ class TerminalRegistry {
     };
 
     term.onData((data) => {
-      if (inst.ws && inst.ws.readyState === WebSocket.OPEN) {
-        inst.ws.send(encoder.encode(data));
-      }
+      this.dispatchUserInput(panelId, data);
     });
 
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
@@ -276,7 +356,7 @@ class TerminalRegistry {
         void readClipboardTextSafely()
           .then((txt) => {
             if (txt) {
-              term.paste(txt);
+              this.pasteToTargets(panelId, txt);
             }
           })
           .catch(() => {});
@@ -331,6 +411,7 @@ class TerminalRegistry {
         matchesKeyCombo(ev, kb.toggleSidebarMode) ||
         matchesKeyCombo(ev, kb.nextPanel) ||
         matchesKeyCombo(ev, kb.prevPanel) ||
+        matchesKeyCombo(ev, kb.toggleBroadcast) ||
         (quickHasShiftOrAlt && matchesKeyCombo(ev, kb.quickSwitcher)) ||
         (ctrlOrMeta && ev.shiftKey && (key === "k" || key === "p"))
       ) {
@@ -352,7 +433,7 @@ class TerminalRegistry {
         void readClipboardTextSafely()
           .then((txt) => {
             if (txt) {
-              term.paste(txt);
+              this.pasteToTargets(panelId, txt);
             }
           })
           .catch(() => {});
@@ -369,12 +450,91 @@ class TerminalRegistry {
       status: "connecting",
       banner: "",
       errorMessage: "",
-      sizeMode: "auto",
+      sizeMode: savedMode,
       cols: 0,
       rows: 0,
     });
 
     return inst;
+  }
+
+  private isInstanceVisible(inst: TerminalInstance): boolean {
+    return (
+      inst.root.isConnected &&
+      inst.root.clientWidth > 0 &&
+      inst.root.clientHeight > 0
+    );
+  }
+
+  isPanelVisible(panelId: string): boolean {
+    const inst = this.instances.get(panelId);
+    return inst ? this.isInstanceVisible(inst) : false;
+  }
+
+  private resolveTargets(sourcePanelId: string): TerminalInstance[] {
+    const { mode, visibleOnly, panelGroups } = useBroadcastStore.getState();
+    const popouts = usePopoutStore.getState().popouts;
+    const panels: BroadcastCandidatePanel[] = [];
+
+    for (const [id, cur] of this.instances) {
+      panels.push({
+        panelId: id,
+        active: Boolean(cur.ws && cur.ws.readyState === WebSocket.OPEN),
+        poppedOut: Boolean(popouts[id]),
+        visible: this.isInstanceVisible(cur),
+      });
+    }
+
+    const targetIds = resolveBroadcastTargets({
+      sourcePanelId,
+      mode,
+      visibleOnly,
+      panelGroups,
+      panels,
+    });
+
+    const out: TerminalInstance[] = [];
+    for (const id of targetIds) {
+      const target = this.instances.get(id);
+      if (target && target.ws && target.ws.readyState === WebSocket.OPEN) {
+        out.push(target);
+      }
+    }
+    return out;
+  }
+
+  private dispatchUserInput(sourcePanelId: string, data: string) {
+    if (this.suppressBroadcast || isTerminalDeviceResponse(data)) {
+      const target = this.instances.get(sourcePanelId);
+      if (target && target.ws && target.ws.readyState === WebSocket.OPEN) {
+        target.ws.send(encoder.encode(data));
+      }
+      return;
+    }
+
+    const targets = this.resolveTargets(sourcePanelId);
+    if (targets.length === 0) return;
+    const payload = encoder.encode(data);
+    for (const target of targets) {
+      if (target.ws && target.ws.readyState === WebSocket.OPEN) {
+        target.ws.send(payload);
+      }
+    }
+  }
+
+  private pasteToTargets(sourcePanelId: string, text: string) {
+    const inst = this.instances.get(sourcePanelId);
+    if (!inst) return;
+    const resolved = this.resolveTargets(sourcePanelId);
+    const targets = resolved.length > 0 ? resolved : [inst];
+    this.suppressBroadcast = true;
+    try {
+      for (const target of targets) {
+        target.term.paste(text);
+      }
+    } finally {
+      this.suppressBroadcast = false;
+    }
   }
 
   sendInput(panelId: string, text: string) {
@@ -399,8 +559,9 @@ class TerminalRegistry {
     hostName: string,
     hostAddress: string,
     isReconnect = false
-  ) {
+  ): Promise<string | null> {
     const inst = this.createInstance(panelId, hostId, hostName, hostAddress);
+    const seq = ++inst.connectSeq;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
@@ -409,12 +570,18 @@ class TerminalRegistry {
     inst.expectReplayReset = false;
     inst.isInitialReattach = false;
     inst.retryAttempt = 0;
+    inst.autoReconnectAttempt = 0;
+    inst.autoReconnectSuppressed = false;
+    inst.autoReconnectNoticePrinted = false;
     inst.lastSentCols = 0;
     inst.lastSentRows = 0;
 
     useTerminalStore.getState().updatePanel(panelId, {
       status: "connecting",
       errorMessage: "",
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
     });
 
     if (isReconnect) {
@@ -428,8 +595,12 @@ class TerminalRegistry {
           window.setTimeout(resolve, 250);
         }),
       ]);
-      if (inst.intentionalClose || !this.instances.has(panelId)) {
-        return;
+      if (
+        inst.intentionalClose ||
+        this.instances.get(panelId) !== inst ||
+        inst.connectSeq !== seq
+      ) {
+        return null;
       }
     }
 
@@ -447,9 +618,13 @@ class TerminalRegistry {
 
     try {
       const res = await api.createSession(hostId, cols, rows);
-      if (inst.intentionalClose || !this.instances.has(panelId)) {
+      if (
+        inst.intentionalClose ||
+        this.instances.get(panelId) !== inst ||
+        inst.connectSeq !== seq
+      ) {
         void api.deleteSession(res.session_id).catch(() => {});
-        return;
+        return null;
       }
       inst.sessionId = res.session_id;
       useTerminalStore.getState().updatePanel(panelId, {
@@ -460,16 +635,29 @@ class TerminalRegistry {
       // Record initial PTY dimensions after openWebSocket reset so ws.onopen only sends resize if pane changed.
       inst.lastSentCols = cols;
       inst.lastSentRows = rows;
+      return res.session_id;
     } catch (err) {
-      if (inst.intentionalClose || !this.instances.has(panelId)) {
-        return;
+      if (
+        inst.intentionalClose ||
+        this.instances.get(panelId) !== inst ||
+        inst.connectSeq !== seq
+      ) {
+        return null;
       }
       const msg = err instanceof Error ? err.message : "建立連線失敗";
       inst.serverTerminated = true;
-      useTerminalStore.getState().updatePanel(panelId, {
-        status: "error",
-        errorMessage: msg,
-      });
+      if (isRetryableSessionError(err)) {
+        this.scheduleRemoteAutoReconnect(inst, "error", msg);
+      } else {
+        useTerminalStore.getState().updatePanel(panelId, {
+          status: "error",
+          errorMessage: msg,
+          autoReconnectActive: false,
+          autoReconnectAttempt: 0,
+          autoReconnectNextAt: null,
+        });
+      }
+      return null;
     }
   }
 
@@ -481,6 +669,7 @@ class TerminalRegistry {
     sessionId: string
   ) {
     const inst = this.createInstance(panelId, hostId, hostName, hostAddress);
+    inst.connectSeq += 1;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
@@ -490,6 +679,9 @@ class TerminalRegistry {
     inst.expectReplayReset = true;
     inst.isInitialReattach = true;
     inst.retryAttempt = 0;
+    inst.autoReconnectAttempt = 0;
+    inst.autoReconnectSuppressed = false;
+    inst.autoReconnectNoticePrinted = false;
     inst.lastSentCols = 0;
     inst.lastSentRows = 0;
 
@@ -497,6 +689,9 @@ class TerminalRegistry {
       sessionId,
       status: "connecting",
       errorMessage: "",
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
     });
     this.openWebSocket(inst, sessionId, true);
   }
@@ -512,9 +707,15 @@ class TerminalRegistry {
       return null;
     }
 
+    inst.connectSeq += 1;
     inst.intentionalClose = true;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
+    useTerminalStore.getState().updatePanel(panelId, {
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
+    });
 
     return {
       sessionId: inst.sessionId,
@@ -524,30 +725,227 @@ class TerminalRegistry {
     };
   }
 
-  reattachFromPopout(panelId: string) {
+  reattachFromPopout(panelId: string, overrideSessionId?: string) {
     const inst = this.instances.get(panelId);
-    if (!inst || !inst.sessionId) {
+    if (!inst) {
       return;
     }
 
+    const nextSessionId = overrideSessionId || inst.sessionId;
+    if (!nextSessionId) {
+      return;
+    }
+
+    inst.connectSeq += 1;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
+    inst.sessionId = nextSessionId;
     inst.intentionalClose = false;
     inst.serverTerminated = false;
     inst.isInitialReattach = false;
     inst.expectReplayReset = true;
     inst.retryAttempt = 0;
+    inst.autoReconnectAttempt = 0;
+    inst.autoReconnectSuppressed = false;
+    inst.autoReconnectNoticePrinted = false;
     inst.lastSentCols = 0;
     inst.lastSentRows = 0;
 
     useTerminalStore.getState().updatePanel(panelId, {
+      sessionId: nextSessionId,
       status: "connecting",
       errorMessage: "",
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
     });
 
-    this.openWebSocket(inst, inst.sessionId, true);
+    this.openWebSocket(inst, nextSessionId, true);
     this.fitAndSync(panelId, true);
+  }
+
+  cancelAutoReconnect(panelId: string) {
+    const inst = this.instances.get(panelId);
+    if (!inst) return;
+    inst.connectSeq += 1;
+    if (inst.autoReconnectTimer !== null) {
+      window.clearTimeout(inst.autoReconnectTimer);
+      inst.autoReconnectTimer = null;
+    }
+    inst.autoReconnectSuppressed = true;
+    inst.autoReconnectAttempt = 0;
+    const isLive = Boolean(inst.ws && inst.ws.readyState === WebSocket.OPEN);
+    useTerminalStore.getState().updatePanel(panelId, {
+      status: isLive ? "active" : "disconnected",
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
+    });
+  }
+
+  reconnectNow(panelId: string) {
+    const inst = this.instances.get(panelId);
+    if (!inst) return;
+    void this.startNewSession(
+      panelId,
+      inst.hostId,
+      inst.hostName,
+      inst.hostAddress,
+      true
+    );
+  }
+
+  private scheduleRemoteAutoReconnect(
+    inst: TerminalInstance,
+    status: "disconnected" | "error",
+    errorMessage: string
+  ) {
+    if (
+      inst.intentionalClose ||
+      inst.autoReconnectSuppressed ||
+      this.instances.get(inst.panelId) !== inst
+    ) {
+      useTerminalStore.getState().updatePanel(inst.panelId, {
+        status,
+        errorMessage,
+        autoReconnectActive: false,
+        autoReconnectNextAt: null,
+      });
+      return;
+    }
+
+    const prefs = useSettingsStore.getState().autoReconnect;
+    const nextAttempt = inst.autoReconnectAttempt + 1;
+    if (!shouldAutoReconnectAttempt(nextAttempt, prefs)) {
+      useTerminalStore.getState().updatePanel(inst.panelId, {
+        status,
+        errorMessage,
+        autoReconnectActive: false,
+        autoReconnectNextAt: null,
+      });
+      return;
+    }
+
+    const delayMs = computeReconnectDelayMs(nextAttempt, prefs);
+    inst.autoReconnectAttempt = nextAttempt;
+    if (!inst.autoReconnectNoticePrinted && inst.opened) {
+      inst.autoReconnectNoticePrinted = true;
+      inst.term.writeln("\r\n\x1b[90m--- 連線中斷，等待自動重連 ---\x1b[0m");
+    }
+
+    useTerminalStore.getState().updatePanel(inst.panelId, {
+      status,
+      errorMessage,
+      autoReconnectActive: true,
+      autoReconnectAttempt: nextAttempt,
+      autoReconnectNextAt: Date.now() + delayMs,
+    });
+
+    if (inst.autoReconnectTimer !== null) {
+      window.clearTimeout(inst.autoReconnectTimer);
+    }
+    const seq = inst.connectSeq;
+    inst.autoReconnectTimer = window.setTimeout(() => {
+      inst.autoReconnectTimer = null;
+      void this.runAutoReconnectAttempt(inst.panelId, seq);
+    }, delayMs);
+  }
+
+  private async runAutoReconnectAttempt(panelId: string, expectedSeq: number) {
+    const inst = this.instances.get(panelId);
+    if (
+      !inst ||
+      inst.connectSeq !== expectedSeq ||
+      inst.intentionalClose ||
+      inst.autoReconnectSuppressed
+    ) {
+      return;
+    }
+
+    if (!useSettingsStore.getState().autoReconnect.enabled) {
+      useTerminalStore.getState().updatePanel(panelId, {
+        autoReconnectActive: false,
+        autoReconnectNextAt: null,
+      });
+      return;
+    }
+
+    inst.autoReconnectTimer = null;
+    useTerminalStore.getState().updatePanel(panelId, {
+      status: "connecting",
+      autoReconnectActive: true,
+      autoReconnectAttempt: inst.autoReconnectAttempt,
+      autoReconnectNextAt: null,
+    });
+
+    const fixed = parseFixedSizeMode(inst.sizeMode);
+    const cols = fixed
+      ? fixed.cols
+      : inst.opened && inst.term.cols > 0
+        ? inst.term.cols
+        : 120;
+    const rows = fixed
+      ? fixed.rows
+      : inst.opened && inst.term.rows > 0
+        ? inst.term.rows
+        : 40;
+
+    try {
+      const res = await api.createSession(inst.hostId, cols, rows);
+      if (
+        this.instances.get(panelId) !== inst ||
+        inst.connectSeq !== expectedSeq ||
+        inst.intentionalClose ||
+        inst.autoReconnectSuppressed
+      ) {
+        void api.deleteSession(res.session_id).catch(() => {});
+        return;
+      }
+
+      inst.serverTerminated = false;
+      inst.autoReconnectAttempt = 0;
+      inst.autoReconnectNoticePrinted = false;
+      inst.autoReconnectSuppressed = false;
+      if (inst.opened) {
+        inst.term.writeln("\r\n\x1b[32m--- 已重新連線 ---\x1b[0m\r\n");
+      }
+
+      inst.sessionId = res.session_id;
+      useTerminalStore.getState().updatePanel(panelId, {
+        sessionId: res.session_id,
+        banner: res.remote_banner,
+        errorMessage: "",
+        autoReconnectActive: false,
+        autoReconnectAttempt: 0,
+        autoReconnectNextAt: null,
+      });
+      this.openWebSocket(inst, res.session_id, false);
+      inst.lastSentCols = cols;
+      inst.lastSentRows = rows;
+    } catch (err) {
+      if (
+        this.instances.get(panelId) !== inst ||
+        inst.connectSeq !== expectedSeq ||
+        inst.intentionalClose ||
+        inst.autoReconnectSuppressed
+      ) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "建立連線失敗";
+      if (isRetryableSessionError(err)) {
+        this.scheduleRemoteAutoReconnect(inst, "error", msg);
+      } else {
+        inst.serverTerminated = true;
+        useTerminalStore.getState().updatePanel(panelId, {
+          status: "error",
+          errorMessage: msg,
+          autoReconnectActive: false,
+          autoReconnectAttempt: 0,
+          autoReconnectNextAt: null,
+        });
+      }
+    }
   }
 
   private openWebSocket(
@@ -589,27 +987,53 @@ class TerminalRegistry {
           const msg = JSON.parse(ev.data) as ServerControlMsg;
           if (msg.type === "status") {
             if (msg.state === "active") {
+              inst.autoReconnectAttempt = 0;
+              inst.autoReconnectNoticePrinted = false;
+              inst.autoReconnectSuppressed = false;
               useTerminalStore.getState().updatePanel(inst.panelId, {
                 status: "active",
                 banner: msg.banner ?? "",
                 errorMessage: "",
+                autoReconnectActive: false,
+                autoReconnectAttempt: 0,
+                autoReconnectNextAt: null,
               });
               if (useTerminalStore.getState().activePanelId === inst.panelId) {
                 useSftpStore.getState().onTerminalConnected(inst.hostId);
               }
             } else if (msg.state === "disconnected") {
               inst.serverTerminated = true;
-              useTerminalStore.getState().updatePanel(inst.panelId, {
-                status: "disconnected",
-                errorMessage: "遠端終端連線已結束",
-              });
+              const discMsg = "遠端終端連線已結束";
+              if (
+                isRetryableSshDisconnect(
+                  msg.reason,
+                  msg.retryable,
+                  "disconnected"
+                )
+              ) {
+                this.scheduleRemoteAutoReconnect(inst, "disconnected", discMsg);
+              } else {
+                useTerminalStore.getState().updatePanel(inst.panelId, {
+                  status: "disconnected",
+                  errorMessage: discMsg,
+                  autoReconnectActive: false,
+                  autoReconnectNextAt: null,
+                });
+              }
             }
           } else if (msg.type === "error") {
             inst.serverTerminated = true;
-            useTerminalStore.getState().updatePanel(inst.panelId, {
-              status: "error",
-              errorMessage: msg.message || "SSH 連線中斷",
-            });
+            const errMsg = msg.message || "SSH 連線中斷";
+            if (isRetryableSshDisconnect(msg.reason, msg.retryable, "error")) {
+              this.scheduleRemoteAutoReconnect(inst, "error", errMsg);
+            } else {
+              useTerminalStore.getState().updatePanel(inst.panelId, {
+                status: "error",
+                errorMessage: errMsg,
+                autoReconnectActive: false,
+                autoReconnectNextAt: null,
+              });
+            }
           }
         } catch {
           // Ignore malformed control frame.
@@ -653,10 +1077,11 @@ class TerminalRegistry {
 
     if (now - inst.retryStartedAt >= MAX_REATTACH_MS) {
       inst.serverTerminated = true;
-      useTerminalStore.getState().updatePanel(inst.panelId, {
-        status: "disconnected",
-        errorMessage: "重連逾時（超過 60 秒保留期限），請點擊「重新連線」建立新連線",
-      });
+      this.scheduleRemoteAutoReconnect(
+        inst,
+        "disconnected",
+        "連線逾時（超過 60 秒保留期限），嘗試重新建立 SSH 連線"
+      );
       return;
     }
 
@@ -726,20 +1151,43 @@ class TerminalRegistry {
     const inst = this.instances.get(panelId);
     if (!inst) return;
     inst.onToggleSearch = onToggleSearch;
-    if (inst.root.parentElement !== hostEl) {
+    const wasDetached = inst.root.parentElement !== hostEl;
+    if (wasDetached) {
       hostEl.appendChild(inst.root);
     }
     this.fitAndSync(panelId);
+    if (wasDetached && inst.opened) {
+      this.invalidateTerminalRenderer(inst);
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    }
     requestAnimationFrame(() => {
       if (this.instances.get(panelId) !== inst || inst.root.parentElement !== hostEl) {
         return;
       }
       this.fitAndSync(panelId);
       if (inst.opened) {
+        if (wasDetached) {
+          this.invalidateTerminalRenderer(inst);
+        }
         inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
         inst.term.focus();
       }
     });
+  }
+
+  refreshVisible(panelId: string) {
+    const inst = this.instances.get(panelId);
+    if (!inst) return;
+    this.fitAndSync(panelId);
+    if (
+      inst.opened &&
+      inst.root.isConnected &&
+      inst.root.clientWidth > 0 &&
+      inst.root.clientHeight > 0
+    ) {
+      this.invalidateTerminalRenderer(inst);
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    }
   }
 
   detachDom(panelId: string, hostEl: HTMLElement) {
@@ -762,9 +1210,12 @@ class TerminalRegistry {
     inst.sizeMode = mode;
     inst.root.classList.toggle("xterm-mount-root--fixed", parseFixedSizeMode(mode) !== null);
     useTerminalStore.getState().updatePanel(panelId, { sizeMode: mode });
-    inst.webglAddon?.clearTextureAtlas();
+    if (inst.hostId) {
+      void useSettingsStore.getState().setHostSizeMode(inst.hostId, mode);
+    }
     this.fitAndSync(panelId, true);
     if (inst.opened) {
+      this.invalidateTerminalRenderer(inst);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
       inst.term.focus();
     }
@@ -773,12 +1224,10 @@ class TerminalRegistry {
   forceResyncAndRedraw(panelId: string) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
-    inst.webglAddon?.clearTextureAtlas();
-    if (inst.opened) {
-      inst.term.clearTextureAtlas();
-    }
+    this.clearAllTextureAtlasesSafely();
     this.fitAndSync(panelId, true);
     if (inst.opened) {
+      this.invalidateTerminalRenderer(inst);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
     }
     if (
@@ -824,6 +1273,7 @@ class TerminalRegistry {
     }
 
     const fixed = parseFixedSizeMode(inst.sizeMode);
+    let fontSizeChanged = false;
     if (fixed) {
       const rootStyle = window.getComputedStyle(inst.root);
       const padX =
@@ -873,23 +1323,35 @@ class TerminalRegistry {
 
       if (inst.term.options.fontSize !== nextFontSize) {
         inst.term.options.fontSize = nextFontSize;
-        inst.webglAddon?.clearTextureAtlas();
+        fontSizeChanged = true;
       }
       if (inst.term.cols !== fixed.cols || inst.term.rows !== fixed.rows) {
         inst.term.resize(fixed.cols, fixed.rows);
       }
+      if (fontSizeChanged) {
+        this.invalidateTerminalRenderer(inst);
+      }
     } else {
       if (inst.term.options.fontSize !== this.fontSize) {
         inst.term.options.fontSize = this.fontSize;
-        inst.webglAddon?.clearTextureAtlas();
+        fontSizeChanged = true;
       }
       if (inst.stage.clientWidth <= 0 || inst.stage.clientHeight <= 0) {
+        if (fontSizeChanged) {
+          this.invalidateTerminalRenderer(inst);
+        }
         return;
       }
       try {
         inst.fitAddon.fit();
       } catch {
+        if (fontSizeChanged) {
+          this.invalidateTerminalRenderer(inst);
+        }
         return;
+      }
+      if (fontSizeChanged) {
+        this.invalidateTerminalRenderer(inst);
       }
     }
 
@@ -926,6 +1388,10 @@ class TerminalRegistry {
     this.instances.get(panelId)?.term.focus();
   }
 
+  toggleSearch(panelId: string) {
+    this.instances.get(panelId)?.onToggleSearch?.();
+  }
+
   searchNext(panelId: string, term: string, caseSensitive: boolean): boolean {
     const inst = this.instances.get(panelId);
     if (!inst || !term) return false;
@@ -942,17 +1408,18 @@ class TerminalRegistry {
     this.instances.get(panelId)?.searchAddon.clearDecorations();
   }
 
-  disposePanel(panelId: string) {
+  private teardownLocalPanel(panelId: string, deleteRemoteSession: boolean) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
 
+    inst.connectSeq += 1;
     inst.intentionalClose = true;
     inst.resolveDomReady?.();
     inst.resolveDomReady = null;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
-    if (inst.sessionId) {
+    if (deleteRemoteSession && inst.sessionId) {
       void api.deleteSession(inst.sessionId).catch(() => {});
     }
 
@@ -965,6 +1432,18 @@ class TerminalRegistry {
     inst.root.remove();
     this.instances.delete(panelId);
     useTerminalStore.getState().removePanel(panelId);
+    useBroadcastStore.getState().removePanel(panelId);
+    if (this.instances.size === 0) {
+      useBroadcastStore.getState().setMode("off");
+    }
+  }
+
+  releaseLocalPanel(panelId: string) {
+    this.teardownLocalPanel(panelId, false);
+  }
+
+  disposePanel(panelId: string) {
+    this.teardownLocalPanel(panelId, true);
   }
 
   private startPing(inst: TerminalInstance) {
@@ -988,6 +1467,10 @@ class TerminalRegistry {
     if (inst.retryTimer !== null) {
       window.clearTimeout(inst.retryTimer);
       inst.retryTimer = null;
+    }
+    if (inst.autoReconnectTimer !== null) {
+      window.clearTimeout(inst.autoReconnectTimer);
+      inst.autoReconnectTimer = null;
     }
     if (inst.nudgeTimer !== null) {
       window.clearTimeout(inst.nudgeTimer);

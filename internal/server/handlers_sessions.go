@@ -46,6 +46,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, err)
 			return
 		}
+		if code := ssh.ClassifyDialErrorCode(err); code != "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": err.Error(),
+				"code":  code,
+			})
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

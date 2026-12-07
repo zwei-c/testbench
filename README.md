@@ -10,9 +10,10 @@
   - 三種協議並存於同一棵可拖曳排序的資料夾樹，支援標籤、關鍵字搜尋與 `Ctrl+K` 全域快速切換。
   - 支援 **資料夾層級 Jump Host 繼承**（最多 5 層跳板），SSH 終端、SFTP、RDP 與 VNC 全數共用統一的 SSH 跳板連線池與 **2FA/TOTP 防重放機制**（開過跳板後免重複輸入驗證碼）。
 - **SSH 終端與分屏工作區**
-  - 基於 `xterm.js`（WebGL 加速、終端搜尋、字體縮放）與 `Dockview` 多分頁自由分屏，並支援彈出為原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）。
-  - 支援自動適應視窗與固定欄列模式（SOL `80×24` / `80×25` / `100×31`、`132×43`）及一鍵重新同步遠端 PTY 畫面尺寸。
-  - 支援斷線 60 秒內 RingBuffer 自動接回，保留最後畫面輸出。
+  - 基於 `xterm.js`（WebGL 加速、終端搜尋、字體縮放）與 `Dockview` 多分頁自由分屏，支援多分頁原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）與主視窗／獨立視窗間雙向拖曳分頁。
+  - 支援 **同步輸入（Broadcast Input）**：提供 A–D 群組與全視窗廣播、僅同步可見分頁篩選與快速切換。
+  - 支援自動適應視窗與固定欄列模式（SOL `80×24` / `80×25` / `100×31`、`132×43`，依主機記住設定）及一鍵重新同步遠端 PTY 畫面尺寸。
+  - 支援斷線 60 秒內 RingBuffer 自動接回，並預設啟用 SSH 與 Linux VNC 斷線自動重連（指數退避直到手動停止）。
 - **側邊欄 SFTP 檔案管理與外部編輯同步**
   - 連上 SSH、Linux VNC 或已設定獨立 SSH／SFTP 後端的 RDP（xRDP）分頁後自動同步開啟並跟隨目前作用中主機（支援釘選切換）。
   - 支援檔案／資料夾拖曳上傳（衝突處理與進度佇列）、單檔下載與目錄串流 ZIP 下載、新建資料夾／空檔、重命名、`chmod` 權限修改、目錄搜尋篩選。
@@ -28,7 +29,7 @@
   - 憑證（密碼、私鑰、金鑰檔路徑、Passphrase、TOTP Secret）皆以本機 `master.key` 經 AES-256-GCM 加密儲存於 SQLite。
   - 支援 **純結構備份** 與 **Argon2id + AES-GCM 含機密加密備份** 的匯出與合併／覆蓋還原。
 - **無邊框工作列、自訂快捷鍵與自動更新**
-  - 頂部整合 `[Logo ▾]` 系統選單、置中快速切換搜尋列與視窗控制按鈕；偏好設定（外部編輯器、自訂快捷鍵、自動更新開關）存於 SQLite 並跨主視窗與 Popout 視窗同步。
+  - 頂部整合 `[Logo ▾]` 系統選單、置中快速切換搜尋列與視窗控制按鈕；偏好設定（外部編輯器、斷線自動重連、自訂快捷鍵、自動更新開關）存於 SQLite 並跨主視窗與 Popout 視窗同步。
   - 支援對接 GitHub Releases 的版本檢查、`SHA256SUMS.txt` 驗證下載與 Windows 自我替換重啟更新。
 
 ---
@@ -55,6 +56,7 @@
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | 複製終端機選取文字／貼上剪貼簿 |
 | `Ctrl+Shift+W` | 關閉目前作用中分頁（於 Popout 視窗為收回主視窗） |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 循環切換已開啟分頁 |
+| `Alt+Shift+B` | 切換終端機同步輸入模式（廣播 / 分組） |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | 調整終端字體大小／重設 |
 | `R` | 於斷線的 SSH / RDP / VNC 分頁（含獨立視窗）內一鍵重新連線 |
 
@@ -99,7 +101,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.1`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.2`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

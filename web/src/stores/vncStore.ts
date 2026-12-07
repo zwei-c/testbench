@@ -19,6 +19,9 @@ export interface VncPanelMeta {
   sftpAvailable?: boolean;
   error?: string;
   authMode?: VNCAuthMode;
+  autoReconnectActive?: boolean;
+  autoReconnectAttempt?: number;
+  autoReconnectNextAt?: number | null;
 }
 
 interface VncStoreState {

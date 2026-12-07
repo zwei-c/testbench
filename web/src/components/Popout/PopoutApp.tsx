@@ -4,8 +4,7 @@ import {
   Monitor,
   PanelRightClose,
   PanelRightOpen,
-  RefreshCw,
-  Search,
+  Plus,
   Terminal as TerminalIcon,
   WifiOff,
   X,
@@ -13,6 +12,7 @@ import {
 import { api } from "../../api/client";
 import type { PopoutKind } from "../../api/types";
 import { isDesktop } from "../../runtime/desktop";
+import { useBroadcastStore } from "../../stores/broadcastStore";
 import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
@@ -20,18 +20,32 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
-  formatKeyCombo,
+  comboHasModifier,
   isEditableInputTarget,
   matchesKeyCombo,
 } from "../../utils/keybindings";
+import { getReconnectTarget } from "../../utils/reconnectRegistry";
+import {
+  TESTBENCH_TAB_DRAG_MIME,
+  parseTabDragPayload,
+} from "../../utils/tabDrag";
 import { AuthChallengeModal } from "../Modals/AuthChallengeModal";
 import { EditSyncToast } from "../Sidebar/EditSyncToast";
 import { SftpPane } from "../Sidebar/SftpPane";
-import { SearchBar } from "../Workspace/SearchBar";
-import { TerminalSizeMenu } from "../Workspace/TerminalSizeMenu";
+import { BroadcastBanner } from "../Workspace/BroadcastBanner";
+import { BroadcastControl } from "../Workspace/BroadcastControl";
+import { PopoutCloseConfirmModal } from "./PopoutCloseConfirmModal";
+import { PopoutHostPicker } from "./PopoutHostPicker";
+import {
+  PopoutSshWorkspace,
+  type PopoutActiveTabInfo,
+  type PopoutInitialTab,
+  type PopoutSshWorkspaceHandle,
+} from "./PopoutSshWorkspace";
 
 interface PopoutParams {
   kind: PopoutKind;
+  windowId: string;
   panelId: string;
   hostId: string;
   hostName: string;
@@ -54,9 +68,11 @@ function parsePopoutParams(): PopoutParams {
   const qs = new URLSearchParams(window.location.search);
   const rawKind = qs.get("kind");
   const kind: PopoutKind = rawKind === "xrdp" ? "xrdp" : "ssh";
+  const panelId = qs.get("panelId") ?? "";
   return {
     kind,
-    panelId: qs.get("panelId") ?? "",
+    windowId: qs.get("windowId") || panelId,
+    panelId,
     hostId: qs.get("hostId") ?? "",
     hostName: qs.get("hostName") ?? "",
     hostAddress: qs.get("hostAddress") ?? "",
@@ -66,13 +82,37 @@ function parsePopoutParams(): PopoutParams {
 
 export function PopoutApp() {
   const params = useMemo(() => parsePopoutParams(), []);
-  const { kind, panelId, hostId, hostName, hostAddress, sessionId } = params;
-  const surfaceId = `popout-${panelId}`;
+  const { kind, windowId, panelId, hostId, hostName, hostAddress, sessionId } =
+    params;
+  const surfaceId = kind === "ssh" ? `popout-${windowId}` : `popout-${panelId}`;
 
   const fetchAll = useInventoryStore((s) => s.fetchAll);
-  const keybindings = useSettingsStore((s) => s.keybindings);
+
+  const [activeSshTab, setActiveSshTab] = useState<PopoutActiveTabInfo | null>(
+    () =>
+      kind === "ssh" && panelId
+        ? { panelId, hostId, hostName, hostAddress }
+        : null
+  );
+  const [sshTabCount, setSshTabCount] = useState(
+    kind === "ssh" && panelId ? 1 : 0
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerTargetGroupId, setPickerTargetGroupId] = useState<
+    string | undefined
+  >(undefined);
+
+  const effectivePanelId =
+    kind === "ssh" ? (activeSshTab?.panelId ?? panelId) : panelId;
+  const effectiveHostId =
+    kind === "ssh" ? (activeSshTab?.hostId ?? hostId) : hostId;
+  const effectiveHostName =
+    kind === "ssh" ? (activeSshTab?.hostName ?? hostName) : hostName;
+  const effectiveHostAddress =
+    kind === "ssh" ? (activeSshTab?.hostAddress ?? hostAddress) : hostAddress;
+
   const termMeta = useTerminalStore((s) =>
-    panelId ? s.panels[panelId] : undefined
+    effectivePanelId ? s.panels[effectivePanelId] : undefined
   );
   const rdpInfo = useRdpStore((s) =>
     panelId ? s.embedPanels[panelId] : undefined
@@ -83,17 +123,29 @@ export function PopoutApp() {
       : false
   );
 
-  const termContainerRef = useRef<HTMLDivElement>(null);
+  const sshWorkspaceRef = useRef<PopoutSshWorkspaceHandle>(null);
   const rdpViewportRef = useRef<HTMLDivElement>(null);
   const rdpRafRef = useRef<number | null>(null);
   const noticeIdRef = useRef(0);
+  const effectivePanelIdRef = useRef(effectivePanelId);
+  effectivePanelIdRef.current = effectivePanelId;
 
   const [sftpWidth, setSftpWidth] = useState(DEFAULT_SFTP_WIDTH);
   const [sftpCollapsed, setSftpCollapsed] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [externalDragOver, setExternalDragOver] = useState(false);
   const [notice, setNotice] = useState<NoticeState | null>(null);
+  const sshTabCountRef = useRef(sshTabCount);
+  sshTabCountRef.current = sshTabCount;
+
+  const initialSshTab = useMemo<PopoutInitialTab | undefined>(() => {
+    if (kind !== "ssh" || !panelId || !hostId || !sessionId) {
+      return undefined;
+    }
+    return { panelId, hostId, hostName, hostAddress, sessionId };
+  }, [hostAddress, hostId, hostName, kind, panelId, sessionId]);
 
   const handleNotice = useCallback(
     (
@@ -116,9 +168,23 @@ export function PopoutApp() {
   }, [notice]);
 
   const handleReturnToMain = useCallback(() => {
-    if (!panelId || closing) return;
+    if (closing) return;
+    if (kind === "ssh") {
+      if (!windowId) return;
+      setClosing(true);
+      void api.popout.closeWindow(windowId, false).catch((err) => {
+        setClosing(false);
+        handleNotice(
+          "error",
+          "無法收回主視窗",
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+      return;
+    }
+    if (!panelId) return;
     setClosing(true);
-    void api.popout.close(panelId).catch((err) => {
+    void api.popout.close(panelId, false).catch((err) => {
       setClosing(false);
       handleNotice(
         "error",
@@ -126,11 +192,44 @@ export function PopoutApp() {
         err instanceof Error ? err.message : String(err)
       );
     });
-  }, [closing, handleNotice, panelId]);
+  }, [closing, handleNotice, kind, panelId, windowId]);
 
-  const toggleSearch = useCallback(() => {
-    setSearchOpen((prev) => !prev);
+  const handleRequestAddTab = useCallback((targetGroupId?: string) => {
+    setPickerTargetGroupId(targetGroupId);
+    setPickerOpen(true);
   }, []);
+
+  const handleActiveTabChange = useCallback(
+    (tab: PopoutActiveTabInfo | null, tabCount: number) => {
+      setActiveSshTab(tab);
+      setSshTabCount(tabCount);
+    },
+    []
+  );
+
+  const handleWindowCloseRequested = useCallback(() => {
+    if (closing) return;
+    if (sshTabCountRef.current <= 0) {
+      setClosing(true);
+      void api.popout.closeWindow(windowId, true).catch(() => setClosing(false));
+      return;
+    }
+    setCloseConfirmOpen(true);
+  }, [closing, windowId]);
+
+  const handleConfirmCloseAndDisconnect = useCallback(() => {
+    if (closing || !windowId) return;
+    setClosing(true);
+    void api.popout.closeWindow(windowId, true).catch((err) => {
+      setClosing(false);
+      setCloseConfirmOpen(false);
+      handleNotice(
+        "error",
+        "無法關閉視窗",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }, [closing, handleNotice, windowId]);
 
   // Load inventory metadata, shared settings, and connect external-edit SSE events.
   useEffect(() => {
@@ -168,79 +267,109 @@ export function PopoutApp() {
     };
   }, [fetchAll]);
 
-  // Dynamic close/return-to-main and disconnected-session reconnect shortcuts inside popout.
+  // Dynamic tab return, cycling, host picker, SFTP toggle, and reconnect shortcuts inside popout.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (document.querySelector('[role="dialog"]')) return;
+      if (
+        document.querySelector('[role="dialog"]') ||
+        document.querySelector('[role="menu"]')
+      ) {
+        return;
+      }
       const kb = useSettingsStore.getState().keybindings;
 
       if (matchesKeyCombo(e, kb.closePanel)) {
         e.preventDefault();
-        handleReturnToMain();
+        if (kind === "ssh") {
+          sshWorkspaceRef.current?.returnActiveTab();
+        } else {
+          handleReturnToMain();
+        }
+        return;
+      }
+
+      if (kind !== "ssh") {
+        return;
+      }
+
+      // Reconnect active disconnected SSH tab.
+      if (!e.repeat && matchesKeyCombo(e, kb.reconnectSession)) {
+        const curPanelId = effectivePanelIdRef.current;
+        const target = curPanelId ? getReconnectTarget(curPanelId) : undefined;
+        if (
+          target &&
+          target.isDisconnected &&
+          !target.isInputBlocked &&
+          !isEditableInputTarget(e.target, { allowXtermTextarea: true })
+        ) {
+          e.preventDefault();
+          target.reconnect();
+          return;
+        }
+      }
+
+      // Open host picker to add a tab inside popout.
+      const isQuickCombo = matchesKeyCombo(e, kb.quickSwitcher);
+      const ctrlOrMeta = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const isFallbackQuick =
+        ctrlOrMeta &&
+        e.shiftKey &&
+        (key === "k" || key === "p") &&
+        !Object.values(kb).some(
+          (assigned) => assigned.toLowerCase() === `ctrl+shift+${key}`
+        );
+
+      if (isQuickCombo || isFallbackQuick) {
+        const needsNonInputFocus =
+          isQuickCombo &&
+          !e.shiftKey &&
+          !e.altKey &&
+          comboHasModifier(kb.quickSwitcher);
+        if (needsNonInputFocus) {
+          const el = document.activeElement as HTMLElement | null;
+          const inInput =
+            isEditableInputTarget(el) || Boolean(el?.closest(".xterm"));
+          if (!inInput) {
+            e.preventDefault();
+            setPickerTargetGroupId(undefined);
+            setPickerOpen((v) => !v);
+          }
+          return;
+        }
+        e.preventDefault();
+        setPickerTargetGroupId(undefined);
+        setPickerOpen((v) => !v);
         return;
       }
 
       if (
-        !e.repeat &&
-        kind === "ssh" &&
-        termStatusRef.current &&
-        !searchOpen &&
-        matchesKeyCombo(e, kb.reconnectSession) &&
-        !isEditableInputTarget(e.target, { allowXtermTextarea: true })
+        matchesKeyCombo(e, kb.toggleSidebar) ||
+        matchesKeyCombo(e, kb.toggleSidebarMode)
       ) {
         e.preventDefault();
-        void terminalRegistry.startNewSession(
-          panelId,
-          hostId,
-          hostName,
-          hostAddress,
-          true
-        );
+        setSftpCollapsed((v) => !v);
+        return;
+      }
+
+      if (matchesKeyCombo(e, kb.toggleBroadcast)) {
+        e.preventDefault();
+        useBroadcastStore
+          .getState()
+          .toggleBroadcast(effectivePanelIdRef.current);
+        return;
+      }
+
+      const isNext = matchesKeyCombo(e, kb.nextPanel);
+      const isPrev = matchesKeyCombo(e, kb.prevPanel);
+      if (isNext || isPrev) {
+        e.preventDefault();
+        sshWorkspaceRef.current?.cycleTab(isPrev ? -1 : 1);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleReturnToMain, hostAddress, hostId, hostName, kind, panelId, searchOpen]);
-
-  // SSH terminal lifecycle inside popout window.
-  useEffect(() => {
-    if (kind !== "ssh" || !panelId || !hostId || !sessionId) return;
-    const el = termContainerRef.current;
-    if (!el) return;
-
-    terminalRegistry.reattachExisting(
-      panelId,
-      hostId,
-      hostName,
-      hostAddress,
-      sessionId
-    );
-    terminalRegistry.attachDom(panelId, el, toggleSearch);
-
-    let debounceTimer: number | null = null;
-    const scheduleFit = () => {
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
-      }
-      debounceTimer = window.setTimeout(() => {
-        terminalRegistry.fitAndSync(panelId);
-      }, 50);
-    };
-
-    const observer = new ResizeObserver(scheduleFit);
-    observer.observe(el);
-    window.addEventListener("resize", scheduleFit);
-
-    return () => {
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
-      }
-      observer.disconnect();
-      window.removeEventListener("resize", scheduleFit);
-      terminalRegistry.detachForPopout(panelId);
-      terminalRegistry.detachDom(panelId, el);
-    };
-  }, [hostAddress, hostId, hostName, kind, panelId, sessionId, toggleSearch]);
+  }, [handleReturnToMain, kind]);
 
   // xRDP bounds sync & occlusion tracking inside popout window.
   const syncRdpBounds = useCallback(() => {
@@ -329,10 +458,9 @@ export function PopoutApp() {
 
   // Refit terminal or resync RDP bounds when SFTP sidebar is toggled.
   useEffect(() => {
-    if (!panelId) return;
     if (kind === "ssh") {
-      requestAnimationFrame(() => terminalRegistry.fitAndSync(panelId));
-    } else if (kind === "xrdp") {
+      requestAnimationFrame(() => terminalRegistry.fitAllVisible());
+    } else if (kind === "xrdp" && panelId) {
       scheduleRdpBoundsSync();
     }
   }, [kind, panelId, sftpCollapsed, scheduleRdpBoundsSync]);
@@ -351,8 +479,8 @@ export function PopoutApp() {
 
     const onMouseUp = () => {
       setDraggingSplit(false);
-      if (kind === "ssh" && panelId) {
-        requestAnimationFrame(() => terminalRegistry.fitAndSync(panelId));
+      if (kind === "ssh") {
+        requestAnimationFrame(() => terminalRegistry.fitAllVisible());
       } else if (kind === "xrdp") {
         scheduleRdpBoundsSync();
       }
@@ -364,14 +492,9 @@ export function PopoutApp() {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, [draggingSplit, kind, panelId, scheduleRdpBoundsSync]);
+  }, [draggingSplit, kind, scheduleRdpBoundsSync]);
 
   const termStatus = termMeta?.status ?? "connecting";
-  const termIsDetached = termStatus === "detached";
-  const termIsDisconnected =
-    termStatus === "disconnected" || termStatus === "error";
-  const termStatusRef = useRef(false);
-  termStatusRef.current = termIsDisconnected;
 
   const termDotClass =
     termStatus === "active"
@@ -385,6 +508,72 @@ export function PopoutApp() {
 
   return (
     <div
+      onDragOver={(e) => {
+        if (
+          kind !== "ssh" ||
+          e.defaultPrevented ||
+          (e.target instanceof Element &&
+            e.target.closest(".dockview-theme-testbench"))
+        ) {
+          setExternalDragOver(false);
+          return;
+        }
+        if (e.dataTransfer?.types.includes(TESTBENCH_TAB_DRAG_MIME)) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          setExternalDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (
+          e.currentTarget === e.target ||
+          !e.currentTarget.contains(e.relatedTarget as Node | null)
+        ) {
+          setExternalDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        setExternalDragOver(false);
+        if (
+          kind !== "ssh" ||
+          e.defaultPrevented ||
+          (e.target instanceof Element &&
+            e.target.closest(".dockview-theme-testbench"))
+        ) {
+          return;
+        }
+        const raw = e.dataTransfer?.getData(TESTBENCH_TAB_DRAG_MIME);
+        if (!raw) return;
+        const payload = parseTabDragPayload(raw);
+        if (
+          !payload ||
+          payload.kind !== "ssh" ||
+          !payload.sessionId ||
+          payload.sourceWindow !== "main"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        void api.popout
+          .open({
+            kind: "ssh",
+            window_id: windowId,
+            panel_id: payload.panelId,
+            host_id: payload.hostId,
+            host_name: payload.hostName,
+            host_address: payload.hostAddress,
+            session_id: payload.sessionId,
+            title: `${payload.hostName} — SSH — Testbench`,
+            origin: "main",
+          })
+          .catch((err) => {
+            handleNotice(
+              "error",
+              "無法加入拖曳的分頁",
+              err instanceof Error ? err.message : String(err)
+            );
+          });
+      }}
       className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
         draggingSplit ? "select-none cursor-col-resize" : ""
       }`}
@@ -403,11 +592,16 @@ export function PopoutApp() {
                 className="h-3.5 w-3.5 shrink-0 text-[var(--protocol-ssh)]"
               />
               <span className="truncate font-medium text-[var(--text-primary)]">
-                {hostName || "SSH"}
+                {effectiveHostName || "SSH"}
               </span>
-              {hostAddress && (
+              {effectiveHostAddress && (
                 <span className="font-mono-tech hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
-                  {hostAddress}
+                  {effectiveHostAddress}
+                </span>
+              )}
+              {sshTabCount > 1 && (
+                <span className="shrink-0 rounded bg-[var(--protocol-ssh)]/15 px-1.5 py-0 text-[11px] font-medium text-[var(--protocol-ssh)]">
+                  {sshTabCount} 分頁
                 </span>
               )}
             </>
@@ -454,20 +648,23 @@ export function PopoutApp() {
         <div className="flex shrink-0 items-center gap-1.5">
           {kind === "ssh" && (
             <>
-              <TerminalSizeMenu panelId={panelId} variant="topbar" />
+              <BroadcastControl variant="topbar" />
               <button
                 type="button"
-                onClick={toggleSearch}
-                title="搜尋終端輸出 (Ctrl+Shift+F)"
-                aria-label="搜尋終端輸出"
+                onClick={() => {
+                  setPickerTargetGroupId(undefined);
+                  setPickerOpen((v) => !v);
+                }}
+                title="新增 SSH 分頁 (Ctrl+K)"
+                aria-label="新增 SSH 分頁"
                 className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
-                  searchOpen
+                  pickerOpen
                     ? "bg-[var(--accent)]/20 text-[var(--accent)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <Search aria-hidden="true" className="h-3 w-3" />
-                搜尋
+                <Plus aria-hidden="true" className="h-3 w-3" />
+                新增分頁
               </button>
             </>
           )}
@@ -485,15 +682,30 @@ export function PopoutApp() {
             )}
             SFTP
           </button>
+          {kind === "ssh" && sshTabCount > 1 && (
+            <button
+              type="button"
+              onClick={() => sshWorkspaceRef.current?.returnActiveTab()}
+              title="收回目前分頁至主視窗 (Ctrl+Shift+W)"
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Minimize2 aria-hidden="true" className="h-3 w-3" />
+              收回分頁
+            </button>
+          )}
           <button
             type="button"
             disabled={closing}
             onClick={handleReturnToMain}
-            title="收回主視窗 (Ctrl+Shift+W)"
+            title={
+              kind === "ssh" && sshTabCount > 1
+                ? "將此視窗所有分頁收回主視窗"
+                : "收回主視窗 (Ctrl+Shift+W)"
+            }
             className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <Minimize2 aria-hidden="true" className="h-3 w-3" />
-            收回主視窗
+            {kind === "ssh" && sshTabCount > 1 ? "全部收回" : "收回主視窗"}
           </button>
         </div>
       </header>
@@ -503,55 +715,23 @@ export function PopoutApp() {
         {/* Left Workspace Pane */}
         {kind === "ssh" ? (
           <div className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-terminal)]">
-            {(termIsDetached || termIsDisconnected) && (
-              <div
-                role="status"
-                aria-live="polite"
-                className={`z-10 flex items-center gap-2 border-b px-3 py-1.5 text-xs ${
-                  termIsDetached
-                    ? "border-[var(--status-warn)]/40 bg-[var(--status-warn)]/15 text-[var(--status-warn)]"
-                    : "border-[var(--status-error)]/40 bg-[var(--status-error)]/15 text-[var(--text-primary)]"
-                }`}
-              >
-                <WifiOff aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">
-                  {termMeta?.errorMessage ||
-                    (termIsDetached
-                      ? "連線暫時中斷，正在嘗試重連…"
-                      : "SSH 連線已結束")}
-                </span>
-                {termIsDisconnected && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void terminalRegistry.startNewSession(
-                        panelId,
-                        hostId,
-                        hostName,
-                        hostAddress,
-                        true
-                      );
-                    }}
-                    className="flex shrink-0 items-center gap-1 rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
-                  >
-                    <RefreshCw aria-hidden="true" className="h-3 w-3" />
-                    重新連線 ({formatKeyCombo(keybindings.reconnectSession)})
-                  </button>
-                )}
-              </div>
-            )}
-
-            {searchOpen && (
-              <SearchBar
-                panelId={panelId}
-                onClose={() => setSearchOpen(false)}
+            <BroadcastBanner />
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+              <PopoutSshWorkspace
+                ref={sshWorkspaceRef}
+                windowId={windowId}
+                initialTab={initialSshTab}
+                onActiveTabChange={handleActiveTabChange}
+                onRequestAddTab={handleRequestAddTab}
+                onCloseRequested={handleWindowCloseRequested}
+                onNotice={handleNotice}
               />
-            )}
-
-            <div
-              ref={termContainerRef}
-              className="min-h-0 flex-1 overflow-hidden"
-            />
+              {sshTabCount === 0 && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-[var(--text-muted)]">
+                  正在關閉視窗…
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div
@@ -632,8 +812,10 @@ export function PopoutApp() {
               className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-surface)]"
             >
               <SftpPane
-                hostId={hostId}
-                terminalPanelId={kind === "ssh" ? panelId : undefined}
+                hostId={effectiveHostId || undefined}
+                terminalPanelId={
+                  kind === "ssh" ? effectivePanelId || undefined : undefined
+                }
                 rdpPanelId={kind === "xrdp" ? panelId : undefined}
                 surfaceId={surfaceId}
                 mode="popout"
@@ -645,8 +827,41 @@ export function PopoutApp() {
         )}
       </div>
 
+      {kind === "ssh" && (
+        <>
+          <PopoutHostPicker
+            open={pickerOpen}
+            activeHostId={effectiveHostId}
+            onSelectHost={(host) => {
+              sshWorkspaceRef.current?.openHostTab(host, pickerTargetGroupId);
+            }}
+            onClose={() => {
+              setPickerOpen(false);
+              setPickerTargetGroupId(undefined);
+            }}
+          />
+          <PopoutCloseConfirmModal
+            open={closeConfirmOpen}
+            tabCount={sshTabCount}
+            submitting={closing}
+            onCancel={() => setCloseConfirmOpen(false)}
+            onReturnAll={() => {
+              setCloseConfirmOpen(false);
+              handleReturnToMain();
+            }}
+            onConfirmDisconnect={handleConfirmCloseAndDisconnect}
+          />
+        </>
+      )}
+
       <AuthChallengeModal />
       {isDesktop() && <EditSyncToast sidebarCollapsed={sftpCollapsed} />}
+      {externalDragOver && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-50 border-2 border-[var(--accent)] bg-[var(--accent)]/5"
+        />
+      )}
 
       {/* Popout Notice Toast */}
       {notice && (

@@ -11,6 +11,7 @@ export type KeybindingActionId =
   | "terminalZoomIn"
   | "terminalZoomOut"
   | "terminalZoomReset"
+  | "toggleBroadcast"
   | "reconnectSession";
 
 export type KeybindingCategory = "workspace" | "terminal" | "session";
@@ -110,6 +111,13 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
     label: "重設終端機字體大小",
     description: "恢復終端機預設字體大小",
     defaultCombo: "Ctrl+0",
+  },
+  {
+    id: "toggleBroadcast",
+    category: "terminal",
+    label: "切換終端同步輸入（廣播）",
+    description: "於「關閉」與「群組／本視窗同步輸入」間快速切換",
+    defaultCombo: "Alt+Shift+B",
   },
   {
     id: "reconnectSession",

@@ -360,33 +360,53 @@ export interface BackupImportSummary {
 
 export type PopoutKind = "ssh" | "xrdp";
 
+export type PopoutOrigin = "main" | "popout";
+
 export interface PopoutOpenRequest {
   kind: PopoutKind;
+  window_id?: string;
   panel_id: string;
   host_id: string;
   host_name: string;
   host_address: string;
   session_id?: string;
   title?: string;
+  origin?: PopoutOrigin;
+  x?: number;
+  y?: number;
+}
+
+export interface PopoutDropAtCursorResult {
+  action: "none" | "opened" | "attached";
+  info?: PopoutInfo;
 }
 
 export interface PopoutInfo {
   panel_id: string;
+  window_id: string;
   kind: PopoutKind;
   host_id: string;
   host_name: string;
   host_address: string;
   session_id?: string;
   title: string;
+  origin?: PopoutOrigin;
   started_at: string;
 }
 
 export interface PopoutEvent {
-  type: "opened" | "closed";
+  type: "opened" | "closed" | "updated" | "focused" | "close_requested";
   panel_id: string;
+  window_id?: string;
   kind: PopoutKind;
   host_id: string;
+  host_name?: string;
+  host_address?: string;
   session_id?: string;
+  title?: string;
+  origin?: PopoutOrigin;
+  started_at?: string;
+  dispose?: boolean;
 }
 
 export type UpdaterState =

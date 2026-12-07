@@ -72,10 +72,12 @@ export function SettingsModal({
   const editorCmd = useSettingsStore((s) => s.editorCmd);
   const doubleClickToEdit = useSettingsStore((s) => s.doubleClickToEdit);
   const autoCheckUpdates = useSettingsStore((s) => s.autoCheckUpdates);
+  const autoReconnect = useSettingsStore((s) => s.autoReconnect);
   const keybindings = useSettingsStore((s) => s.keybindings);
   const setEditorCmd = useSettingsStore((s) => s.setEditorCmd);
   const setDoubleClickToEdit = useSettingsStore((s) => s.setDoubleClickToEdit);
   const setAutoCheckUpdates = useSettingsStore((s) => s.setAutoCheckUpdates);
+  const setAutoReconnect = useSettingsStore((s) => s.setAutoReconnect);
   const setKeybinding = useSettingsStore((s) => s.setKeybinding);
   const resetKeybinding = useSettingsStore((s) => s.resetKeybinding);
   const resetAllKeybindings = useSettingsStore((s) => s.resetAllKeybindings);
@@ -359,6 +361,98 @@ export function SettingsModal({
                   />
                   SFTP 雙擊一般檔案改用外部編輯器開啟
                 </label>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4">
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                  斷線自動重連（SSH / VNC）
+                </h3>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  遠端主機重開機或網路瞬斷時自動進行指數退避重連；手動執行 exit、認證失敗或取消 2FA 驗證時不會自動重試。
+                </p>
+
+                <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={autoReconnect.enabled}
+                    onChange={(e) =>
+                      void setAutoReconnect({ enabled: e.target.checked })
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>啟用斷線自動重連</span>
+                </label>
+
+                <div
+                  className={`mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3 ${
+                    !autoReconnect.enabled ? "pointer-events-none opacity-50" : ""
+                  }`}
+                >
+                  <label className="space-y-1 text-xs">
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      初始間隔（秒）
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      disabled={!autoReconnect.enabled}
+                      value={autoReconnect.initialDelaySec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          void setAutoReconnect({ initialDelaySec: val });
+                        }
+                      }}
+                      className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs">
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      最大間隔（秒）
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      disabled={!autoReconnect.enabled}
+                      value={autoReconnect.maxDelaySec}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          void setAutoReconnect({ maxDelaySec: val });
+                        }
+                      }}
+                      className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs">
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      重試次數上限
+                    </span>
+                    <select
+                      disabled={!autoReconnect.enabled}
+                      value={
+                        [0, 10, 20, 50].includes(autoReconnect.maxAttempts)
+                          ? autoReconnect.maxAttempts
+                          : 0
+                      }
+                      onChange={(e) =>
+                        void setAutoReconnect({
+                          maxAttempts: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value={0}>不限次數（直到手動停止）</option>
+                      <option value={10}>10 次</option>
+                      <option value={20}>20 次</option>
+                      <option value={50}>50 次</option>
+                    </select>
+                  </label>
+                </div>
               </div>
 
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-4 py-3 text-xs text-[var(--text-muted)]">

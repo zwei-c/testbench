@@ -26,12 +26,15 @@ type stubPopoutBackend struct {
 	opened   map[string]popout.OpenRequest
 	onClosed map[string]func()
 	focused  []string
+	titles   map[string]string
+	cursor   popout.CursorTarget
 }
 
 func newStubPopoutBackend() *stubPopoutBackend {
 	return &stubPopoutBackend{
 		opened:   make(map[string]popout.OpenRequest),
 		onClosed: make(map[string]func()),
+		titles:   make(map[string]string),
 	}
 }
 
@@ -42,11 +45,16 @@ func (b *stubPopoutBackend) Open(
 	_ string,
 	_ popout.RuntimeInjectConfig,
 	onOpened func(uintptr),
+	_ func(),
 	onClosed func(),
 ) error {
+	windowID := req.WindowID
+	if windowID == "" {
+		windowID = req.PanelID
+	}
 	b.mu.Lock()
-	b.opened[req.PanelID] = req
-	b.onClosed[req.PanelID] = onClosed
+	b.opened[windowID] = req
+	b.onClosed[windowID] = onClosed
 	b.mu.Unlock()
 	if onOpened != nil {
 		onOpened(0x1001)
@@ -54,21 +62,33 @@ func (b *stubPopoutBackend) Open(
 	return nil
 }
 
-func (b *stubPopoutBackend) Focus(panelID string) error {
+func (b *stubPopoutBackend) Focus(windowID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.opened[panelID]; !ok {
+	if _, ok := b.opened[windowID]; !ok {
 		return store.ErrNotFound
 	}
-	b.focused = append(b.focused, panelID)
+	b.focused = append(b.focused, windowID)
 	return nil
 }
 
-func (b *stubPopoutBackend) Close(panelID string) {
+func (b *stubPopoutBackend) SetTitle(windowID, title string) {
 	b.mu.Lock()
-	delete(b.opened, panelID)
-	cb := b.onClosed[panelID]
-	delete(b.onClosed, panelID)
+	b.titles[windowID] = title
+	b.mu.Unlock()
+}
+
+func (b *stubPopoutBackend) InspectCursor() (popout.CursorTarget, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cursor, nil
+}
+
+func (b *stubPopoutBackend) Close(windowID string) {
+	b.mu.Lock()
+	delete(b.opened, windowID)
+	cb := b.onClosed[windowID]
+	delete(b.onClosed, windowID)
 	b.mu.Unlock()
 	if cb != nil {
 		cb()
@@ -254,17 +274,86 @@ func TestPopoutHandlersAndStaticFS(t *testing.T) {
 	if focusResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 for focus, got %d", focusResp.StatusCode)
 	}
+	line, err = reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read sse focused event: %v", err)
+	}
+	if !strings.Contains(line, `"type":"focused"`) || !strings.Contains(line, `"panel_id":"p-ssh-1"`) {
+		t.Fatalf("unexpected SSE focused line: %s", line)
+	}
+	_, _ = reader.ReadString('\n')
 
-	// 6. Close popout.
-	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/popout/p-ssh-1", nil)
+	// 5b. Attach a second SSH tab to the same window, update its session, then dispose it.
+	attachPayload, _ := json.Marshal(popout.OpenRequest{
+		Kind:        popout.KindSSH,
+		WindowID:    "p-ssh-1",
+		PanelID:     "p-ssh-2",
+		HostID:      "h-2",
+		HostName:    "db-node",
+		HostAddress: "10.0.0.2",
+		SessionID:   "ses-2",
+		Origin:      "popout",
+	})
+	attachReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/popout/open", bytes.NewReader(attachPayload))
+	attachReq.Header.Set("X-Testbench-Token", token)
+	attachReq.Header.Set("Content-Type", "application/json")
+	attachResp, err := http.DefaultClient.Do(attachReq)
+	if err != nil {
+		t.Fatalf("POST attach /api/popout/open: %v", err)
+	}
+	_ = attachResp.Body.Close()
+	if attachResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for attach open, got %d", attachResp.StatusCode)
+	}
+	line, _ = reader.ReadString('\n')
+	if !strings.Contains(line, `"type":"opened"`) || !strings.Contains(line, `"panel_id":"p-ssh-2"`) || !strings.Contains(line, `"window_id":"p-ssh-1"`) {
+		t.Fatalf("unexpected SSE attach opened line: %s", line)
+	}
+	_, _ = reader.ReadString('\n')
+
+	updReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/popout/p-ssh-2/session", bytes.NewBufferString(`{"session_id":"ses-2-re"}`))
+	updReq.Header.Set("X-Testbench-Token", token)
+	updReq.Header.Set("Content-Type", "application/json")
+	updResp, err := http.DefaultClient.Do(updReq)
+	if err != nil {
+		t.Fatalf("PUT /api/popout/p-ssh-2/session: %v", err)
+	}
+	_ = updResp.Body.Close()
+	if updResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for update session, got %d", updResp.StatusCode)
+	}
+	line, _ = reader.ReadString('\n')
+	if !strings.Contains(line, `"type":"updated"`) || !strings.Contains(line, `"session_id":"ses-2-re"`) {
+		t.Fatalf("unexpected SSE updated line: %s", line)
+	}
+	_, _ = reader.ReadString('\n')
+
+	dispReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/popout/p-ssh-2?dispose=1", nil)
+	dispReq.Header.Set("X-Testbench-Token", token)
+	dispResp, err := http.DefaultClient.Do(dispReq)
+	if err != nil {
+		t.Fatalf("DELETE /api/popout/p-ssh-2?dispose=1: %v", err)
+	}
+	_ = dispResp.Body.Close()
+	if dispResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for dispose close, got %d", dispResp.StatusCode)
+	}
+	line, _ = reader.ReadString('\n')
+	if !strings.Contains(line, `"type":"closed"`) || !strings.Contains(line, `"panel_id":"p-ssh-2"`) || !strings.Contains(line, `"dispose":true`) {
+		t.Fatalf("unexpected SSE dispose closed line: %s", line)
+	}
+	_, _ = reader.ReadString('\n')
+
+	// 6. Close remaining window via window endpoint.
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/popout/windows/p-ssh-1", nil)
 	delReq.Header.Set("X-Testbench-Token", token)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
-		t.Fatalf("DELETE /api/popout/p-ssh-1: %v", err)
+		t.Fatalf("DELETE /api/popout/windows/p-ssh-1: %v", err)
 	}
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("expected 204 for delete, got %d", delResp.StatusCode)
+		t.Fatalf("expected 204 for close window, got %d", delResp.StatusCode)
 	}
 
 	line, err = reader.ReadString('\n')
@@ -273,6 +362,49 @@ func TestPopoutHandlersAndStaticFS(t *testing.T) {
 	}
 	if !strings.Contains(line, `"type":"closed"`) || !strings.Contains(line, `"panel_id":"p-ssh-1"`) {
 		t.Fatalf("unexpected SSE closed line: %s", line)
+	}
+
+	// 7. Drag-drop at cursor endpoint opens when outside and ignores when over main.
+	backend.mu.Lock()
+	backend.cursor = popout.CursorTarget{Kind: popout.CursorTargetMain, X: 100, Y: 100}
+	backend.mu.Unlock()
+	dropPayload, _ := json.Marshal(popout.OpenRequest{
+		Kind:        popout.KindSSH,
+		PanelID:     "p-drop-1",
+		HostID:      "h-1",
+		HostName:    "drop-host",
+		HostAddress: "10.0.0.99",
+		SessionID:   "ses-drop-1",
+	})
+	dropReq1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/popout/drop-at-cursor", bytes.NewReader(dropPayload))
+	dropReq1.Header.Set("X-Testbench-Token", token)
+	dropReq1.Header.Set("Content-Type", "application/json")
+	dropResp1, err := http.DefaultClient.Do(dropReq1)
+	if err != nil {
+		t.Fatalf("POST /api/popout/drop-at-cursor (main): %v", err)
+	}
+	var dropRes1 popout.DropAtCursorResult
+	_ = json.NewDecoder(dropResp1.Body).Decode(&dropRes1)
+	_ = dropResp1.Body.Close()
+	if dropResp1.StatusCode != http.StatusOK || dropRes1.Action != "none" {
+		t.Fatalf("expected action=none, status=%d res=%+v", dropResp1.StatusCode, dropRes1)
+	}
+
+	backend.mu.Lock()
+	backend.cursor = popout.CursorTarget{Kind: popout.CursorTargetOutside, X: 900, Y: 400}
+	backend.mu.Unlock()
+	dropReq2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/popout/drop-at-cursor", bytes.NewReader(dropPayload))
+	dropReq2.Header.Set("X-Testbench-Token", token)
+	dropReq2.Header.Set("Content-Type", "application/json")
+	dropHttpResp2, err := http.DefaultClient.Do(dropReq2)
+	if err != nil {
+		t.Fatalf("POST /api/popout/drop-at-cursor (outside): %v", err)
+	}
+	var dropRes2 popout.DropAtCursorResult
+	_ = json.NewDecoder(dropHttpResp2.Body).Decode(&dropRes2)
+	_ = dropHttpResp2.Body.Close()
+	if dropHttpResp2.StatusCode != http.StatusOK || dropRes2.Action != "opened" || dropRes2.Info == nil || dropRes2.Info.PanelID != "p-drop-1" {
+		t.Fatalf("expected action=opened for p-drop-1, status=%d res=%+v", dropHttpResp2.StatusCode, dropRes2)
 	}
 }
 

@@ -30,6 +30,11 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useSftpStore } from "../../stores/sftpStore";
 import { useVncStore } from "../../stores/vncStore";
+import {
+  computeReconnectDelayMs,
+  isRetryableSessionError,
+  shouldAutoReconnectAttempt,
+} from "../../utils/autoReconnect";
 import { formatKeyCombo } from "../../utils/keybindings";
 import {
   registerReconnectTarget,
@@ -89,6 +94,13 @@ export function VncPanel({
   const sessionIdRef = useRef<string | null>(null);
   const connectSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const autoReconnectTimerRef = useRef<number | null>(null);
+  const autoReconnectAttemptRef = useRef(0);
+  const autoReconnectSuppressedRef = useRef(false);
+  const securityFailedRef = useRef(false);
+  const startConnectionRef = useRef<
+    ((creds?: { vncPassword?: string; vncUsername?: string }, isAutoRetry?: boolean) => Promise<void>) | null
+  >(null);
   const scaleModeRef = useRef<VNCScaleMode>(scaleMode);
   const viewOnlyRef = useRef<boolean>(viewOnly);
   const autoClipboardRef = useRef<boolean>(autoClipboard);
@@ -140,9 +152,82 @@ export function VncPanel({
     }
   }, []);
 
+  const clearAutoReconnectTimer = useCallback(() => {
+    if (autoReconnectTimerRef.current !== null) {
+      window.clearTimeout(autoReconnectTimerRef.current);
+      autoReconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoReconnect = useCallback(
+    (errorMessage?: string) => {
+      if (!mountedRef.current || autoReconnectSuppressedRef.current) {
+        useVncStore.getState().patchPanel(params.panelId, {
+          autoReconnectActive: false,
+          autoReconnectNextAt: null,
+        });
+        return;
+      }
+
+      const prefs = useSettingsStore.getState().autoReconnect;
+      const nextAttempt = autoReconnectAttemptRef.current + 1;
+      if (!shouldAutoReconnectAttempt(nextAttempt, prefs)) {
+        useVncStore.getState().patchPanel(params.panelId, {
+          autoReconnectActive: false,
+          autoReconnectNextAt: null,
+          error: errorMessage,
+        });
+        return;
+      }
+
+      const delayMs = computeReconnectDelayMs(nextAttempt, prefs);
+      autoReconnectAttemptRef.current = nextAttempt;
+      useVncStore.getState().patchPanel(params.panelId, {
+        autoReconnectActive: true,
+        autoReconnectAttempt: nextAttempt,
+        autoReconnectNextAt: Date.now() + delayMs,
+        error: errorMessage,
+      });
+
+      clearAutoReconnectTimer();
+      const scheduledSeq = connectSeqRef.current;
+      autoReconnectTimerRef.current = window.setTimeout(() => {
+        autoReconnectTimerRef.current = null;
+        if (
+          !mountedRef.current ||
+          scheduledSeq !== connectSeqRef.current ||
+          autoReconnectSuppressedRef.current
+        ) {
+          return;
+        }
+        void startConnectionRef.current?.(undefined, true);
+      }, delayMs);
+    },
+    [clearAutoReconnectTimer, params.panelId]
+  );
+
   const startConnection = useCallback(
-    async (creds?: { vncPassword?: string; vncUsername?: string }) => {
+    async (
+      creds?: { vncPassword?: string; vncUsername?: string },
+      isAutoRetry = false
+    ) => {
+      clearAutoReconnectTimer();
+      if (!isAutoRetry) {
+        autoReconnectAttemptRef.current = 0;
+        autoReconnectSuppressedRef.current = false;
+      } else if (
+        autoReconnectSuppressedRef.current ||
+        !useSettingsStore.getState().autoReconnect.enabled
+      ) {
+        useVncStore.getState().patchPanel(params.panelId, {
+          autoReconnectActive: false,
+          autoReconnectNextAt: null,
+        });
+        return;
+      }
+
       const seq = ++connectSeqRef.current;
+      securityFailedRef.current = false;
       teardownRFB(true);
 
       useVncStore.getState().upsertPanel(params.panelId, {
@@ -152,6 +237,9 @@ export function VncPanel({
         hostAddress: params.hostAddress,
         state: "connecting",
         error: undefined,
+        autoReconnectActive: isAutoRetry,
+        autoReconnectAttempt: isAutoRetry ? autoReconnectAttemptRef.current : 0,
+        autoReconnectNextAt: null,
       });
 
       try {
@@ -198,9 +286,15 @@ export function VncPanel({
 
         rfb.addEventListener("connect", () => {
           if (!mountedRef.current || seq !== connectSeqRef.current) return;
+          clearAutoReconnectTimer();
+          autoReconnectAttemptRef.current = 0;
+          autoReconnectSuppressedRef.current = false;
           useVncStore.getState().patchPanel(params.panelId, {
             state: "active",
             error: undefined,
+            autoReconnectActive: false,
+            autoReconnectAttempt: 0,
+            autoReconnectNextAt: null,
           });
           setPromptPassword("");
           if (info.sftp_available) {
@@ -220,21 +314,34 @@ export function VncPanel({
           if (sid) {
             void api.vnc.deleteSession(sid).catch(() => {});
           }
+          const disconnectMsg = detail?.clean
+            ? undefined
+            : "VNC 連線異常中斷，請確認遠端 VNC 服務狀態後重連";
           useVncStore.getState().patchPanel(params.panelId, {
             sessionId: undefined,
             state: detail?.clean ? "disconnected" : "error",
-            error: detail?.clean
-              ? undefined
-              : "VNC 連線異常中斷，請確認遠端 VNC 服務狀態後重連",
+            error: disconnectMsg,
           });
+          if (!securityFailedRef.current && !autoReconnectSuppressedRef.current) {
+            scheduleAutoReconnect(disconnectMsg);
+          } else {
+            useVncStore.getState().patchPanel(params.panelId, {
+              autoReconnectActive: false,
+              autoReconnectNextAt: null,
+            });
+          }
         });
 
         rfb.addEventListener("securityfailure", (ev) => {
           if (!mountedRef.current || seq !== connectSeqRef.current) return;
+          securityFailedRef.current = true;
+          clearAutoReconnectTimer();
           const detail = (ev as CustomEvent<RFBSecurityFailureDetail>).detail;
           useVncStore.getState().patchPanel(params.panelId, {
             state: "error",
             error: detail?.reason || `VNC 安全驗證失敗 (${detail?.status ?? "unknown"})`,
+            autoReconnectActive: false,
+            autoReconnectNextAt: null,
           });
         });
 
@@ -271,17 +378,53 @@ export function VncPanel({
             state: "auth_required",
             authMode,
             error: err.message,
+            autoReconnectActive: false,
+            autoReconnectNextAt: null,
           });
           return;
         }
+        const msg = err instanceof Error ? err.message : "無法建立 VNC 連線";
         useVncStore.getState().patchPanel(params.panelId, {
           state: "error",
-          error: err instanceof Error ? err.message : "無法建立 VNC 連線",
+          error: msg,
         });
+        if (isRetryableSessionError(err) && !autoReconnectSuppressedRef.current) {
+          scheduleAutoReconnect(msg);
+        } else {
+          useVncStore.getState().patchPanel(params.panelId, {
+            autoReconnectActive: false,
+            autoReconnectNextAt: null,
+          });
+        }
       }
     },
-    [applyDisplayOptions, params.hostAddress, params.hostId, params.hostName, params.panelId, teardownRFB]
+    [
+      applyDisplayOptions,
+      clearAutoReconnectTimer,
+      params.hostAddress,
+      params.hostId,
+      params.hostName,
+      params.panelId,
+      scheduleAutoReconnect,
+      teardownRFB,
+    ]
   );
+
+  startConnectionRef.current = startConnection;
+
+  const handleCancelAutoReconnect = useCallback(() => {
+    connectSeqRef.current += 1;
+    clearAutoReconnectTimer();
+    autoReconnectSuppressedRef.current = true;
+    autoReconnectAttemptRef.current = 0;
+    teardownRFB(true);
+    useVncStore.getState().patchPanel(params.panelId, {
+      state: "disconnected",
+      autoReconnectActive: false,
+      autoReconnectAttempt: 0,
+      autoReconnectNextAt: null,
+    });
+  }, [clearAutoReconnectTimer, params.panelId, teardownRFB]);
 
   // Sync display options whenever toolbar toggles change.
   useEffect(() => {
@@ -304,10 +447,11 @@ export function VncPanel({
     return () => {
       mountedRef.current = false;
       connectSeqRef.current++;
+      clearAutoReconnectTimer();
       activeSub.dispose();
       teardownRFB(true);
     };
-  }, [panelApi, startConnection, teardownRFB]);
+  }, [clearAutoReconnectTimer, panelApi, startConnection, teardownRFB]);
 
   // Close popovers on outside click or Escape.
   useEffect(() => {
@@ -402,16 +546,35 @@ export function VncPanel({
   }
 
   const state = meta?.state ?? "connecting";
+  const isAutoReconnecting = Boolean(meta?.autoReconnectActive);
+  const isDialingReconnect = isAutoReconnecting && !meta?.autoReconnectNextAt;
   const isActive = state === "active";
-  const isConnecting = state === "connecting";
+  const isConnecting = state === "connecting" && !isAutoReconnecting;
   const isAuthRequired = state === "auth_required";
-  const isEnded = state === "disconnected" || state === "error";
+  const isEnded = !isAutoReconnecting && (state === "disconnected" || state === "error");
   const canOpenSsh = Boolean(host && host.username && host.credential_id && params.onOpenTerminal);
   const reconnectCombo = useSettingsStore((s) => s.keybindings.reconnectSession);
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!meta?.autoReconnectActive || !meta?.autoReconnectNextAt) {
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [meta?.autoReconnectActive, meta?.autoReconnectNextAt]);
+
+  const remainingSec =
+    meta?.autoReconnectNextAt != null
+      ? Math.max(1, Math.ceil((meta.autoReconnectNextAt - nowMs) / 1000))
+      : 0;
+
   useEffect(() => {
     registerReconnectTarget(params.panelId, {
-      isDisconnected: isEnded,
+      isDisconnected: isEnded || isAutoReconnecting,
       isInputBlocked: isAuthRequired || keysMenuOpen || clipboardOpen,
       reconnect: () => void startConnection(),
     });
@@ -419,6 +582,7 @@ export function VncPanel({
   }, [
     clipboardOpen,
     isAuthRequired,
+    isAutoReconnecting,
     isEnded,
     keysMenuOpen,
     params.panelId,
@@ -460,20 +624,22 @@ export function VncPanel({
             className={`shrink-0 rounded px-1.5 py-0 text-[11px] ${
               isActive
                 ? "bg-[var(--status-active)]/15 text-[var(--status-active)]"
-                : isConnecting || isAuthRequired
+                : isConnecting || isAuthRequired || isAutoReconnecting
                   ? "bg-[var(--status-warn)]/15 text-[var(--status-warn)]"
                   : "bg-[var(--status-error)]/15 text-[var(--status-error)]"
             }`}
           >
             {isActive
               ? "已連線"
-              : isConnecting
-                ? "連線中…"
-                : isAuthRequired
-                  ? "需驗證"
-                  : state === "disconnected"
-                    ? "已中斷"
-                    : "錯誤"}
+              : isAutoReconnecting
+                ? `自動重連中 (#${meta?.autoReconnectAttempt ?? 1})`
+                : isConnecting
+                  ? "連線中…"
+                  : isAuthRequired
+                    ? "需驗證"
+                    : state === "disconnected"
+                      ? "已中斷"
+                      : "錯誤"}
           </span>
         </div>
 
@@ -789,14 +955,30 @@ export function VncPanel({
           </div>
         )}
 
-        {isEnded && (
+        {(isEnded || isAutoReconnecting) && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-[var(--bg-terminal)]/90 p-4">
             <div className="max-w-md space-y-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 text-center shadow-xl ring-1 ring-[var(--border-highlight)]">
-              <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-[var(--status-error)]/15 text-[var(--status-error)]">
-                <WifiOff aria-hidden="true" className="h-4 w-4" />
+              <div
+                className={`mx-auto flex h-9 w-9 items-center justify-center rounded-full ${
+                  isAutoReconnecting
+                    ? "bg-[var(--status-warn)]/15 text-[var(--status-warn)]"
+                    : "bg-[var(--status-error)]/15 text-[var(--status-error)]"
+                }`}
+              >
+                {isDialingReconnect ? (
+                  <RefreshCw aria-hidden="true" className="h-4 w-4 animate-spin" />
+                ) : (
+                  <WifiOff aria-hidden="true" className="h-4 w-4" />
+                )}
               </div>
               <div className="text-sm font-medium text-[var(--text-primary)]">
-                {state === "disconnected" ? "VNC 連線已中斷" : "無法建立 VNC 連線"}
+                {isAutoReconnecting
+                  ? isDialingReconnect
+                    ? `正在進行第 ${meta?.autoReconnectAttempt ?? 1} 次自動重連…`
+                    : `將於 ${remainingSec} 秒後進行第 ${meta?.autoReconnectAttempt ?? 1} 次自動重連`
+                  : state === "disconnected"
+                    ? "VNC 連線已中斷"
+                    : "無法建立 VNC 連線"}
               </div>
               {meta?.error && (
                 <div className="font-mono-tech break-all text-xs text-[var(--text-muted)]">
@@ -806,12 +988,24 @@ export function VncPanel({
               <div className="flex flex-wrap justify-center gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isDialingReconnect}
                   onClick={() => void startConnection()}
-                  className="flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                  className="flex items-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
                   <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                  重新連線 ({formatKeyCombo(reconnectCombo)})
+                  {isAutoReconnecting
+                    ? `立即重連 (${formatKeyCombo(reconnectCombo)})`
+                    : `重新連線 (${formatKeyCombo(reconnectCombo)})`}
                 </button>
+                {isAutoReconnecting && (
+                  <button
+                    type="button"
+                    onClick={handleCancelAutoReconnect}
+                    className="flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    停止自動重連
+                  </button>
+                )}
                 {canOpenSsh && host && (
                   <button
                     type="button"

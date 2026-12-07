@@ -16,6 +16,7 @@ import type {
   Folder,
   FolderInput,
   HostTestResult,
+  PopoutDropAtCursorResult,
   PopoutInfo,
   PopoutOpenRequest,
   SFTPEntry,
@@ -473,14 +474,35 @@ export const api = {
         method: "POST",
         body: JSON.stringify(req),
       }),
+    dropAtCursor: (req: PopoutOpenRequest): Promise<PopoutDropAtCursorResult> =>
+      request<PopoutDropAtCursorResult>("/api/popout/drop-at-cursor", {
+        method: "POST",
+        body: JSON.stringify(req),
+      }),
     focus: (panelId: string): Promise<void> =>
       request<void>(`/api/popout/${encodeURIComponent(panelId)}/focus`, {
         method: "POST",
       }),
-    close: (panelId: string): Promise<void> =>
-      request<void>(`/api/popout/${encodeURIComponent(panelId)}`, {
-        method: "DELETE",
+    updateSession: (panelId: string, sessionId: string): Promise<PopoutInfo> =>
+      request<PopoutInfo>(`/api/popout/${encodeURIComponent(panelId)}/session`, {
+        method: "PUT",
+        body: JSON.stringify({ session_id: sessionId }),
       }),
+    close: (panelId: string, dispose = false): Promise<void> => {
+      const qs = dispose ? "?dispose=1" : "";
+      return request<void>(`/api/popout/${encodeURIComponent(panelId)}${qs}`, {
+        method: "DELETE",
+      });
+    },
+    closeWindow: (windowId: string, dispose = false): Promise<void> => {
+      const qs = dispose ? "?dispose=1" : "";
+      return request<void>(
+        `/api/popout/windows/${encodeURIComponent(windowId)}${qs}`,
+        {
+          method: "DELETE",
+        }
+      );
+    },
     eventsUrl: (): string => sseUrl("/api/popout/events"),
   },
 

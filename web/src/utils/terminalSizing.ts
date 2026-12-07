@@ -136,6 +136,52 @@ export interface ShouldSendPtyResizeParams {
  * Determines whether a PTY resize frame should be emitted over WebSocket.
  * Only dims actually sent on the live socket count toward lastSentCols/lastSentRows.
  */
+export function isTerminalSizeMode(value: unknown): value is TerminalSizeMode {
+  return (
+    typeof value === "string" &&
+    TERMINAL_SIZE_PRESETS.some((preset) => preset.mode === value)
+  );
+}
+
+/**
+ * Sanitizes a per-host terminal size mode map loaded from persisted settings,
+ * retaining only valid non-empty host IDs mapped to fixed presets.
+ */
+export function sanitizeHostSizeModes(
+  input: unknown
+): Record<string, TerminalSizeMode> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {};
+  }
+  const out: Record<string, TerminalSizeMode> = {};
+  for (const [rawKey, rawVal] of Object.entries(input)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    if (isTerminalSizeMode(rawVal) && parseFixedSizeMode(rawVal) !== null) {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+const CPR_RESPONSE_RE = /^\x1b\[\d+;\d+R$/;
+const DA_RESPONSE_RE = /^\x1b\[[?>=]?[\d;]*c$/;
+const DSR_STATUS_RESPONSE_RE = /^\x1b\[[03]n$/;
+const OSC_COLOR_RESPONSE_RE = /^\x1b\]1[012];rgb:[^\x07\x1b]+(?:\x07|\x1b\\)$/;
+
+/**
+ * Detects xterm.js automatic replies to terminal device queries (CPR, DA, DSR, OSC color)
+ * so they are never fanned out across broadcast-mode targets.
+ */
+export function isTerminalDeviceResponse(data: string): boolean {
+  return (
+    CPR_RESPONSE_RE.test(data) ||
+    DA_RESPONSE_RE.test(data) ||
+    DSR_STATUS_RESPONSE_RE.test(data) ||
+    OSC_COLOR_RESPONSE_RE.test(data)
+  );
+}
+
 export function shouldSendPtyResize({
   wsOpen,
   cols,

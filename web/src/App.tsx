@@ -12,11 +12,15 @@ import { QuickSwitcherModal } from "./components/Modals/QuickSwitcherModal";
 import { SettingsModal, type SettingsTab } from "./components/Modals/SettingsModal";
 import { EditSyncToast } from "./components/Sidebar/EditSyncToast";
 import { Sidebar } from "./components/Sidebar/Sidebar";
-import { DockWorkspace } from "./components/Workspace/DockWorkspace";
+import {
+  DockWorkspace,
+  type DockWorkspaceHandle,
+} from "./components/Workspace/DockWorkspace";
 import type { TerminalPanelParams } from "./components/Workspace/TerminalPanel";
 import type { RdpPanelParams } from "./components/Workspace/RdpPanel";
 import type { VncPanelParams } from "./components/Workspace/VncPanel";
 import { isDesktop, isPopoutWindow } from "./runtime/desktop";
+import { useBroadcastStore } from "./stores/broadcastStore";
 import { useEditStore } from "./stores/editStore";
 import { useInventoryStore } from "./stores/inventoryStore";
 import { usePopoutStore } from "./stores/popoutStore";
@@ -35,6 +39,7 @@ import { getReconnectTarget } from "./utils/reconnectRegistry";
 export default function App() {
   const fetchAll = useInventoryStore((s) => s.fetchAll);
   const dockApiRef = useRef<DockviewApi | null>(null);
+  const dockWorkspaceRef = useRef<DockWorkspaceHandle>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
@@ -120,7 +125,17 @@ export default function App() {
       const stopRdp = useRdpStore.getState().connectEmbedEvents();
       const stopEdit = useEditStore.getState().connectEvents();
       const stopPopout = !isPopoutWindow()
-        ? usePopoutStore.getState().connectEvents()
+        ? usePopoutStore.getState().connectEvents({
+            onDetachMainPanel: (panelId) => {
+              dockWorkspaceRef.current?.detachPanelForPopout(panelId);
+            },
+            onReturnPopoutTab: (ev) => {
+              dockWorkspaceRef.current?.returnPanelFromPopout(ev);
+            },
+            onDisposeMainPanel: (panelId) => {
+              dockApiRef.current?.getPanel(panelId)?.api.close();
+            },
+          })
         : () => {};
       const stopUpdater = !isPopoutWindow()
         ? useUpdaterStore.getState().connectEvents()
@@ -262,6 +277,15 @@ export default function App() {
         setSidebarCollapsed(false);
         const sftp = useSftpStore.getState();
         sftp.setSidebarMode(sftp.sidebarMode === "hosts" ? "sftp" : "hosts");
+        return;
+      }
+
+      // Toggle broadcast input
+      if (matchesKeyCombo(e, kb.toggleBroadcast)) {
+        e.preventDefault();
+        useBroadcastStore
+          .getState()
+          .toggleBroadcast(dockApiRef.current?.activePanel?.id ?? null);
         return;
       }
 
@@ -443,6 +467,7 @@ export default function App() {
           className="relative flex min-w-0 flex-1 overflow-hidden outline-none"
         >
           <DockWorkspace
+            ref={dockWorkspaceRef}
             onReady={(api) => {
               dockApiRef.current = api;
             }}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   Copy,
@@ -23,11 +23,15 @@ import {
   windowMinimise,
   windowToggleMaximise,
 } from "../../runtime/desktop";
+import { useBroadcastStore } from "../../stores/broadcastStore";
+import { usePopoutStore } from "../../stores/popoutStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { useTerminalStore } from "../../stores/terminalStore";
 import { useUpdaterStore } from "../../stores/updaterStore";
 import { formatKeyCombo } from "../../utils/keybindings";
 import type { SettingsTab } from "../Modals/SettingsModal";
+import { BroadcastControl } from "../Workspace/BroadcastControl";
 
 interface TitleBarProps {
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -85,6 +89,19 @@ export function TitleBar({
     (s) => s.keybindings.quickSwitcher
   );
   const updaterStatus = useUpdaterStore((s) => s.status);
+  const broadcastMode = useBroadcastStore((s) => s.mode);
+  const termPanels = useTerminalStore((s) => s.panels);
+  const popouts = usePopoutStore((s) => s.popouts);
+  const showBroadcast = useMemo(
+    () =>
+      broadcastMode !== "off" ||
+      Object.keys(termPanels).some((id) => !popouts[id]),
+    [broadcastMode, popouts, termPanels]
+  );
+
+  const handleBroadcastMenuOpenChange = useCallback((open: boolean) => {
+    useRdpStore.getState().setOcclusionReason("broadcastMenu", open);
+  }, []);
 
   const hasAvailableUpdate = updaterStatus.state === "available";
   const hasReadyUpdate = updaterStatus.state === "ready";
@@ -325,8 +342,8 @@ export function TitleBar({
         )}
       </div>
 
-      {/* Center: Quick Switcher Pill */}
-      <div className="flex flex-1 items-center justify-center px-4">
+      {/* Center: Quick Switcher Pill & Broadcast Control */}
+      <div className="flex flex-1 items-center justify-center gap-2 px-4">
         <button
           type="button"
           onClick={onOpenQuickSwitcher}
@@ -341,6 +358,12 @@ export function TitleBar({
             {formatKeyCombo(quickSwitcherCombo)}
           </kbd>
         </button>
+        {showBroadcast && (
+          <BroadcastControl
+            variant="titlebar"
+            onOpenChange={handleBroadcastMenuOpenChange}
+          />
+        )}
       </div>
 
       {/* Right: Native-style Window Caption Buttons */}

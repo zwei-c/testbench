@@ -8,6 +8,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"testbench/internal/ssh"
 	"testbench/internal/store"
 	"testbench/internal/vnc"
 )
@@ -52,6 +53,13 @@ func (s *Server) handleCreateVNCSession(w http.ResponseWriter, r *http.Request) 
 		}
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrInvalid) {
 			writeStoreError(w, err)
+			return
+		}
+		if code := ssh.ClassifyDialErrorCode(err); code != "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": err.Error(),
+				"code":  code,
+			})
 			return
 		}
 		writeError(w, http.StatusBadGateway, err.Error())

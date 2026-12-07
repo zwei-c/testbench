@@ -243,9 +243,8 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     void get().fetchDir(hostId, cachedPath);
   },
 
-  onTerminalConnected: (hostId, sidebarExpanded) => {
+  onTerminalConnected: (hostId) => {
     const state = get();
-    const expanded = sidebarExpanded ?? !state.sidebarCollapsed;
     const host = useInventoryStore.getState().hosts.find((h) => h.id === hostId);
     if (host && !hostSupportsSftp(host)) {
       const reason = getSftpUnsupportedReason(host);
@@ -263,9 +262,6 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
 
     const targetView = state.viewsByHost[hostId];
     if (state.pinned && state.activeHostId && state.activeHostId !== hostId) {
-      if (expanded && !targetView?.unsupported) {
-        set({ sidebarMode: "sftp" });
-      }
       return;
     }
 
@@ -284,7 +280,6 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     const cachedPath = targetView?.currentPath || undefined;
     set((s) => ({
       activeHostId: hostId,
-      ...(expanded ? { sidebarMode: "sftp" as const } : {}),
       ...projectActiveView(hostId, s.viewsByHost),
     }));
     if (!alreadyActiveOrLoading) {

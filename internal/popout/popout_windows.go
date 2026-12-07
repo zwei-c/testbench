@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,10 @@ const (
 	defaultPopoutHeight = 740
 	minPopoutWidth      = 640
 	minPopoutHeight     = 480
+
+	gaRoot                  = 2
+	monitorDefaultToNearest = 2
+	vkEscape                = 0x1B
 )
 
 var (
@@ -73,7 +78,16 @@ var (
 	procShowWindow            = user32.NewProc("ShowWindow")
 	procUpdateWindow          = user32.NewProc("UpdateWindow")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
+	procSetWindowTextW        = user32.NewProc("SetWindowTextW")
 	procIsIconic              = user32.NewProc("IsIconic")
+	procGetCursorPos          = user32.NewProc("GetCursorPos")
+	procWindowFromPoint       = user32.NewProc("WindowFromPoint")
+	procGetAncestor           = user32.NewProc("GetAncestor")
+	procGetWindowThreadProcId = user32.NewProc("GetWindowThreadProcessId")
+	procGetWindowRect         = user32.NewProc("GetWindowRect")
+	procMonitorFromPoint      = user32.NewProc("MonitorFromPoint")
+	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
+	procGetAsyncKeyState      = user32.NewProc("GetAsyncKeyState")
 	procGetMessageW           = user32.NewProc("GetMessageW")
 	procTranslateMessage      = user32.NewProc("TranslateMessage")
 	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
@@ -103,6 +117,20 @@ type wndClassExW struct {
 type winPOINT struct {
 	X int32
 	Y int32
+}
+
+type winRECT struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type monitorInfo struct {
+	CbSize    uint32
+	RcMonitor winRECT
+	RcWork    winRECT
+	DwFlags   uint32
 }
 
 type winMSG struct {
@@ -146,17 +174,19 @@ var (
 )
 
 type popoutWindow struct {
-	backend         *windowsBackend
-	embedRdpMgr     *rdp.EmbedManager
-	logger          *slog.Logger
-	req             OpenRequest
-	hwnd            atomic.Uintptr
-	chromium        *edge.Chromium
-	onClosed        func()
-	closeOnce       sync.Once
-	closing         atomic.Bool
-	cancelRequested atomic.Bool
-	doneCh          chan struct{}
+	backend          *windowsBackend
+	embedRdpMgr      *rdp.EmbedManager
+	logger           *slog.Logger
+	windowID         string
+	req              OpenRequest
+	hwnd             atomic.Uintptr
+	chromium         *edge.Chromium
+	onCloseRequested func()
+	onClosed         func()
+	closeOnce        sync.Once
+	closing          atomic.Bool
+	cancelRequested  atomic.Bool
+	doneCh           chan struct{}
 }
 
 type windowsBackend struct {
@@ -208,32 +238,40 @@ func (b *windowsBackend) Open(
 	popoutURL string,
 	runtimeCfg RuntimeInjectConfig,
 	onOpened func(hwnd uintptr),
+	onCloseRequested func(),
 	onClosed func(),
 ) error {
 	if err := ensurePopoutClass(); err != nil {
 		return err
 	}
 
+	windowID := req.WindowID
+	if windowID == "" {
+		windowID = req.PanelID
+	}
+
 	readyCh := make(chan error, 1)
 	pw := &popoutWindow{
-		backend:     b,
-		embedRdpMgr: b.embedRdpMgr,
-		logger:      b.logger,
-		req:         req,
-		onClosed:    onClosed,
-		doneCh:      make(chan struct{}),
+		backend:          b,
+		embedRdpMgr:      b.embedRdpMgr,
+		logger:           b.logger,
+		windowID:         windowID,
+		req:              req,
+		onCloseRequested: onCloseRequested,
+		onClosed:         onClosed,
+		doneCh:           make(chan struct{}),
 	}
 
 	b.mu.Lock()
-	b.windows[req.PanelID] = pw
+	b.windows[windowID] = pw
 	b.mu.Unlock()
 
 	go pw.runSTA(popoutURL, runtimeCfg, readyCh)
 
 	if err := <-readyCh; err != nil {
 		b.mu.Lock()
-		if cur, ok := b.windows[req.PanelID]; ok && cur == pw {
-			delete(b.windows, req.PanelID)
+		if cur, ok := b.windows[windowID]; ok && cur == pw {
+			delete(b.windows, windowID)
 		}
 		b.mu.Unlock()
 		return err
@@ -244,9 +282,9 @@ func (b *windowsBackend) Open(
 	return nil
 }
 
-func (b *windowsBackend) Focus(panelID string) error {
+func (b *windowsBackend) Focus(windowID string) error {
 	b.mu.Lock()
-	pw, ok := b.windows[panelID]
+	pw, ok := b.windows[windowID]
 	b.mu.Unlock()
 	if !ok {
 		return store.ErrNotFound
@@ -265,9 +303,134 @@ func (b *windowsBackend) Focus(panelID string) error {
 	return nil
 }
 
-func (b *windowsBackend) Close(panelID string) {
+func (b *windowsBackend) SetTitle(windowID, title string) {
 	b.mu.Lock()
-	pw, ok := b.windows[panelID]
+	pw, ok := b.windows[windowID]
+	b.mu.Unlock()
+	if !ok || pw.closing.Load() {
+		return
+	}
+	hwnd := pw.hwnd.Load()
+	if hwnd == 0 {
+		return
+	}
+	ptr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	_, _, _ = procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(ptr)))
+}
+
+func packWinPoint(pt winPOINT) uintptr {
+	return uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
+}
+
+func clampWindowOrigin(x, y, w, h int32) (int32, int32) {
+	pt := winPOINT{X: x + w/2, Y: y + 24}
+	hm, _, _ := procMonitorFromPoint.Call(packWinPoint(pt), monitorDefaultToNearest)
+	if hm == 0 {
+		return x, y
+	}
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	ok, _, _ := procGetMonitorInfoW.Call(hm, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return x, y
+	}
+	work := mi.RcWork
+	if maxX := work.Right - w; x > maxX {
+		x = maxX
+	}
+	if x < work.Left {
+		x = work.Left
+	}
+	if maxY := work.Bottom - h; y > maxY {
+		y = maxY
+	}
+	if y < work.Top {
+		y = work.Top
+	}
+	return x, y
+}
+
+func (b *windowsBackend) InspectCursor() (CursorTarget, error) {
+	escState, _, _ := procGetAsyncKeyState.Call(vkEscape)
+	if uint16(escState)&0x8000 != 0 {
+		return CursorTarget{Kind: CursorTargetMain, Canceled: true}, nil
+	}
+
+	var pt winPOINT
+	ok, _, callErr := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	if ok == 0 {
+		return CursorTarget{}, fmt.Errorf("GetCursorPos: %w", callErr)
+	}
+
+	hwnd, _, _ := procWindowFromPoint.Call(packWinPoint(pt))
+	rootHwnd := hwnd
+	if hwnd != 0 {
+		if anc, _, _ := procGetAncestor.Call(hwnd, gaRoot); anc != 0 {
+			rootHwnd = anc
+		}
+	}
+
+	if rootHwnd != 0 {
+		hwndMapMu.Lock()
+		pw := hwndMap[rootHwnd]
+		hwndMapMu.Unlock()
+		if pw != nil && !pw.closing.Load() {
+			return CursorTarget{
+				Kind:     CursorTargetPopout,
+				WindowID: pw.windowID,
+				X:        int(pt.X),
+				Y:        int(pt.Y),
+			}, nil
+		}
+
+		var pid uint32
+		_, _, _ = procGetWindowThreadProcId.Call(rootHwnd, uintptr(unsafe.Pointer(&pid)))
+		if pid != 0 && pid == uint32(os.Getpid()) {
+			return CursorTarget{
+				Kind: CursorTargetMain,
+				X:    int(pt.X),
+				Y:    int(pt.Y),
+			}, nil
+		}
+	} else {
+		hwndMapMu.Lock()
+		var fallbackID string
+		for h, pw := range hwndMap {
+			if pw == nil || pw.closing.Load() {
+				continue
+			}
+			var r winRECT
+			if gotRect, _, _ := procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&r))); gotRect != 0 {
+				if pt.X >= r.Left && pt.X <= r.Right && pt.Y >= r.Top && pt.Y <= r.Bottom {
+					fallbackID = pw.windowID
+					break
+				}
+			}
+		}
+		hwndMapMu.Unlock()
+		if fallbackID != "" {
+			return CursorTarget{
+				Kind:     CursorTargetPopout,
+				WindowID: fallbackID,
+				X:        int(pt.X),
+				Y:        int(pt.Y),
+			}, nil
+		}
+	}
+
+	return CursorTarget{
+		Kind: CursorTargetOutside,
+		X:    int(pt.X),
+		Y:    int(pt.Y),
+	}, nil
+}
+
+func (b *windowsBackend) Close(windowID string) {
+	b.mu.Lock()
+	pw, ok := b.windows[windowID]
 	b.mu.Unlock()
 	if !ok {
 		return
@@ -306,8 +469,8 @@ func (b *windowsBackend) CloseAll() {
 func (pw *popoutWindow) notifyClosed() {
 	pw.closeOnce.Do(func() {
 		pw.backend.mu.Lock()
-		if cur, ok := pw.backend.windows[pw.req.PanelID]; ok && cur == pw {
-			delete(pw.backend.windows, pw.req.PanelID)
+		if cur, ok := pw.backend.windows[pw.windowID]; ok && cur == pw {
+			delete(pw.backend.windows, pw.windowID)
 		}
 		pw.backend.mu.Unlock()
 		if pw.onClosed != nil {
@@ -332,13 +495,21 @@ func (pw *popoutWindow) runSTA(
 	classPtr, _ := windows.UTF16PtrFromString(popoutWindowClass)
 	titlePtr, _ := windows.UTF16PtrFromString(pw.req.Title)
 
+	winX := cwUseDefault
+	winY := cwUseDefault
+	if pw.req.X != nil && pw.req.Y != nil {
+		cx, cy := clampWindowOrigin(int32(*pw.req.X), int32(*pw.req.Y), defaultPopoutWidth, defaultPopoutHeight)
+		winX = uintptr(uint32(cx))
+		winY = uintptr(uint32(cy))
+	}
+
 	hwnd, _, callErr := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(classPtr)),
 		uintptr(unsafe.Pointer(titlePtr)),
 		uintptr(wsOverlappedWindow|wsClipChildren),
-		cwUseDefault,
-		cwUseDefault,
+		winX,
+		winY,
 		uintptr(defaultPopoutWidth),
 		uintptr(defaultPopoutHeight),
 		0,
@@ -518,6 +689,10 @@ func popoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintpt
 			}
 
 		case wmClose:
+			if pw.req.Kind == KindSSH && !pw.cancelRequested.Load() && pw.chromium != nil && pw.onCloseRequested != nil {
+				go pw.onCloseRequested()
+				return 0
+			}
 			if !pw.closing.CompareAndSwap(false, true) {
 				return 0
 			}

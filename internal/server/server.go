@@ -259,7 +259,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth-challenges/{id}", s.handleRespondAuthChallenge)
 
 	s.mux.HandleFunc("POST /api/popout/open", s.handlePopoutOpen)
+	s.mux.HandleFunc("POST /api/popout/drop-at-cursor", s.handlePopoutDropAtCursor)
 	s.mux.HandleFunc("POST /api/popout/{panelId}/focus", s.handlePopoutFocus)
+	s.mux.HandleFunc("PUT /api/popout/{panelId}/session", s.handlePopoutUpdateSession)
+	s.mux.HandleFunc("DELETE /api/popout/windows/{windowId}", s.handlePopoutCloseWindow)
 	s.mux.HandleFunc("DELETE /api/popout/{panelId}", s.handlePopoutClose)
 	s.mux.HandleFunc("GET /api/popout/events", s.handlePopoutEvents)
 

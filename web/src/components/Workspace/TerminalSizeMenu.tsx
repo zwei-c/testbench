@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, RefreshCw } from "lucide-react";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
+import { clampMenuPosition } from "../../utils/sftpHelpers";
 import {
   TERMINAL_SIZE_PRESETS,
   parseFixedSizeMode,
@@ -19,7 +21,11 @@ export function TerminalSizeMenu({
   onOpenChange,
 }: TerminalSizeMenuProps) {
   const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(
+    null
+  );
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
 
@@ -48,12 +54,14 @@ export function TerminalSizeMenu({
     if (!open) return;
 
     function onMouseDown(e: MouseEvent) {
+      const target = e.target as Node;
       if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
+        triggerRef.current?.contains(target) ||
+        menuRef.current?.contains(target)
       ) {
-        setOpen(false);
+        return;
       }
+      setOpen(false);
     }
 
     function onKeyDown(e: KeyboardEvent) {
@@ -65,13 +73,40 @@ export function TerminalSizeMenu({
       }
     }
 
+    function onBlur() {
+      setOpen(false);
+    }
+
     document.addEventListener("mousedown", onMouseDown, true);
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onBlur);
     return () => {
       document.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onBlur);
     };
   }, [open, panelId]);
+
+  function handleToggle() {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect) {
+      setMenuPos(
+        clampMenuPosition(
+          rect.right - 256,
+          rect.bottom + 4,
+          window.innerWidth,
+          window.innerHeight,
+          256,
+          330
+        )
+      );
+    }
+    setOpen(true);
+  }
 
   const triggerClass =
     variant === "topbar"
@@ -87,10 +122,11 @@ export function TerminalSizeMenu({
         }`;
 
   return (
-    <div ref={containerRef} className="relative">
+    <>
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={handleToggle}
         aria-haspopup="menu"
         aria-expanded={open}
         title="終端機畫面尺寸與 SOL 鎖定模式"
@@ -101,74 +137,79 @@ export function TerminalSizeMenu({
         <ChevronDown aria-hidden="true" className="h-3 w-3 shrink-0" />
       </button>
 
-      {open && (
-        <div
-          role="menu"
-          aria-label="終端機畫面尺寸"
-          className="absolute top-full right-0 z-30 mt-1 w-64 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl ring-1 ring-[var(--border-highlight)]"
-        >
-          <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
-            終端尺寸 / SOL 序列鎖定
-          </div>
-          {TERMINAL_SIZE_PRESETS.map((preset) => {
-            const active = preset.mode === sizeMode;
-            return (
-              <button
-                key={preset.mode}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                onClick={() => {
-                  terminalRegistry.setSizeMode(panelId, preset.mode);
-                  setOpen(false);
-                }}
-                className={`flex w-full items-start gap-2 rounded px-2 py-1.5 text-left transition-colors ${
-                  active
-                    ? "bg-[var(--accent)]/15 text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[var(--accent)]">
-                  {active && <Check aria-hidden="true" className="h-3.5 w-3.5" />}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs font-medium">
-                    {preset.label}
-                  </span>
-                  <span className="block text-[10px] text-[var(--text-muted)]">
-                    {preset.description}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-
-          <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              terminalRegistry.forceResyncAndRedraw(panelId);
-              setOpen(false);
-            }}
-            className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      {open &&
+        menuPos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label="終端機畫面尺寸"
+            style={{ left: menuPos.left, top: menuPos.top }}
+            className="fixed z-[100] w-64 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl ring-1 ring-[var(--border-highlight)]"
           >
-            <RefreshCw
-              aria-hidden="true"
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
-            />
-            <span className="min-w-0 flex-1">
-              <span className="block text-xs font-medium text-[var(--text-primary)]">
-                強制同步尺寸並重繪
+            <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
+              終端尺寸 / SOL 序列鎖定（依主機記住）
+            </div>
+            {TERMINAL_SIZE_PRESETS.map((preset) => {
+              const active = preset.mode === sizeMode;
+              return (
+                <button
+                  key={preset.mode}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  onClick={() => {
+                    terminalRegistry.setSizeMode(panelId, preset.mode);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-start gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                    active
+                      ? "bg-[var(--accent)]/15 text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[var(--accent)]">
+                    {active && <Check aria-hidden="true" className="h-3.5 w-3.5" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-medium">
+                      {preset.label}
+                    </span>
+                    <span className="block text-[10px] text-[var(--text-muted)]">
+                      {preset.description}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                terminalRegistry.forceResyncAndRedraw(panelId);
+                setOpen(false);
+              }}
+              className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <RefreshCw
+                aria-hidden="true"
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-medium text-[var(--text-primary)]">
+                  強制同步尺寸並重繪
+                </span>
+                <span className="block text-[10px] text-[var(--text-muted)]">
+                  清除字形快取並重新傳送 PTY 視窗大小
+                </span>
               </span>
-              <span className="block text-[10px] text-[var(--text-muted)]">
-                清除字形快取並重新傳送 PTY 視窗大小
-              </span>
-            </span>
-          </button>
-        </div>
-      )}
-    </div>
+            </button>
+          </div>,
+          document.body
+        )}
+    </>
   );
 }

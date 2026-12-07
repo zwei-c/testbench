@@ -15,9 +15,13 @@ func newPlatformBackend(_ *rdp.EmbedManager, _ *slog.Logger) Backend {
 }
 
 func (unsupportedBackend) Supported() bool { return false }
-func (unsupportedBackend) Open(_ OpenRequest, _ string, _ RuntimeInjectConfig, _ func(uintptr), _ func()) error {
+func (unsupportedBackend) Open(_ OpenRequest, _ string, _ RuntimeInjectConfig, _ func(uintptr), _ func(), _ func()) error {
 	return ErrUnsupportedPlatform
 }
 func (unsupportedBackend) Focus(_ string) error { return ErrUnsupportedPlatform }
-func (unsupportedBackend) Close(_ string)       {}
+func (unsupportedBackend) SetTitle(_, _ string) {}
+func (unsupportedBackend) InspectCursor() (CursorTarget, error) {
+	return CursorTarget{}, ErrUnsupportedPlatform
+}
+func (unsupportedBackend) Close(_ string) {}
 func (unsupportedBackend) CloseAll()            {}

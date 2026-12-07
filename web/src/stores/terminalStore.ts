@@ -14,6 +14,9 @@ export interface TerminalPanelMeta {
   sizeMode: TerminalSizeMode;
   cols: number;
   rows: number;
+  autoReconnectActive?: boolean;
+  autoReconnectAttempt?: number;
+  autoReconnectNextAt?: number | null;
 }
 
 interface TerminalStoreState {
