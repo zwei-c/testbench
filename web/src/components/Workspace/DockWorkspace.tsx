@@ -247,7 +247,36 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
     for (const d of dockDisposablesRef.current) {
       d.dispose();
     }
+    let layoutTimer: number | null = null;
+    let layoutRaf: number | null = null;
     dockDisposablesRef.current = [
+      api.onDidLayoutChange(() => {
+        if (layoutTimer !== null) {
+          window.clearTimeout(layoutTimer);
+        }
+        layoutTimer = window.setTimeout(() => {
+          layoutTimer = null;
+          if (layoutRaf !== null) {
+            window.cancelAnimationFrame(layoutRaf);
+          }
+          layoutRaf = window.requestAnimationFrame(() => {
+            layoutRaf = null;
+            terminalRegistry.fitAllVisible();
+          });
+        }, 60);
+      }),
+      {
+        dispose: () => {
+          if (layoutTimer !== null) {
+            window.clearTimeout(layoutTimer);
+            layoutTimer = null;
+          }
+          if (layoutRaf !== null) {
+            window.cancelAnimationFrame(layoutRaf);
+            layoutRaf = null;
+          }
+        },
+      },
       api.onDidRemovePanel((panel) => {
         const notifyIfAllSftpPanelsClosed = () => {
           const remainingTerm = Object.keys(
@@ -333,11 +362,23 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
 
   // Ensure resize updates all visible panels when window resizes
   useEffect(() => {
+    let winResizeRaf: number | null = null;
+    let winResizeTimer: number | null = null;
     function onWinResize() {
-      const panels = useTerminalStore.getState().panels;
-      for (const id of Object.keys(panels)) {
-        terminalRegistry.fitAndSync(id);
+      if (winResizeRaf !== null) {
+        window.cancelAnimationFrame(winResizeRaf);
       }
+      winResizeRaf = window.requestAnimationFrame(() => {
+        winResizeRaf = null;
+        terminalRegistry.fitAllVisible();
+      });
+      if (winResizeTimer !== null) {
+        window.clearTimeout(winResizeTimer);
+      }
+      winResizeTimer = window.setTimeout(() => {
+        winResizeTimer = null;
+        terminalRegistry.fitAllVisible();
+      }, 80);
     }
     window.addEventListener("resize", onWinResize);
 
@@ -354,6 +395,12 @@ export function DockWorkspace({ onReady, onNewHost }: DockWorkspaceProps) {
         d.dispose();
       }
       dockDisposablesRef.current = [];
+      if (winResizeRaf !== null) {
+        window.cancelAnimationFrame(winResizeRaf);
+      }
+      if (winResizeTimer !== null) {
+        window.clearTimeout(winResizeTimer);
+      }
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("dragstart", onDragStart, true);
       window.removeEventListener("dragend", onDragEnd, true);

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { SessionState } from "../api/types";
+import type { TerminalSizeMode } from "../utils/terminalSizing";
 
 export interface TerminalPanelMeta {
   panelId: string;
@@ -10,6 +11,9 @@ export interface TerminalPanelMeta {
   status: SessionState;
   banner: string;
   errorMessage: string;
+  sizeMode: TerminalSizeMode;
+  cols: number;
+  rows: number;
 }
 
 interface TerminalStoreState {

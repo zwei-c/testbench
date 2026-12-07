@@ -28,6 +28,7 @@ import { AuthChallengeModal } from "../Modals/AuthChallengeModal";
 import { EditSyncToast } from "../Sidebar/EditSyncToast";
 import { SftpPane } from "../Sidebar/SftpPane";
 import { SearchBar } from "../Workspace/SearchBar";
+import { TerminalSizeMenu } from "../Workspace/TerminalSizeMenu";
 
 interface PopoutParams {
   kind: PopoutKind;
@@ -452,20 +453,23 @@ export function PopoutApp() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           {kind === "ssh" && (
-            <button
-              type="button"
-              onClick={toggleSearch}
-              title="搜尋終端輸出 (Ctrl+Shift+F)"
-              aria-label="搜尋終端輸出"
-              className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
-                searchOpen
-                  ? "bg-[var(--accent)]/20 text-[var(--accent)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Search aria-hidden="true" className="h-3 w-3" />
-              搜尋
-            </button>
+            <>
+              <TerminalSizeMenu panelId={panelId} variant="topbar" />
+              <button
+                type="button"
+                onClick={toggleSearch}
+                title="搜尋終端輸出 (Ctrl+Shift+F)"
+                aria-label="搜尋終端輸出"
+                className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+                  searchOpen
+                    ? "bg-[var(--accent)]/20 text-[var(--accent)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Search aria-hidden="true" className="h-3 w-3" />
+                搜尋
+              </button>
+            </>
           )}
           <button
             type="button"

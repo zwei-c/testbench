@@ -11,6 +11,7 @@
   - 支援 **資料夾層級 Jump Host 繼承**（最多 5 層跳板），SSH 終端、SFTP、RDP 與 VNC 全數共用統一的 SSH 跳板連線池與 **2FA/TOTP 防重放機制**（開過跳板後免重複輸入驗證碼）。
 - **SSH 終端與分屏工作區**
   - 基於 `xterm.js`（WebGL 加速、終端搜尋、字體縮放）與 `Dockview` 多分頁自由分屏，並支援彈出為原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）。
+  - 支援自動適應視窗與固定欄列模式（SOL `80×24` / `80×25` / `100×31`、`132×43`）及一鍵重新同步遠端 PTY 畫面尺寸。
   - 支援斷線 60 秒內 RingBuffer 自動接回，保留最後畫面輸出。
 - **側邊欄 SFTP 檔案管理與外部編輯同步**
   - 連上 SSH、Linux VNC 或已設定獨立 SSH／SFTP 後端的 RDP（xRDP）分頁後自動同步開啟並跟隨目前作用中主機（支援釘選切換）。
@@ -98,7 +99,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.0`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.1`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

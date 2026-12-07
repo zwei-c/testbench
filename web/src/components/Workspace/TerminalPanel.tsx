@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { isDesktop } from "../../runtime/desktop";
 import { usePopoutStore } from "../../stores/popoutStore";
+import { useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
@@ -20,6 +21,7 @@ import {
   unregisterReconnectTarget,
 } from "../../utils/reconnectRegistry";
 import { SearchBar } from "./SearchBar";
+import { TerminalSizeMenu } from "./TerminalSizeMenu";
 
 export interface TerminalPanelParams {
   panelId: string;
@@ -52,6 +54,10 @@ export function TerminalPanel({
     setSearchOpen((prev) => !prev);
   }, []);
 
+  const handleSizeMenuOpenChange = useCallback((open: boolean) => {
+    useRdpStore.getState().setOcclusionReason("termSizeMenu", open);
+  }, []);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -59,16 +65,27 @@ export function TerminalPanel({
     terminalRegistry.attachDom(params.panelId, el, toggleSearch);
 
     let debounceTimer: number | null = null;
-    const observer = new ResizeObserver(() => {
+    const scheduleFit = () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
       debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
         terminalRegistry.fitAndSync(params.panelId);
       }, 50);
-    });
+    };
+
+    const observer = new ResizeObserver(scheduleFit);
     observer.observe(el);
 
+    const dimSub = panelApi.onDidDimensionsChange(scheduleFit);
+    const visSub = panelApi.onDidVisibilityChange((ev) => {
+      if (ev.isVisible) {
+        requestAnimationFrame(() => {
+          terminalRegistry.fitAndSync(params.panelId);
+        });
+      }
+    });
     const activeSub = panelApi.onDidActiveChange((ev) => {
       if (ev.isActive) {
         requestAnimationFrame(() => {
@@ -83,6 +100,8 @@ export function TerminalPanel({
         window.clearTimeout(debounceTimer);
       }
       observer.disconnect();
+      dimSub.dispose();
+      visSub.dispose();
       activeSub.dispose();
       terminalRegistry.detachDom(params.panelId, el);
     };
@@ -236,6 +255,11 @@ export function TerminalPanel({
       {/* Subtle top-right action triggers */}
       {!popoutInfo && !searchOpen && !isDetached && !isDisconnected && (
         <div className="absolute top-2 right-3 z-10 flex items-center gap-1">
+          <TerminalSizeMenu
+            panelId={params.panelId}
+            variant="overlay"
+            onOpenChange={handleSizeMenuOpenChange}
+          />
           {canPopout && (
             <button
               type="button"

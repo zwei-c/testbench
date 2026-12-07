@@ -33,7 +33,7 @@ type WSSubscriber struct {
 // NewWSSubscriber creates a subscriber with a bounded outbound queue.
 func NewWSSubscriber() *WSSubscriber {
 	return &WSSubscriber{
-		Send:   make(chan WSFrame, 512),
+		Send:   make(chan WSFrame, 1024),
 		closed: make(chan struct{}),
 	}
 }

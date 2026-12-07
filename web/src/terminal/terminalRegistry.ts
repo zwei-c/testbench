@@ -14,6 +14,12 @@ import { useSettingsStore } from "../stores/settingsStore";
 import { useSftpStore } from "../stores/sftpStore";
 import { useTerminalStore } from "../stores/terminalStore";
 import { matchesKeyCombo } from "../utils/keybindings";
+import {
+  computeFixedFontSize,
+  parseFixedSizeMode,
+  shouldSendPtyResize,
+  type TerminalSizeMode,
+} from "../utils/terminalSizing";
 
 async function readClipboardTextSafely(): Promise<string> {
   try {
@@ -41,23 +47,29 @@ interface TerminalInstance {
   sessionId: string | null;
 
   root: HTMLDivElement;
+  stage: HTMLDivElement;
   term: Terminal;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
   webglAddon: WebglAddon | null;
   webglInitialized: boolean;
+  opened: boolean;
+  sizeMode: TerminalSizeMode;
 
   ws: WebSocket | null;
   pingTimer: number | null;
   retryTimer: number | null;
+  nudgeTimer: number | null;
   retryAttempt: number;
   retryStartedAt: number;
   intentionalClose: boolean;
   serverTerminated: boolean;
   expectReplayReset: boolean;
   isInitialReattach: boolean;
-  lastCols: number;
-  lastRows: number;
+  lastSentCols: number;
+  lastSentRows: number;
+  domReadyPromise: Promise<void>;
+  resolveDomReady: (() => void) | null;
   onToggleSearch?: () => void;
 }
 
@@ -86,6 +98,39 @@ class TerminalRegistry {
   private instances = new Map<string, TerminalInstance>();
   private fontSize = loadFontSize();
 
+  constructor() {
+    if (typeof window !== "undefined") {
+      this.watchDevicePixelRatio();
+    }
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        this.refreshAllOpenedMetrics();
+      });
+    }
+  }
+
+  private watchDevicePixelRatio() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    const onChange = () => {
+      this.refreshAllOpenedMetrics();
+      this.watchDevicePixelRatio();
+    };
+    mq.addEventListener("change", onChange, { once: true });
+  }
+
+  private refreshAllOpenedMetrics() {
+    for (const [id, inst] of this.instances) {
+      if (!inst.opened) continue;
+      inst.webglAddon?.clearTextureAtlas();
+      inst.term.clearTextureAtlas();
+      this.fitAndSync(id);
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    }
+  }
+
   private setFontSize(nextSize: number) {
     const clamped = Math.max(
       MIN_TERM_FONT_SIZE,
@@ -98,7 +143,10 @@ class TerminalRegistry {
       // Ignore localStorage errors.
     }
     for (const [id, inst] of this.instances) {
-      inst.term.options.fontSize = clamped;
+      if (parseFixedSizeMode(inst.sizeMode) === null) {
+        inst.term.options.fontSize = clamped;
+      }
+      inst.webglAddon?.clearTextureAtlas();
       this.fitAndSync(id);
     }
   }
@@ -116,13 +164,18 @@ class TerminalRegistry {
 
     const root = document.createElement("div");
     root.className = "xterm-mount-root";
+    const stage = document.createElement("div");
+    stage.className = "xterm-mount-stage";
+    root.appendChild(stage);
 
     const term = new Terminal({
       cursorBlink: true,
       fontFamily:
-        "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+        "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'Consolas', ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: this.fontSize,
-      lineHeight: 1.3,
+      lineHeight: 1.0,
+      customGlyphs: true,
+      rescaleOverlappingGlyphs: true,
       scrollback: 10000,
       allowProposedApi: true,
       theme: {
@@ -157,7 +210,11 @@ class TerminalRegistry {
     term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
     term.loadAddon(webLinksAddon);
-    term.open(root);
+
+    let resolveDomReady: (() => void) | null = null;
+    const domReadyPromise = new Promise<void>((resolve) => {
+      resolveDomReady = resolve;
+    });
 
     const inst: TerminalInstance = {
       panelId,
@@ -166,22 +223,28 @@ class TerminalRegistry {
       hostAddress,
       sessionId: null,
       root,
+      stage,
       term,
       fitAddon,
       searchAddon,
       webglAddon: null,
       webglInitialized: false,
+      opened: false,
+      sizeMode: "auto",
       ws: null,
       pingTimer: null,
       retryTimer: null,
+      nudgeTimer: null,
       retryAttempt: 0,
       retryStartedAt: 0,
       intentionalClose: false,
       serverTerminated: false,
       expectReplayReset: false,
       isInitialReattach: false,
-      lastCols: 0,
-      lastRows: 0,
+      lastSentCols: 0,
+      lastSentRows: 0,
+      domReadyPromise,
+      resolveDomReady,
     };
 
     term.onData((data) => {
@@ -306,6 +369,9 @@ class TerminalRegistry {
       status: "connecting",
       banner: "",
       errorMessage: "",
+      sizeMode: "auto",
+      cols: 0,
+      rows: 0,
     });
 
     return inst;
@@ -343,6 +409,8 @@ class TerminalRegistry {
     inst.expectReplayReset = false;
     inst.isInitialReattach = false;
     inst.retryAttempt = 0;
+    inst.lastSentCols = 0;
+    inst.lastSentRows = 0;
 
     useTerminalStore.getState().updatePanel(panelId, {
       status: "connecting",
@@ -353,8 +421,29 @@ class TerminalRegistry {
       inst.term.writeln("\r\n\x1b[90m--- 正在重新連線 ---\x1b[0m");
     }
 
-    const cols = inst.term.cols > 0 ? inst.term.cols : 120;
-    const rows = inst.term.rows > 0 ? inst.term.rows : 40;
+    if (!inst.opened) {
+      await Promise.race([
+        inst.domReadyPromise,
+        new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 250);
+        }),
+      ]);
+      if (inst.intentionalClose || !this.instances.has(panelId)) {
+        return;
+      }
+    }
+
+    const fixed = parseFixedSizeMode(inst.sizeMode);
+    const cols = fixed
+      ? fixed.cols
+      : inst.opened && inst.term.cols > 0
+        ? inst.term.cols
+        : 120;
+    const rows = fixed
+      ? fixed.rows
+      : inst.opened && inst.term.rows > 0
+        ? inst.term.rows
+        : 40;
 
     try {
       const res = await api.createSession(hostId, cols, rows);
@@ -368,6 +457,9 @@ class TerminalRegistry {
         banner: res.remote_banner,
       });
       this.openWebSocket(inst, res.session_id, false);
+      // Record initial PTY dimensions after openWebSocket reset so ws.onopen only sends resize if pane changed.
+      inst.lastSentCols = cols;
+      inst.lastSentRows = rows;
     } catch (err) {
       if (inst.intentionalClose || !this.instances.has(panelId)) {
         return;
@@ -398,6 +490,8 @@ class TerminalRegistry {
     inst.expectReplayReset = true;
     inst.isInitialReattach = true;
     inst.retryAttempt = 0;
+    inst.lastSentCols = 0;
+    inst.lastSentRows = 0;
 
     useTerminalStore.getState().updatePanel(panelId, {
       sessionId,
@@ -444,6 +538,8 @@ class TerminalRegistry {
     inst.isInitialReattach = false;
     inst.expectReplayReset = true;
     inst.retryAttempt = 0;
+    inst.lastSentCols = 0;
+    inst.lastSentRows = 0;
 
     useTerminalStore.getState().updatePanel(panelId, {
       status: "connecting",
@@ -459,6 +555,8 @@ class TerminalRegistry {
     sessionId: string,
     isReattach: boolean
   ) {
+    inst.lastSentCols = 0;
+    inst.lastSentRows = 0;
     const ws = new WebSocket(wsUrl(`/ws/sessions/${encodeURIComponent(sessionId)}`));
     ws.binaryType = "arraybuffer";
     inst.ws = ws;
@@ -471,7 +569,7 @@ class TerminalRegistry {
       inst.retryAttempt = 0;
       inst.retryStartedAt = 0;
       this.startPing(inst);
-      this.fitAndSync(inst.panelId, true);
+      this.fitAndSync(inst.panelId, isReattach);
     };
 
     ws.onmessage = (ev: MessageEvent) => {
@@ -578,6 +676,48 @@ class TerminalRegistry {
     }, delayMs);
   }
 
+  private ensureOpened(inst: TerminalInstance): boolean {
+    if (inst.opened) {
+      return true;
+    }
+    if (
+      !inst.root.isConnected ||
+      inst.root.clientWidth <= 0 ||
+      inst.root.clientHeight <= 0 ||
+      inst.stage.clientWidth <= 0 ||
+      inst.stage.clientHeight <= 0
+    ) {
+      return false;
+    }
+
+    inst.term.open(inst.stage);
+    inst.opened = true;
+
+    if (!inst.webglInitialized) {
+      inst.webglInitialized = true;
+      try {
+        const wg = new WebglAddon();
+        wg.onContextLoss(() => {
+          wg.dispose();
+          const cur = this.instances.get(inst.panelId);
+          if (cur) {
+            cur.webglAddon = null;
+            this.fitAndSync(inst.panelId);
+            if (cur.opened) {
+              cur.term.refresh(0, Math.max(0, cur.term.rows - 1));
+            }
+          }
+        });
+        inst.term.loadAddon(wg);
+        inst.webglAddon = wg;
+      } catch {
+        inst.webglAddon = null;
+      }
+    }
+
+    return true;
+  }
+
   attachDom(
     panelId: string,
     hostEl: HTMLElement,
@@ -589,26 +729,16 @@ class TerminalRegistry {
     if (inst.root.parentElement !== hostEl) {
       hostEl.appendChild(inst.root);
     }
-    if (!inst.webglInitialized) {
-      inst.webglInitialized = true;
-      try {
-        const wg = new WebglAddon();
-        wg.onContextLoss(() => {
-          wg.dispose();
-          const cur = this.instances.get(panelId);
-          if (cur) {
-            cur.webglAddon = null;
-          }
-        });
-        inst.term.loadAddon(wg);
-        inst.webglAddon = wg;
-      } catch {
-        inst.webglAddon = null;
-      }
-    }
+    this.fitAndSync(panelId);
     requestAnimationFrame(() => {
+      if (this.instances.get(panelId) !== inst || inst.root.parentElement !== hostEl) {
+        return;
+      }
       this.fitAndSync(panelId);
-      inst.term.focus();
+      if (inst.opened) {
+        inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+        inst.term.focus();
+      }
     });
   }
 
@@ -620,28 +750,175 @@ class TerminalRegistry {
     }
   }
 
+  fitAllVisible() {
+    for (const id of this.instances.keys()) {
+      this.fitAndSync(id);
+    }
+  }
+
+  setSizeMode(panelId: string, mode: TerminalSizeMode) {
+    const inst = this.instances.get(panelId);
+    if (!inst) return;
+    inst.sizeMode = mode;
+    inst.root.classList.toggle("xterm-mount-root--fixed", parseFixedSizeMode(mode) !== null);
+    useTerminalStore.getState().updatePanel(panelId, { sizeMode: mode });
+    inst.webglAddon?.clearTextureAtlas();
+    this.fitAndSync(panelId, true);
+    if (inst.opened) {
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+      inst.term.focus();
+    }
+  }
+
+  forceResyncAndRedraw(panelId: string) {
+    const inst = this.instances.get(panelId);
+    if (!inst) return;
+    inst.webglAddon?.clearTextureAtlas();
+    if (inst.opened) {
+      inst.term.clearTextureAtlas();
+    }
+    this.fitAndSync(panelId, true);
+    if (inst.opened) {
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    }
+    if (
+      inst.ws &&
+      inst.ws.readyState === WebSocket.OPEN &&
+      inst.term.cols > 2 &&
+      inst.term.rows > 0
+    ) {
+      if (inst.nudgeTimer !== null) {
+        window.clearTimeout(inst.nudgeTimer);
+        inst.nudgeTimer = null;
+      }
+      const targetCols = inst.term.cols;
+      const targetRows = inst.term.rows;
+      inst.ws.send(
+        JSON.stringify({ type: "resize", cols: targetCols - 1, rows: targetRows })
+      );
+      inst.nudgeTimer = window.setTimeout(() => {
+        inst.nudgeTimer = null;
+        if (this.instances.get(panelId) !== inst) return;
+        if (inst.ws && inst.ws.readyState === WebSocket.OPEN) {
+          inst.ws.send(
+            JSON.stringify({ type: "resize", cols: targetCols, rows: targetRows })
+          );
+          inst.lastSentCols = targetCols;
+          inst.lastSentRows = targetRows;
+        }
+      }, 40);
+    }
+    if (inst.opened) {
+      inst.term.focus();
+    }
+  }
+
   fitAndSync(panelId: string, force = false) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
-    const parent = inst.root.parentElement;
-    if (!parent || parent.clientWidth <= 0 || parent.clientHeight <= 0) {
+    if (!inst.root.isConnected || inst.root.clientWidth <= 0 || inst.root.clientHeight <= 0) {
       return;
     }
-    try {
-      inst.fitAddon.fit();
-    } catch {
+    if (!this.ensureOpened(inst)) {
       return;
     }
+
+    const fixed = parseFixedSizeMode(inst.sizeMode);
+    if (fixed) {
+      const rootStyle = window.getComputedStyle(inst.root);
+      const padX =
+        (parseFloat(rootStyle.paddingLeft) || 0) +
+        (parseFloat(rootStyle.paddingRight) || 0);
+      const padY =
+        (parseFloat(rootStyle.paddingTop) || 0) +
+        (parseFloat(rootStyle.paddingBottom) || 0);
+      const availableWidth = Math.max(0, inst.root.clientWidth - padX);
+      const availableHeight = Math.max(0, inst.root.clientHeight - padY);
+
+      const core = (inst.term as unknown as {
+        _core?: {
+          _renderService?: {
+            dimensions?: { css?: { cell?: { width?: number; height?: number } } };
+          };
+          viewport?: { scrollBarWidth?: number };
+        };
+      })._core;
+      const cellCss = core?._renderService?.dimensions?.css?.cell;
+      const currentFs =
+        inst.term.options.fontSize || this.fontSize || DEFAULT_TERM_FONT_SIZE;
+      const cellWidthPerPx =
+        cellCss?.width && cellCss.width > 0 && currentFs > 0
+          ? cellCss.width / currentFs
+          : 0.6;
+      const cellHeightPerPx =
+        cellCss?.height && cellCss.height > 0 && currentFs > 0
+          ? cellCss.height / currentFs
+          : 1.2;
+      const scrollbarWidth =
+        inst.term.options.scrollback === 0
+          ? 0
+          : (core?.viewport?.scrollBarWidth ?? 6);
+
+      const nextFontSize = computeFixedFontSize({
+        availableWidth,
+        availableHeight,
+        targetCols: fixed.cols,
+        targetRows: fixed.rows,
+        cellWidthPerPx,
+        cellHeightPerPx,
+        scrollbarWidth,
+        maxFontSize: this.fontSize,
+        minFontSize: 8,
+      });
+
+      if (inst.term.options.fontSize !== nextFontSize) {
+        inst.term.options.fontSize = nextFontSize;
+        inst.webglAddon?.clearTextureAtlas();
+      }
+      if (inst.term.cols !== fixed.cols || inst.term.rows !== fixed.rows) {
+        inst.term.resize(fixed.cols, fixed.rows);
+      }
+    } else {
+      if (inst.term.options.fontSize !== this.fontSize) {
+        inst.term.options.fontSize = this.fontSize;
+        inst.webglAddon?.clearTextureAtlas();
+      }
+      if (inst.stage.clientWidth <= 0 || inst.stage.clientHeight <= 0) {
+        return;
+      }
+      try {
+        inst.fitAddon.fit();
+      } catch {
+        return;
+      }
+    }
+
+    inst.resolveDomReady?.();
+    inst.resolveDomReady = null;
+
     const cols = inst.term.cols;
     const rows = inst.term.rows;
     if (cols <= 0 || rows <= 0) return;
-    if (!force && cols === inst.lastCols && rows === inst.lastRows) {
-      return;
+
+    const meta = useTerminalStore.getState().panels[panelId];
+    if (meta && (meta.cols !== cols || meta.rows !== rows)) {
+      useTerminalStore.getState().updatePanel(panelId, { cols, rows });
     }
-    inst.lastCols = cols;
-    inst.lastRows = rows;
-    if (inst.ws && inst.ws.readyState === WebSocket.OPEN) {
-      inst.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+
+    const wsOpen = Boolean(inst.ws && inst.ws.readyState === WebSocket.OPEN);
+    if (
+      shouldSendPtyResize({
+        wsOpen,
+        cols,
+        rows,
+        lastSentCols: inst.lastSentCols,
+        lastSentRows: inst.lastSentRows,
+        force,
+      })
+    ) {
+      inst.ws!.send(JSON.stringify({ type: "resize", cols, rows }));
+      inst.lastSentCols = cols;
+      inst.lastSentRows = rows;
     }
   }
 
@@ -670,6 +947,8 @@ class TerminalRegistry {
     if (!inst) return;
 
     inst.intentionalClose = true;
+    inst.resolveDomReady?.();
+    inst.resolveDomReady = null;
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
@@ -709,6 +988,10 @@ class TerminalRegistry {
     if (inst.retryTimer !== null) {
       window.clearTimeout(inst.retryTimer);
       inst.retryTimer = null;
+    }
+    if (inst.nudgeTimer !== null) {
+      window.clearTimeout(inst.nudgeTimer);
+      inst.nudgeTimer = null;
     }
   }
 

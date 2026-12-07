@@ -164,17 +164,46 @@ optgroup {
   background: var(--accent);
 }
 
-/* Xterm container sizing */
+/* Xterm container sizing: keep padding on outer wrapper so FitAddon measures zero-padding stage */
 .xterm-mount-root {
   width: 100%;
   height: 100%;
   padding: 6px 8px;
+  overflow: hidden;
   background-color: var(--bg-terminal);
 }
 
-.xterm-mount-root .xterm {
+.xterm-mount-root--fixed {
+  overflow: auto;
+}
+
+.xterm-mount-stage {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  overflow: hidden;
+}
+
+.xterm-mount-root--fixed .xterm-mount-stage {
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  overflow: visible;
+}
+
+.xterm-mount-stage .xterm {
   height: 100%;
   width: 100%;
+}
+
+.xterm-mount-root--fixed .xterm-mount-stage .xterm {
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
 }
 
 /* noVNC container sizing */

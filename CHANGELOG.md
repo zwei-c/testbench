@@ -6,8 +6,19 @@
 
 ## [Unreleased]
 
+---
+
+## [0.3.1] - 2026-12-07
+
+### 新增
+- **終端機固定欄列模式（SOL 支援）**：於 SSH 終端分頁右上角與 Popout 獨立視窗頂部列新增尺寸切換選單（`TerminalSizeMenu`），支援「自動適應視窗」與固定欄列預設（`SOL 80×24`、`SOL 80×25`、`SOL 100×31`、`132×43`），依可用空間自動計算最佳字體大小並同步遠端 PTY 尺寸，且選單展開時自動避讓內嵌原生 RDP 視窗；另提供「重新同步畫面尺寸」按鈕以強制觸發重繪。
+
+### 改善與修正
+- **終端機掛載與縮放同步**：延遲至 DOM 具備實際尺寸後再初始化 `xterm.js`（`ensureOpened`），並改採零內距 `.xterm-mount-stage` 容器，避免 `FitAddon` 計算受容器 padding 干擾；同步監聽 Dockview 版面／分頁可見性變化、螢幕縮放倍率（`devicePixelRatio`）切換與字型載入完成事件，自動清理 WebGL 紋理圖集並重新同步尺寸。
+- **字形繪製與輸出緩衝**：調整終端字型備援鏈（納入 `Cascadia Mono`、`Consolas`）並啟用 `lineHeight: 1.0`、`customGlyphs` 與 `rescaleOverlappingGlyphs`，改善 Windows 繪線與重疊字元顯示；將後端 SSH WebSocket 訂閱者輸出佇列由 `512` 提升至 `1024`。
+
 ### 文件
-- 新增 `CHANGELOG.md`，並同步更新 `README.md` 與 `AGENTS.md` 以反映 `v0.3.0` 之介面與更新架構。
+- 新增 `CHANGELOG.md`，並同步更新 `README.md` 與 `AGENTS.md` 以反映 `v0.3.0` 與 `v0.3.1` 之介面與架構。
 
 ---
 
