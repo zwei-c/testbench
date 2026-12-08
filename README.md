@@ -10,7 +10,7 @@
   - 三種協議並存於同一棵可拖曳排序的資料夾樹，支援標籤、關鍵字搜尋與 `Ctrl+K` 全域快速切換。
   - 支援 **資料夾層級 Jump Host 繼承**（最多 5 層跳板），SSH 終端、SFTP、RDP 與 VNC 全數共用統一的 SSH 跳板連線池與 **2FA/TOTP 防重放機制**（開過跳板後免重複輸入驗證碼）。
 - **SSH 終端與分屏工作區**
-  - 基於 `xterm.js`（WebGL 加速、終端搜尋、字體縮放）與 `Dockview` 多分頁自由分屏，支援多分頁原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）與主視窗／獨立視窗間雙向拖曳分頁。
+  - 基於 `xterm.js`（終端搜尋、字體縮放）與 `Dockview` 多分頁自由分屏，支援多分頁原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）與主視窗／獨立視窗間雙向拖曳分頁。
   - 支援 **同步輸入（Broadcast Input）**：提供 A–D 群組與全視窗廣播、僅同步可見分頁篩選與快速切換。
   - 支援自動適應視窗與固定欄列模式（SOL `80×24` / `80×25` / `100×31`、`132×43`，依主機記住設定）及一鍵重新同步遠端 PTY 畫面尺寸。
   - 支援斷線 60 秒內 RingBuffer 自動接回，並預設啟用 SSH 與 Linux VNC 斷線自動重連（指數退避直到手動停止）。
@@ -101,7 +101,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.2`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.3`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

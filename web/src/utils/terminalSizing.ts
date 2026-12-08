@@ -123,6 +123,51 @@ export function computeFixedFontSize({
   return minFs;
 }
 
+export const MIN_FIXED_TERM_FONT_SIZE = 6;
+
+export interface ShouldStepDownFixedFontSizeParams {
+  currentFontSize: number;
+  minFontSize?: number;
+  canvasCssWidth: number;
+  canvasCssHeight: number;
+  scrollbarWidth?: number;
+  availableWidth: number;
+  availableHeight: number;
+}
+
+/**
+ * Checks whether the measured fixed-grid terminal canvas still overflows its
+ * container bounds so the caller can step the font size down by 1px.
+ */
+export function shouldStepDownFixedFontSize({
+  currentFontSize,
+  minFontSize = MIN_FIXED_TERM_FONT_SIZE,
+  canvasCssWidth,
+  canvasCssHeight,
+  scrollbarWidth = 0,
+  availableWidth,
+  availableHeight,
+}: ShouldStepDownFixedFontSizeParams): boolean {
+  if (
+    !Number.isFinite(currentFontSize) ||
+    !Number.isFinite(minFontSize) ||
+    !Number.isFinite(canvasCssWidth) ||
+    !Number.isFinite(canvasCssHeight) ||
+    !Number.isFinite(scrollbarWidth) ||
+    !Number.isFinite(availableWidth) ||
+    !Number.isFinite(availableHeight) ||
+    currentFontSize <= minFontSize ||
+    availableWidth <= 0 ||
+    availableHeight <= 0 ||
+    canvasCssWidth <= 0 ||
+    canvasCssHeight <= 0
+  ) {
+    return false;
+  }
+  const totalWidth = canvasCssWidth + Math.max(0, scrollbarWidth);
+  return totalWidth > availableWidth + 0.5 || canvasCssHeight > availableHeight + 0.5;
+}
+
 export interface ShouldSendPtyResizeParams {
   wsOpen: boolean;
   cols: number;

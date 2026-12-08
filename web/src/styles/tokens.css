@@ -204,6 +204,8 @@ optgroup {
   height: max-content;
   min-width: 100%;
   min-height: 100%;
+  padding-right: 6px;
+  box-sizing: content-box;
 }
 
 /* noVNC container sizing */

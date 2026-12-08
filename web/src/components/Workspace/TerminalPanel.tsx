@@ -69,15 +69,13 @@ export function TerminalPanel({
     const dimSub = panelApi.onDidDimensionsChange(scheduleFit);
     const visSub = panelApi.onDidVisibilityChange((ev) => {
       if (ev.isVisible) {
-        requestAnimationFrame(() => {
-          terminalRegistry.refreshVisible(params.panelId);
-        });
+        terminalRegistry.refreshVisible(params.panelId);
       }
     });
     const activeSub = panelApi.onDidActiveChange((ev) => {
       if (ev.isActive) {
+        terminalRegistry.refreshVisible(params.panelId);
         requestAnimationFrame(() => {
-          terminalRegistry.fitAndSync(params.panelId);
           terminalRegistry.focus(params.panelId);
         });
       }

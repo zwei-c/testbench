@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MIN_FIXED_TERM_FONT_SIZE,
   TERMINAL_SIZE_PRESETS,
   computeFixedFontSize,
   isTerminalDeviceResponse,
@@ -8,6 +9,7 @@ import {
   parseFixedSizeMode,
   sanitizeHostSizeModes,
   shouldSendPtyResize,
+  shouldStepDownFixedFontSize,
 } from "./terminalSizing.ts";
 
 test("TERMINAL_SIZE_PRESETS and parseFixedSizeMode map presets accurately", () => {
@@ -106,6 +108,93 @@ test("computeFixedFontSize falls back safely on tiny panes and invalid inputs", 
       maxFontSize: 15,
     }),
     15
+  );
+});
+
+test("shouldStepDownFixedFontSize detects canvas overflow and respects tolerance and bounds", () => {
+  // Exceeds availableWidth + 0.5 when scrollbarWidth is included
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 14,
+      canvasCssWidth: 675,
+      canvasCssHeight: 400,
+      scrollbarWidth: 6,
+      availableWidth: 680,
+      availableHeight: 500,
+    }),
+    true
+  );
+
+  // Exceeds availableHeight + 0.5
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 14,
+      canvasCssWidth: 600,
+      canvasCssHeight: 401,
+      scrollbarWidth: 6,
+      availableWidth: 800,
+      availableHeight: 400,
+    }),
+    true
+  );
+
+  // Within <= 0.5px floating-point tolerance on both width and height
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 14,
+      canvasCssWidth: 674.5,
+      canvasCssHeight: 400.5,
+      scrollbarWidth: 6,
+      availableWidth: 680,
+      availableHeight: 400,
+    }),
+    false
+  );
+
+  // At default MIN_FIXED_TERM_FONT_SIZE (6) or custom minFontSize
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: MIN_FIXED_TERM_FONT_SIZE,
+      canvasCssWidth: 900,
+      canvasCssHeight: 600,
+      scrollbarWidth: 6,
+      availableWidth: 400,
+      availableHeight: 300,
+    }),
+    false
+  );
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 8,
+      minFontSize: 8,
+      canvasCssWidth: 900,
+      canvasCssHeight: 600,
+      availableWidth: 400,
+      availableHeight: 300,
+    }),
+    false
+  );
+
+  // Non-positive or NaN inputs return false safely
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 14,
+      canvasCssWidth: 0,
+      canvasCssHeight: 400,
+      availableWidth: 500,
+      availableHeight: 300,
+    }),
+    false
+  );
+  assert.equal(
+    shouldStepDownFixedFontSize({
+      currentFontSize: 14,
+      canvasCssWidth: Number.NaN,
+      canvasCssHeight: 400,
+      availableWidth: 500,
+      availableHeight: 300,
+    }),
+    false
   );
 });
 

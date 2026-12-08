@@ -8,6 +8,18 @@
 
 ---
 
+## [0.3.3] - 2026-12-08
+
+### 改善與修正
+- **移除 `@xterm/addon-webgl` 並改用內建 `DomRenderer`**：移除 WebGL 渲染附加元件與 `customGlyphs`／`rescaleOverlappingGlyphs` 選項，徹底解決 Windows Edge WebView2（Chromium / ANGLE D3D11）在多分頁、分屏、獨立彈出視窗與縮放時發生之字形紋理圖集（`TextureAtlas`）殘缺、切半、錯位及 WebGL Context 上限凍結問題。
+- **強化分頁可見性同步與隱藏分頁字寬保護**：於 `TerminalRegistry` 導入雙重 `requestAnimationFrame`（`scheduleVisibilitySync`）與 `syncDomRendererMetrics`，待分頁恢復可見後同步重測字元與 `letter-spacing`；調整全域字體大小（`Ctrl +`／`Ctrl -`／`Ctrl 0`）時略過隱藏分頁，避免離屏 `offsetWidth === 0` 污染 `WidthCache` 造成右側欄位被截斷。
+- **修正 SOL 固定欄列輸出截斷與捲軸覆蓋**：新增 `shouldStepDownFixedFontSize` 實測回退校正迴圈（最小支援至 `6px`），依實際畫布 CSS 寬高自動遞減字級以完整塞入窗格；為 `.xterm-mount-root--fixed .xterm-mount-stage .xterm` 加上右側 `6px` 退讓空間（`padding-right: 6px; box-sizing: content-box`），避免垂直捲軸遮擋第 80 欄字元或框線。
+
+### 文件與維護
+- 移除 `web/package.json` 與 `web/package-lock.json` 的 `@xterm/addon-webgl` 依賴，並同步更新 `README.md` 與版本資訊至 `0.3.3`。
+
+---
+
 ## [0.3.2] - 2026-12-07
 
 ### 新增

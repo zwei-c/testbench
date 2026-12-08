@@ -2,7 +2,6 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { api } from "../api/client";
 import {
   hasDesktopBindings,
@@ -27,10 +26,12 @@ import {
 } from "../utils/broadcast";
 import { matchesKeyCombo } from "../utils/keybindings";
 import {
+  MIN_FIXED_TERM_FONT_SIZE,
   computeFixedFontSize,
   isTerminalDeviceResponse,
   parseFixedSizeMode,
   shouldSendPtyResize,
+  shouldStepDownFixedFontSize,
   type TerminalSizeMode,
 } from "../utils/terminalSizing";
 
@@ -66,8 +67,7 @@ interface TerminalInstance {
   term: Terminal;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
-  webglAddon: WebglAddon | null;
-  webglInitialized: boolean;
+  visibilityRaf: number | null;
   opened: boolean;
   sizeMode: TerminalSizeMode;
 
@@ -142,57 +142,79 @@ class TerminalRegistry {
     mq.addEventListener("change", onChange, { once: true });
   }
 
-  private invalidateTerminalRenderer(inst: TerminalInstance) {
-    if (!inst.opened) return;
-    const renderService = (inst.term as unknown as {
-      _core?: {
-        _renderService?: {
-          handleResize?: (cols: number, rows: number) => void;
-          clear?: () => void;
-        };
-      };
-    })._core?._renderService;
-    if (!renderService) return;
-    if (
-      inst.root.isConnected &&
-      inst.root.clientWidth > 0 &&
-      inst.root.clientHeight > 0 &&
-      inst.term.cols > 0 &&
-      inst.term.rows > 0 &&
-      typeof renderService.handleResize === "function"
-    ) {
-      renderService.handleResize(inst.term.cols, inst.term.rows);
-    } else if (typeof renderService.clear === "function") {
-      renderService.clear();
+  private cancelVisibilityRaf(inst: TerminalInstance) {
+    if (inst.visibilityRaf !== null) {
+      window.cancelAnimationFrame(inst.visibilityRaf);
+      inst.visibilityRaf = null;
     }
   }
 
-  private clearAllTextureAtlasesSafely() {
-    for (const inst of this.instances.values()) {
-      if (!inst.opened) continue;
-      if (inst.webglAddon) {
-        inst.webglAddon.clearTextureAtlas();
-      } else {
-        inst.term.clearTextureAtlas();
-      }
+  private syncDomRendererMetrics(inst: TerminalInstance, refreshSpacing = false) {
+    if (!inst.opened || !this.isInstanceVisible(inst)) return;
+    const core = (inst.term as unknown as {
+      _core?: {
+        _charSizeService?: { measure?: () => void };
+        _renderService?: {
+          _renderer?: {
+            value?: {
+              handleDevicePixelRatioChange?: () => void;
+              handleResize?: (cols: number, rows: number) => void;
+            };
+          };
+          handleResize?: (cols: number, rows: number) => void;
+        };
+      };
+    })._core;
+    core?._charSizeService?.measure?.();
+    const renderer = core?._renderService?._renderer?.value;
+    if (refreshSpacing) {
+      renderer?.handleDevicePixelRatioChange?.();
     }
-    for (const [id, inst] of this.instances) {
-      if (
-        !inst.opened ||
-        !inst.root.isConnected ||
-        inst.root.clientWidth <= 0 ||
-        inst.root.clientHeight <= 0
-      ) {
-        continue;
-      }
-      this.fitAndSync(id);
-      this.invalidateTerminalRenderer(inst);
-      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    if (inst.term.cols > 0 && inst.term.rows > 0) {
+      renderer?.handleResize?.(inst.term.cols, inst.term.rows);
+      core?._renderService?.handleResize?.(inst.term.cols, inst.term.rows);
     }
+  }
+
+  private scheduleVisibilitySync(
+    panelId: string,
+    inst: TerminalInstance,
+    options?: { expectedHostEl?: HTMLElement; focus?: boolean }
+  ) {
+    this.cancelVisibilityRaf(inst);
+    inst.visibilityRaf = window.requestAnimationFrame(() => {
+      inst.visibilityRaf = null;
+      if (this.instances.get(panelId) !== inst) return;
+      if (options?.expectedHostEl && inst.root.parentElement !== options.expectedHostEl) {
+        return;
+      }
+      inst.visibilityRaf = window.requestAnimationFrame(() => {
+        inst.visibilityRaf = null;
+        if (this.instances.get(panelId) !== inst) return;
+        if (options?.expectedHostEl && inst.root.parentElement !== options.expectedHostEl) {
+          return;
+        }
+        this.fitAndSync(panelId);
+        if (inst.opened && this.isInstanceVisible(inst)) {
+          this.syncDomRendererMetrics(inst, true);
+          inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+          if (options?.focus) {
+            inst.term.focus();
+          }
+        }
+      });
+    });
   }
 
   private refreshAllOpenedMetrics() {
-    this.clearAllTextureAtlasesSafely();
+    for (const [id, inst] of this.instances) {
+      if (!inst.opened || !this.isInstanceVisible(inst)) {
+        continue;
+      }
+      this.syncDomRendererMetrics(inst, true);
+      this.fitAndSync(id);
+      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    }
   }
 
   private setFontSize(nextSize: number) {
@@ -207,19 +229,16 @@ class TerminalRegistry {
       // Ignore localStorage errors.
     }
     for (const [id, inst] of this.instances) {
+      if (!this.isInstanceVisible(inst)) {
+        continue;
+      }
       if (parseFixedSizeMode(inst.sizeMode) === null) {
         inst.term.options.fontSize = clamped;
       }
       this.fitAndSync(id);
-      if (inst.opened) {
-        this.invalidateTerminalRenderer(inst);
-        if (
-          inst.root.isConnected &&
-          inst.root.clientWidth > 0 &&
-          inst.root.clientHeight > 0
-        ) {
-          inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
-        }
+      if (inst.opened && this.isInstanceVisible(inst)) {
+        this.syncDomRendererMetrics(inst, true);
+        inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
       }
     }
   }
@@ -251,8 +270,6 @@ class TerminalRegistry {
         "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'Consolas', ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: this.fontSize,
       lineHeight: 1.0,
-      customGlyphs: true,
-      rescaleOverlappingGlyphs: true,
       scrollback: 10000,
       allowProposedApi: true,
       theme: {
@@ -304,8 +321,7 @@ class TerminalRegistry {
       term,
       fitAddon,
       searchAddon,
-      webglAddon: null,
-      webglInitialized: false,
+      visibilityRaf: null,
       opened: false,
       sizeMode: savedMode,
       ws: null,
@@ -1118,28 +1134,6 @@ class TerminalRegistry {
     inst.term.open(inst.stage);
     inst.opened = true;
 
-    if (!inst.webglInitialized) {
-      inst.webglInitialized = true;
-      try {
-        const wg = new WebglAddon();
-        wg.onContextLoss(() => {
-          wg.dispose();
-          const cur = this.instances.get(inst.panelId);
-          if (cur) {
-            cur.webglAddon = null;
-            this.fitAndSync(inst.panelId);
-            if (cur.opened) {
-              cur.term.refresh(0, Math.max(0, cur.term.rows - 1));
-            }
-          }
-        });
-        inst.term.loadAddon(wg);
-        inst.webglAddon = wg;
-      } catch {
-        inst.webglAddon = null;
-      }
-    }
-
     return true;
   }
 
@@ -1156,43 +1150,26 @@ class TerminalRegistry {
       hostEl.appendChild(inst.root);
     }
     this.fitAndSync(panelId);
-    if (wasDetached && inst.opened) {
-      this.invalidateTerminalRenderer(inst);
+    if (wasDetached && inst.opened && this.isInstanceVisible(inst)) {
+      this.syncDomRendererMetrics(inst, true);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
     }
-    requestAnimationFrame(() => {
-      if (this.instances.get(panelId) !== inst || inst.root.parentElement !== hostEl) {
-        return;
-      }
-      this.fitAndSync(panelId);
-      if (inst.opened) {
-        if (wasDetached) {
-          this.invalidateTerminalRenderer(inst);
-        }
-        inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
-        inst.term.focus();
-      }
+    this.scheduleVisibilitySync(panelId, inst, {
+      expectedHostEl: hostEl,
+      focus: true,
     });
   }
 
   refreshVisible(panelId: string) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
-    this.fitAndSync(panelId);
-    if (
-      inst.opened &&
-      inst.root.isConnected &&
-      inst.root.clientWidth > 0 &&
-      inst.root.clientHeight > 0
-    ) {
-      this.invalidateTerminalRenderer(inst);
-      inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
-    }
+    this.scheduleVisibilitySync(panelId, inst);
   }
 
   detachDom(panelId: string, hostEl: HTMLElement) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
+    this.cancelVisibilityRaf(inst);
     if (inst.root.parentElement === hostEl) {
       hostEl.removeChild(inst.root);
     }
@@ -1215,7 +1192,7 @@ class TerminalRegistry {
     }
     this.fitAndSync(panelId, true);
     if (inst.opened) {
-      this.invalidateTerminalRenderer(inst);
+      this.syncDomRendererMetrics(inst, true);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
       inst.term.focus();
     }
@@ -1224,10 +1201,10 @@ class TerminalRegistry {
   forceResyncAndRedraw(panelId: string) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
-    this.clearAllTextureAtlasesSafely();
+    this.syncDomRendererMetrics(inst, true);
     this.fitAndSync(panelId, true);
-    if (inst.opened) {
-      this.invalidateTerminalRenderer(inst);
+    if (inst.opened && this.isInstanceVisible(inst)) {
+      this.syncDomRendererMetrics(inst, true);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
     }
     if (
@@ -1275,6 +1252,10 @@ class TerminalRegistry {
     const fixed = parseFixedSizeMode(inst.sizeMode);
     let fontSizeChanged = false;
     if (fixed) {
+      if (inst.term.cols !== fixed.cols || inst.term.rows !== fixed.rows) {
+        inst.term.resize(fixed.cols, fixed.rows);
+      }
+
       const rootStyle = window.getComputedStyle(inst.root);
       const padX =
         (parseFloat(rootStyle.paddingLeft) || 0) +
@@ -1288,7 +1269,12 @@ class TerminalRegistry {
       const core = (inst.term as unknown as {
         _core?: {
           _renderService?: {
-            dimensions?: { css?: { cell?: { width?: number; height?: number } } };
+            dimensions?: {
+              css?: {
+                cell?: { width?: number; height?: number };
+                canvas?: { width?: number; height?: number };
+              };
+            };
           };
           viewport?: { scrollBarWidth?: number };
         };
@@ -1318,40 +1304,54 @@ class TerminalRegistry {
         cellHeightPerPx,
         scrollbarWidth,
         maxFontSize: this.fontSize,
-        minFontSize: 8,
+        minFontSize: MIN_FIXED_TERM_FONT_SIZE,
       });
 
-      if (inst.term.options.fontSize !== nextFontSize) {
-        inst.term.options.fontSize = nextFontSize;
+      let appliedFs = nextFontSize;
+      if (inst.term.options.fontSize !== appliedFs) {
+        inst.term.options.fontSize = appliedFs;
         fontSizeChanged = true;
       }
-      if (inst.term.cols !== fixed.cols || inst.term.rows !== fixed.rows) {
-        inst.term.resize(fixed.cols, fixed.rows);
-      }
-      if (fontSizeChanged) {
-        this.invalidateTerminalRenderer(inst);
+      this.syncDomRendererMetrics(inst, fontSizeChanged);
+
+      while (appliedFs > MIN_FIXED_TERM_FONT_SIZE) {
+        const canvasCss = core?._renderService?.dimensions?.css?.canvas;
+        if (
+          !canvasCss?.width ||
+          !canvasCss?.height ||
+          !shouldStepDownFixedFontSize({
+            currentFontSize: appliedFs,
+            minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+            canvasCssWidth: canvasCss.width,
+            canvasCssHeight: canvasCss.height,
+            scrollbarWidth,
+            availableWidth,
+            availableHeight,
+          })
+        ) {
+          break;
+        }
+        appliedFs -= 1;
+        inst.term.options.fontSize = appliedFs;
+        fontSizeChanged = true;
+        this.syncDomRendererMetrics(inst, true);
       }
     } else {
       if (inst.term.options.fontSize !== this.fontSize) {
         inst.term.options.fontSize = this.fontSize;
         fontSizeChanged = true;
+        this.syncDomRendererMetrics(inst, true);
       }
       if (inst.stage.clientWidth <= 0 || inst.stage.clientHeight <= 0) {
-        if (fontSizeChanged) {
-          this.invalidateTerminalRenderer(inst);
-        }
         return;
       }
       try {
         inst.fitAddon.fit();
       } catch {
-        if (fontSizeChanged) {
-          this.invalidateTerminalRenderer(inst);
-        }
         return;
       }
       if (fontSizeChanged) {
-        this.invalidateTerminalRenderer(inst);
+        this.syncDomRendererMetrics(inst, true);
       }
     }
 
@@ -1416,6 +1416,7 @@ class TerminalRegistry {
     inst.intentionalClose = true;
     inst.resolveDomReady?.();
     inst.resolveDomReady = null;
+    this.cancelVisibilityRaf(inst);
     this.clearTimers(inst);
     this.closeSocketOnly(inst);
 
@@ -1423,11 +1424,6 @@ class TerminalRegistry {
       void api.deleteSession(inst.sessionId).catch(() => {});
     }
 
-    try {
-      inst.webglAddon?.dispose();
-    } catch {
-      // Ignore WebGL disposal errors.
-    }
     inst.term.dispose();
     inst.root.remove();
     this.instances.delete(panelId);
