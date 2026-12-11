@@ -46,13 +46,14 @@ type OpenTextResult struct {
 
 // DesktopApp holds Wails-bound methods exposed to window.go.main.DesktopApp.
 type DesktopApp struct {
-	mu         sync.RWMutex
-	ctx        context.Context
-	core       *app.Core
-	cfg        config.DesktopConfig
-	apiBaseURL string
-	token      string
-	version    string
+	mu           sync.RWMutex
+	ctx          context.Context
+	core         *app.Core
+	cfg          config.DesktopConfig
+	apiBaseURL   string
+	token        string
+	version      string
+	restoreGuard *mainWindowRestoreGuard
 }
 
 func newDesktopApp(cfg config.DesktopConfig, version string) *DesktopApp {
@@ -70,6 +71,12 @@ func (a *DesktopApp) setRuntime(ctx context.Context, core *app.Core, apiBaseURL,
 	a.core = core
 	a.apiBaseURL = apiBaseURL
 	a.token = token
+	a.mu.Unlock()
+}
+
+func (a *DesktopApp) setRestoreGuard(g *mainWindowRestoreGuard) {
+	a.mu.Lock()
+	a.restoreGuard = g
 	a.mu.Unlock()
 }
 
@@ -360,9 +367,15 @@ func (a *DesktopApp) PickExternalEditor() (string, error) {
 
 // WindowMinimise minimizes the main desktop window.
 func (a *DesktopApp) WindowMinimise() error {
-	ctx, ok := a.context()
-	if !ok {
+	a.mu.RLock()
+	ctx := a.ctx
+	rg := a.restoreGuard
+	a.mu.RUnlock()
+	if ctx == nil {
 		return errDesktopNotReady
+	}
+	if rg != nil {
+		rg.MarkMinimized()
 	}
 	wailsrt.WindowMinimise(ctx)
 	return nil

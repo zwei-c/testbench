@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
+import { eventHub } from "../api/eventHub";
 import type { EditEvent, EditSessionInfo } from "../api/types";
 import { shouldRefreshDirOnEditSync } from "../utils/sftpHelpers";
 import { useSettingsStore } from "./settingsStore";
@@ -48,58 +49,54 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
   },
 
   connectEvents: () => {
-    void get().fetchSessions();
-    const es = new EventSource(api.edit.eventsUrl());
-    es.onopen = () => {
-      void get().fetchSessions();
-    };
-    es.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data) as EditEvent;
-        if (!parsed?.session?.id) return;
-        const sess = parsed.session;
-
-        if (parsed.type === "closed") {
-          set((s) => {
-            const dismissedIds = { ...s.dismissedIds };
-            delete dismissedIds[sess.id];
-            return {
-              sessions: s.sessions.filter((item) => item.id !== sess.id),
-              dismissedIds,
-            };
-          });
-          return;
+    return eventHub.subscribe("edit", (env) => {
+      if (env.type === "snapshot") {
+        const parsed = env.data as { sessions?: EditSessionInfo[] };
+        if (Array.isArray(parsed?.sessions)) {
+          set({ sessions: parsed.sessions });
         }
+        return;
+      }
 
+      const parsed = env.data as EditEvent;
+      if (!parsed?.session?.id) return;
+      const sess = parsed.session;
+
+      if (parsed.type === "closed") {
         set((s) => {
           const dismissedIds = { ...s.dismissedIds };
-          if (parsed.type === "pending" || parsed.type === "conflict") {
-            delete dismissedIds[sess.id];
-          }
+          delete dismissedIds[sess.id];
           return {
-            sessions: upsertSession(s.sessions, sess),
+            sessions: s.sessions.filter((item) => item.id !== sess.id),
             dismissedIds,
           };
         });
-
-        if (parsed.type === "synced") {
-          const sftp = useSftpStore.getState();
-          const { shouldRefresh, targetDir } = shouldRefreshDirOnEditSync(
-            sftp.viewsByHost,
-            sess.host_id,
-            sess.remote_path
-          );
-          if (shouldRefresh) {
-            void sftp.fetchDir(sess.host_id, targetDir);
-          }
-        }
-      } catch {
-        // Ignore malformed SSE frames.
+        return;
       }
-    };
-    return () => {
-      es.close();
-    };
+
+      set((s) => {
+        const dismissedIds = { ...s.dismissedIds };
+        if (parsed.type === "pending" || parsed.type === "conflict") {
+          delete dismissedIds[sess.id];
+        }
+        return {
+          sessions: upsertSession(s.sessions, sess),
+          dismissedIds,
+        };
+      });
+
+      if (parsed.type === "synced") {
+        const sftp = useSftpStore.getState();
+        const { shouldRefresh, targetDir } = shouldRefreshDirOnEditSync(
+          sftp.viewsByHost,
+          sess.host_id,
+          sess.remote_path
+        );
+        if (shouldRefresh) {
+          void sftp.fetchDir(sess.host_id, targetDir);
+        }
+      }
+    });
   },
 
   openFile: async (hostId, remotePath) => {
@@ -119,6 +116,12 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
     set((s) => {
       const dismissedIds = { ...s.dismissedIds };
       delete dismissedIds[id];
+      if (info.status === "synced" && info.editor_closed) {
+        return {
+          sessions: s.sessions.filter((item) => item.id !== id),
+          dismissedIds,
+        };
+      }
       return {
         sessions: upsertSession(s.sessions, info),
         dismissedIds,
@@ -140,6 +143,12 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
     set((s) => {
       const dismissedIds = { ...s.dismissedIds };
       delete dismissedIds[id];
+      if (info.status === "watching" && info.editor_closed) {
+        return {
+          sessions: s.sessions.filter((item) => item.id !== id),
+          dismissedIds,
+        };
+      }
       return {
         sessions: upsertSession(s.sessions, info),
         dismissedIds,
@@ -149,7 +158,13 @@ export const useEditStore = create<EditStoreState>((set, get) => ({
   },
 
   closeSession: async (id) => {
-    await api.edit.close(id);
+    try {
+      await api.edit.close(id);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 404)) {
+        throw err;
+      }
+    }
     set((s) => {
       const dismissedIds = { ...s.dismissedIds };
       delete dismissedIds[id];

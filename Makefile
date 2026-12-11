@@ -1,5 +1,5 @@
 GO ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
-VERSION ?= 0.3.3
+VERSION ?= 0.3.4
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 WIN_LDFLAGS := -s -w -H windowsgui -X testbench/internal/version.Version=$(CLEAN_VERSION)
 

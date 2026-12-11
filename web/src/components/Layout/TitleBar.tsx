@@ -32,6 +32,7 @@ import { useUpdaterStore } from "../../stores/updaterStore";
 import { formatKeyCombo } from "../../utils/keybindings";
 import type { SettingsTab } from "../Modals/SettingsModal";
 import { BroadcastControl } from "../Workspace/BroadcastControl";
+import { WorkspaceLayoutMenu } from "../Workspace/WorkspaceLayoutMenu";
 
 interface TitleBarProps {
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -358,6 +359,7 @@ export function TitleBar({
             {formatKeyCombo(quickSwitcherCombo)}
           </kbd>
         </button>
+        <WorkspaceLayoutMenu />
         {showBroadcast && (
           <BroadcastControl
             variant="titlebar"

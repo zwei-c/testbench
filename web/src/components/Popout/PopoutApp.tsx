@@ -17,6 +17,7 @@ import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { useSftpStore } from "../../stores/sftpStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
@@ -240,11 +241,14 @@ export function PopoutApp() {
     };
     window.addEventListener("focus", onFocus);
     if (!isDesktop()) {
+      const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
       return () => {
         window.removeEventListener("focus", onFocus);
+        stopSftpDl();
       };
     }
     const stopEditEvents = useEditStore.getState().connectEvents();
+    const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const sessions = Object.values(useEditStore.getState().sessions);
       const hasUnsaved = sessions.some(
@@ -263,6 +267,7 @@ export function PopoutApp() {
     return () => {
       window.removeEventListener("focus", onFocus);
       stopEditEvents();
+      stopSftpDl();
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   }, [fetchAll]);
@@ -275,6 +280,28 @@ export function PopoutApp() {
         document.querySelector('[role="menu"]')
       ) {
         return;
+      }
+      if (
+        kind === "ssh" &&
+        effectivePanelIdRef.current &&
+        useTerminalStore.getState().panels[effectivePanelIdRef.current]?.passthrough
+      ) {
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          e.altKey &&
+          !e.shiftKey &&
+          e.key === "Home"
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          useTerminalStore
+            .getState()
+            .updatePanel(effectivePanelIdRef.current, { passthrough: false });
+          return;
+        }
+        if (document.activeElement?.closest(".xterm")) {
+          return;
+        }
       }
       const kb = useSettingsStore.getState().keybindings;
 
@@ -854,8 +881,17 @@ export function PopoutApp() {
         </>
       )}
 
-      <AuthChallengeModal />
-      {isDesktop() && <EditSyncToast sidebarCollapsed={sftpCollapsed} />}
+      <AuthChallengeModal
+        isPopout
+        rdpPanelId={kind === "xrdp" ? panelId : undefined}
+      />
+      {isDesktop() && (
+        <EditSyncToast
+          sidebarCollapsed={sftpCollapsed}
+          isPopout
+          rdpPanelId={kind === "xrdp" ? panelId : undefined}
+        />
+      )}
       {externalDragOver && (
         <div
           aria-hidden="true"

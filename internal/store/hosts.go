@@ -570,6 +570,12 @@ func normalizeRDPOptions(opts *RDPOptions) (*RDPOptions, string, error) {
 	if clean.AudioMode != RDPAudioLocal && clean.AudioMode != RDPAudioRemote && clean.AudioMode != RDPAudioNone {
 		return nil, "", fmt.Errorf("%w: invalid RDP audio_mode %q", ErrInvalid, clean.AudioMode)
 	}
+	if clean.KeyboardHookMode == "" {
+		clean.KeyboardHookMode = RDPKeyboardRemote
+	}
+	if clean.KeyboardHookMode != RDPKeyboardLocal && clean.KeyboardHookMode != RDPKeyboardRemote && clean.KeyboardHookMode != RDPKeyboardFullscreen {
+		return nil, "", fmt.Errorf("%w: invalid RDP keyboard_hook_mode %q", ErrInvalid, clean.KeyboardHookMode)
+	}
 	if clean.RedirectClipboard == nil {
 		v := true
 		clean.RedirectClipboard = &v

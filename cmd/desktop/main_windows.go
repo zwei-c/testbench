@@ -81,6 +81,7 @@ func main() {
 		closeCrash       = func() {}
 		core             *app.Core
 		popoutMgr        *popout.Manager
+		restoreGuard     *mainWindowRestoreGuard
 		httpServer       *http.Server
 		cancelServerBase context.CancelFunc
 		shutdownOnce     sync.Once
@@ -92,6 +93,7 @@ func main() {
 			stateMu.Lock()
 			l := logger
 			pm := popoutMgr
+			rg := restoreGuard
 			cs := cancelServerBase
 			hs := httpServer
 			c := core
@@ -101,6 +103,9 @@ func main() {
 
 			if l != nil {
 				l.Info("shutting down testbench desktop")
+			}
+			if rg != nil {
+				rg.Stop()
 			}
 			if pm != nil {
 				pm.CloseAll()
@@ -246,14 +251,52 @@ func main() {
 				},
 			}
 
+			rg := startMainWindowRestoreGuard(l)
+
 			stateMu.Lock()
 			core = c
 			popoutMgr = pm
+			restoreGuard = rg
 			httpServer = hs
 			cancelServerBase = cancelBase
 			stateMu.Unlock()
 
 			desktopApp.setRuntime(ctx, c, apiBaseURL, sessionToken)
+			desktopApp.setRestoreGuard(rg)
+			saveDialogSem := make(chan struct{}, 1)
+			c.Server.SetSaveFilePicker(func(pickerCtx context.Context, defaultName string, isDir bool) (string, bool, error) {
+				select {
+				case saveDialogSem <- struct{}{}:
+					defer func() { <-saveDialogSem }()
+				case <-pickerCtx.Done():
+					return "", false, pickerCtx.Err()
+				}
+				if err := pickerCtx.Err(); err != nil {
+					return "", false, err
+				}
+				wCtx, ok := desktopApp.context()
+				if !ok {
+					return "", false, errors.New("desktop runtime not ready")
+				}
+				opts := wailsrt.SaveDialogOptions{
+					Title:           "另存新檔",
+					DefaultFilename: defaultName,
+				}
+				if isDir {
+					opts.Title = "另存資料夾 ZIP"
+					opts.Filters = []wailsrt.FileFilter{
+						{DisplayName: "ZIP 壓縮檔 (*.zip)", Pattern: "*.zip"},
+					}
+				}
+				selected, err := wailsrt.SaveFileDialog(wCtx, opts)
+				if err != nil {
+					return "", false, err
+				}
+				if selected == "" {
+					return "", true, nil
+				}
+				return selected, false, nil
+			})
 
 			go func() {
 				l.Info("desktop loopback server listening", "addr", apiBaseURL, "data_dir", cfg.DataDir, "portable", cfg.IsPortable, "version", version.Version)

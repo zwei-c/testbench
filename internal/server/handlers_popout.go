@@ -42,6 +42,23 @@ func (s *Server) handlePopoutDropAtCursor(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	if req.Kind == "rdp-native" {
+		target, err := s.popoutMgr.InspectCursor()
+		if err != nil {
+			if errors.Is(err, popout.ErrUnsupportedPlatform) {
+				writeError(w, http.StatusNotImplemented, err.Error())
+				return
+			}
+			writeStoreError(w, err)
+			return
+		}
+		if target.Canceled || target.Kind == popout.CursorTargetMain {
+			writeJSON(w, http.StatusOK, popout.DropAtCursorResult{Action: "none"})
+			return
+		}
+		writeJSON(w, http.StatusOK, popout.DropAtCursorResult{Action: "native-popout"})
+		return
+	}
 	res, err := s.popoutMgr.DropAtCursor(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, popout.ErrUnsupportedPlatform) {

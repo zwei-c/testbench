@@ -21,11 +21,9 @@ import {
 } from "dockview-react";
 import {
   Monitor,
-  Plus,
   Radio,
   ScreenShare,
   Search,
-  Terminal,
   X,
 } from "lucide-react";
 import type { PopoutEvent } from "../../api/types";
@@ -42,8 +40,13 @@ import {
   useTerminalStore,
 } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
+import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import { getBroadcastGroupMeta } from "../../utils/broadcast";
+import {
+  movePanelToNextGroup,
+  resolveTargetGroupForNewPanel,
+} from "../../utils/dockLayout";
 import { formatKeyCombo } from "../../utils/keybindings";
 import {
   TESTBENCH_TAB_DRAG_MIME,
@@ -60,6 +63,7 @@ import {
 } from "./BroadcastTabMenu";
 import { PopoutTriggerMenu } from "./PopoutTriggerMenu";
 import { RdpPanel, type RdpPanelParams } from "./RdpPanel";
+import { TerminalKeysMenu } from "./TerminalKeysMenu";
 import {
   TerminalPanel,
   type TerminalPanelParams,
@@ -82,7 +86,7 @@ const MainBroadcastMenuContext = createContext<MainGroupHeaderContextValue>({
 });
 
 function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelParams>) {
-  const { openBroadcastMenu } = useContext(MainBroadcastMenuContext);
+  const { openBroadcastMenu, onPopoutError } = useContext(MainBroadcastMenuContext);
   const meta = useTerminalStore((s) => s.panels[params.panelId]);
   const groupId = useBroadcastStore((s) => s.panelGroups[params.panelId]);
   const broadcastMode = useBroadcastStore((s) => s.mode);
@@ -118,11 +122,55 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        const layoutApi = useWorkspaceLayoutStore.getState().dockApi;
+        const canMoveNext = Boolean(layoutApi && layoutApi.groups.length > 1);
+        const canPop =
+          isDesktop() &&
+          !isPoppedOut &&
+          Boolean(meta?.sessionId) &&
+          !meta?.autoReconnectActive &&
+          (status === "active" || status === "connecting");
         openBroadcastMenu({
           x: e.clientX,
           y: e.clientY,
           panelIds: [params.panelId],
           title: params.hostName,
+          ...(canPop
+            ? {
+                onPopout: () => {
+                  const latest = useTerminalStore.getState().panels[params.panelId];
+                  if (!latest?.sessionId || latest.autoReconnectActive) return;
+                  terminalRegistry.detachForPopout(params.panelId);
+                  void usePopoutStore
+                    .getState()
+                    .openPopout({
+                      kind: "ssh",
+                      panel_id: params.panelId,
+                      host_id: params.hostId,
+                      host_name: params.hostName,
+                      host_address: params.hostAddress,
+                      session_id: latest.sessionId,
+                      title: `${params.hostName} — SSH — Testbench`,
+                      origin: "main",
+                    })
+                    .catch((err) => {
+                      terminalRegistry.reattachFromPopout(params.panelId);
+                      onPopoutError(
+                        err instanceof Error ? err.message : "彈出獨立視窗失敗"
+                      );
+                    });
+                },
+              }
+            : {}),
+          ...(canMoveNext
+            ? {
+                onMoveToNextGroup: () => {
+                  if (layoutApi) {
+                    movePanelToNextGroup(layoutApi, params.panelId);
+                  }
+                },
+              }
+            : {}),
         });
       }}
       title={
@@ -174,7 +222,9 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
 }
 
 function RdpTab({ api, params }: IDockviewPanelHeaderProps<RdpPanelParams>) {
+  const { openBroadcastMenu, onPopoutError } = useContext(MainBroadcastMenuContext);
   const info = useRdpStore((s) => s.embedPanels[params.panelId]);
+  const isPoppedOut = usePopoutStore((s) => Boolean(s.popouts[params.panelId]));
   const state = info?.state ?? "connecting";
 
   const dotClass =
@@ -199,6 +249,74 @@ function RdpTab({ api, params }: IDockviewPanelHeaderProps<RdpPanelParams>) {
           e.stopPropagation();
           api.close();
         }
+      }}
+      onContextMenu={(e) => {
+        const layoutApi = useWorkspaceLayoutStore.getState().dockApi;
+        const canMoveNext = Boolean(layoutApi && layoutApi.groups.length > 1);
+        const host = useInventoryStore
+          .getState()
+          .hosts.find((h) => h.id === params.hostId);
+        const isXrdp = host?.rdp_options?.server_type === "xrdp";
+        const canPopState = isXrdp
+          ? state === "active"
+          : state === "active" || state === "connected";
+        const canPop =
+          isDesktop() &&
+          !isPoppedOut &&
+          (info?.window_mode ?? "embedded") === "embedded" &&
+          canPopState;
+        if (!canMoveNext && !canPop) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openBroadcastMenu({
+          x: e.clientX,
+          y: e.clientY,
+          panelIds: [params.panelId],
+          title: params.hostName,
+          hideBroadcastOptions: true,
+          ...(canPop
+            ? {
+                onPopout: () => {
+                  if (isXrdp) {
+                    void usePopoutStore
+                      .getState()
+                      .openPopout({
+                        kind: "xrdp",
+                        panel_id: params.panelId,
+                        host_id: params.hostId,
+                        host_name: params.hostName,
+                        host_address: info?.target_addr || params.hostAddress,
+                        title: `${params.hostName} — xRDP — Testbench`,
+                        origin: "main",
+                      })
+                      .catch((err) => {
+                        onPopoutError(
+                          err instanceof Error ? err.message : "彈出獨立視窗失敗"
+                        );
+                      });
+                  } else {
+                    void useRdpStore
+                      .getState()
+                      .setWindowMode(params.panelId, "native-popout")
+                      .catch((err) => {
+                        onPopoutError(
+                          err instanceof Error ? err.message : "彈出 RDP 獨立視窗失敗"
+                        );
+                      });
+                  }
+                },
+              }
+            : {}),
+          ...(canMoveNext
+            ? {
+                onMoveToNextGroup: () => {
+                  if (layoutApi) {
+                    movePanelToNextGroup(layoutApi, params.panelId);
+                  }
+                },
+              }
+            : {}),
+        });
       }}
       title={`${params.hostName} (${info?.target_addr || params.hostAddress})`}
     >
@@ -225,6 +343,7 @@ function RdpTab({ api, params }: IDockviewPanelHeaderProps<RdpPanelParams>) {
 }
 
 function VncTab({ api, params }: IDockviewPanelHeaderProps<VncPanelParams>) {
+  const { openBroadcastMenu } = useContext(MainBroadcastMenuContext);
   const info = useVncStore((s) => s.panels[params.panelId]);
   const state = info?.state ?? "connecting";
 
@@ -252,6 +371,22 @@ function VncTab({ api, params }: IDockviewPanelHeaderProps<VncPanelParams>) {
           e.stopPropagation();
           api.close();
         }
+      }}
+      onContextMenu={(e) => {
+        const layoutApi = useWorkspaceLayoutStore.getState().dockApi;
+        if (!layoutApi || layoutApi.groups.length <= 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openBroadcastMenu({
+          x: e.clientX,
+          y: e.clientY,
+          panelIds: [params.panelId],
+          title: params.hostName,
+          hideBroadcastOptions: true,
+          onMoveToNextGroup: () => {
+            movePanelToNextGroup(layoutApi, params.panelId);
+          },
+        });
       }}
       title={`${params.hostName} (${info?.targetAddr || params.hostAddress})`}
     >
@@ -335,13 +470,36 @@ function MainGroupHeaderActions({
     (s) => s.keybindings.terminalSearch
   );
 
-  const handleSizeMenuOpenChange = useCallback((open: boolean) => {
-    useRdpStore.getState().setOcclusionReason("termSizeMenu", open);
-  }, []);
+  const groupKey = group.id;
+  useEffect(() => {
+    return () => {
+      const rdp = useRdpStore.getState();
+      rdp.setOcclusionReason(`termSizeMenu:${groupKey}`, false);
+      rdp.setOcclusionReason(`popoutMenu:${groupKey}`, false);
+      rdp.setOcclusionReason(`termKeysMenu:${groupKey}`, false);
+    };
+  }, [groupKey]);
 
-  const handlePopoutMenuOpenChange = useCallback((open: boolean) => {
-    useRdpStore.getState().setOcclusionReason("popoutMenu", open);
-  }, []);
+  const handleSizeMenuOpenChange = useCallback(
+    (open: boolean) => {
+      useRdpStore.getState().setOcclusionReason(`termSizeMenu:${groupKey}`, open);
+    },
+    [groupKey]
+  );
+
+  const handlePopoutMenuOpenChange = useCallback(
+    (open: boolean) => {
+      useRdpStore.getState().setOcclusionReason(`popoutMenu:${groupKey}`, open);
+    },
+    [groupKey]
+  );
+
+  const handleKeysMenuOpenChange = useCallback(
+    (open: boolean) => {
+      useRdpStore.getState().setOcclusionReason(`termKeysMenu:${groupKey}`, open);
+    },
+    [groupKey]
+  );
 
   const sshPanelIds = useMemo(
     () =>
@@ -362,6 +520,10 @@ function MainGroupHeaderActions({
     <div className="flex h-full items-center gap-0.5 pr-1.5">
       {activeTerm && (
         <>
+          <TerminalKeysMenu
+            panelId={activeTerm.panelId}
+            onOpenChange={handleKeysMenuOpenChange}
+          />
           <TerminalSizeMenu
             panelId={activeTerm.panelId}
             variant="topbar"
@@ -415,16 +577,14 @@ export interface DockWorkspaceHandle {
 
 interface DockWorkspaceProps {
   onReady: (api: DockviewApi) => void;
-  onNewHost: () => void;
 }
 
 export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>(
-  function DockWorkspace({ onReady, onNewHost }, ref) {
-    const panelsCount = useTerminalStore((s) => Object.keys(s.panels).length);
-    const embedRdpCount = useRdpStore((s) => Object.keys(s.embedPanels).length);
-    const vncCount = useVncStore((s) => Object.keys(s.panels).length);
+  function DockWorkspace({ onReady }, ref) {
     const [tabMenu, setTabMenu] = useState<BroadcastTabMenuState | null>(null);
     const [popoutError, setPopoutError] = useState<string | null>(null);
+    const [draggingTabLabel, setDraggingTabLabel] = useState<string | null>(null);
+    const workspaceContainerRef = useRef<HTMLDivElement>(null);
     const dockApiLocalRef = useRef<DockviewApi | null>(null);
     const restoredRef = useRef(false);
     const dockDisposablesRef = useRef<Array<{ dispose: () => void }>>([]);
@@ -463,9 +623,10 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
 
           const placement = pendingReturnPlacementRef.current.get(ev.panel_id);
           pendingReturnPlacementRef.current.delete(ev.panel_id);
-          const refGroup = placement?.groupId
-            ? api.groups.find((g) => g.id === placement.groupId)
-            : undefined;
+          const refGroup =
+            (placement?.groupId
+              ? api.groups.find((g) => g.id === placement.groupId)
+              : undefined) ?? resolveTargetGroupForNewPanel(api);
 
           terminalRegistry.reattachExisting(
             ev.panel_id,
@@ -525,6 +686,8 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
   function handleReady(event: DockviewReadyEvent) {
     const api = event.api;
     dockApiLocalRef.current = api;
+    useWorkspaceLayoutStore.getState().setDockApi(api);
+    useWorkspaceLayoutStore.getState().syncFromGroupCount(api.groups.length);
     onReady(api);
 
     for (const d of dockDisposablesRef.current) {
@@ -533,6 +696,22 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
     let layoutTimer: number | null = null;
     let layoutRaf: number | null = null;
     dockDisposablesRef.current = [
+      api.onWillShowOverlay((e) => {
+        if (
+          (e.kind === "edge" && (api.groups.length > 0 || e.position !== "center")) ||
+          (e.kind === "content" && e.position !== "center")
+        ) {
+          e.preventDefault();
+        }
+      }),
+      api.onWillDrop((e) => {
+        if (
+          (e.kind === "edge" && (api.groups.length > 0 || e.position !== "center")) ||
+          (e.kind === "content" && e.position !== "center")
+        ) {
+          e.preventDefault();
+        }
+      }),
       api.onWillDragPanel((ev) => {
         if (!isDesktop()) return;
         const panelId = ev.panel.id;
@@ -560,20 +739,21 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
           const host = rdpInfo
             ? useInventoryStore.getState().hosts.find((h) => h.id === rdpInfo.host_id)
             : undefined;
+          const isXrdp = host?.rdp_options?.server_type === "xrdp";
+          const canDragRdp = isXrdp
+            ? rdpInfo?.state === "active"
+            : rdpInfo?.state === "active" || rdpInfo?.state === "connected";
           if (
             rdpInfo &&
-            host?.rdp_options?.server_type === "xrdp" &&
             (rdpInfo.window_mode ?? "embedded") === "embedded" &&
-            (rdpInfo.state === "active" ||
-              rdpInfo.state === "connected" ||
-              rdpInfo.state === "connecting")
+            canDragRdp
           ) {
             payload = {
-              kind: "xrdp",
+              kind: isXrdp ? "xrdp" : "rdp-native",
               panelId,
               hostId: rdpInfo.host_id,
-              hostName: rdpInfo.host_name || host.name,
-              hostAddress: rdpInfo.target_addr || host.address,
+              hostName: rdpInfo.host_name || host?.name || "RDP",
+              hostAddress: rdpInfo.target_addr || host?.address || "",
               sourceWindow: "main",
             };
           }
@@ -582,6 +762,7 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
         if (!payload) return;
         activeTabDragRef.current = payload;
         dragCanceledRef.current = false;
+        setDraggingTabLabel(payload.hostName);
         ev.nativeEvent.dataTransfer?.setData(
           TESTBENCH_TAB_DRAG_MIME,
           serializeTabDragPayload(payload)
@@ -618,6 +799,7 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
           });
       }),
       api.onDidLayoutChange(() => {
+        useWorkspaceLayoutStore.getState().syncFromGroupCount(api.groups.length);
         if (layoutTimer !== null) {
           window.clearTimeout(layoutTimer);
         }
@@ -767,6 +949,7 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
     };
     const onDragEnd = (e: DragEvent) => {
       useRdpStore.getState().setOcclusionReason("drag", false);
+      setDraggingTabLabel(null);
       const payload = activeTabDragRef.current;
       const wasCanceled = dragCanceledRef.current;
       activeTabDragRef.current = null;
@@ -774,6 +957,33 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
 
       if (!payload || wasCanceled || !isDesktop()) return;
       if (e.dataTransfer && e.dataTransfer.dropEffect !== "none") return;
+
+      if (payload.kind === "rdp-native") {
+        void usePopoutStore
+          .getState()
+          .dropAtCursor({
+            kind: "rdp-native",
+            panel_id: payload.panelId,
+            host_id: payload.hostId,
+            host_name: payload.hostName,
+            host_address: payload.hostAddress,
+            title: payload.hostName,
+            origin: "main",
+          })
+          .then((res) => {
+            if (res.action !== "native-popout") return;
+            return useRdpStore
+              .getState()
+              .setWindowMode(payload.panelId, "native-popout");
+          })
+          .catch((err) => {
+            setPopoutError(
+              err instanceof Error ? err.message : "拖曳彈出 RDP 視窗失敗"
+            );
+          });
+        return;
+      }
+
       if (usePopoutStore.getState().popouts[payload.panelId]) return;
 
       void usePopoutStore
@@ -796,8 +1006,10 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
           );
         });
     };
-    const onDropReset = () =>
+    const onDropReset = () => {
+      setDraggingTabLabel(null);
       useRdpStore.getState().setOcclusionReason("drag", false);
+    };
     window.addEventListener("keydown", onDragKeyDown, true);
     window.addEventListener("dragstart", onDragStart, true);
     window.addEventListener("dragend", onDragEnd, true);
@@ -820,6 +1032,7 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
       window.removeEventListener("dragend", onDragEnd, true);
       window.removeEventListener("drop", onDropReset, true);
       useRdpStore.getState().setOcclusionReason("drag", false);
+      useWorkspaceLayoutStore.getState().setDockApi(null);
     };
   }, []);
 
@@ -842,66 +1055,22 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
             </button>
           </div>
         )}
-        <div className="relative min-h-0 flex-1 overflow-hidden">
+        <div ref={workspaceContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
           <DockviewReact
             className="dockview-theme-testbench h-full w-full"
             components={COMPONENTS}
             tabComponents={TAB_COMPONENTS}
             rightHeaderActionsComponent={MainGroupHeaderActions}
+            dndEdges={false}
+            disableFloatingGroups={true}
             onReady={handleReady}
           />
 
-          {panelsCount + embedRdpCount + vncCount === 0 && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-          <div className="pointer-events-auto max-w-md rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 p-6 shadow-xl ring-1 ring-[var(--border-highlight)] backdrop-blur-xs">
-            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--accent)]">
-              <Terminal aria-hidden="true" className="h-5 w-5" />
+          {draggingTabLabel && (
+            <div className="pointer-events-none fixed top-11 left-1/2 z-[90] -translate-x-1/2 rounded-full border border-[var(--accent)]/60 bg-[var(--bg-surface)]/95 px-3 py-1 text-xs font-medium text-[var(--accent)] shadow-lg backdrop-blur-xs">
+              拖出視窗外即可彈出獨立視窗：{draggingTabLabel}
             </div>
-            <h1 className="text-sm font-semibold text-[var(--text-primary)]">
-              Testbench 工作區
-            </h1>
-            <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
-              從左側主機清單雙擊或按 Enter 開啟 SSH 終端、Linux VNC 與 RDP 分頁，支援拖曳分屏、同步 SFTP 檔案管理與斷線自動接回。
-            </p>
-            <div className="mt-4 flex justify-center gap-2">
-              <button
-                type="button"
-                onClick={onNewHost}
-                className="flex items-center gap-1.5 rounded bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
-              >
-                <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-                新增主機
-              </button>
-            </div>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
-              <span>
-                <kbd className="font-mono-tech rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  Ctrl+K
-                </kbd>{" "}
-                快速切換
-              </span>
-              <span>
-                <kbd className="font-mono-tech rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  Ctrl+Shift+E
-                </kbd>{" "}
-                SFTP
-              </span>
-              <span>
-                <kbd className="font-mono-tech rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  Ctrl+Shift+F
-                </kbd>{" "}
-                搜尋
-              </span>
-              <span>
-                <kbd className="font-mono-tech rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  Ctrl +/-/0
-                </kbd>{" "}
-                字體
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
+          )}
         </div>
       </div>
       {tabMenu && (

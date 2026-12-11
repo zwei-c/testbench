@@ -99,19 +99,28 @@ const (
 	RDPServerXRDP    RDPServerType = "xrdp"
 )
 
-// RDPOptions stores RDP-specific server profile, display, audio, clipboard, redirection, and xRDP SSH/SFTP preferences.
+type RDPKeyboardHookMode string
+
+const (
+	RDPKeyboardLocal      RDPKeyboardHookMode = "local"
+	RDPKeyboardRemote     RDPKeyboardHookMode = "remote"
+	RDPKeyboardFullscreen RDPKeyboardHookMode = "fullscreen"
+)
+
+// RDPOptions stores RDP-specific server profile, display, audio, clipboard, redirection, keyboard hook, and xRDP SSH/SFTP preferences.
 type RDPOptions struct {
-	ServerType        RDPServerType `json:"server_type,omitempty"`
-	ColorDepth        int           `json:"color_depth,omitempty"`
-	Domain            string        `json:"domain,omitempty"`
-	RedirectClipboard *bool         `json:"redirect_clipboard,omitempty"`
-	RedirectDrives    bool          `json:"redirect_drives,omitempty"`
-	AdminSession      bool          `json:"admin_session,omitempty"`
-	IgnoreCertWarning *bool         `json:"ignore_cert_warning,omitempty"`
-	AudioMode         RDPAudioMode  `json:"audio_mode,omitempty"`
-	SSHPort           int           `json:"ssh_port,omitempty"`
-	SSHUsername       string        `json:"ssh_username,omitempty"`
-	SSHCredentialID   string        `json:"ssh_credential_id,omitempty"`
+	ServerType        RDPServerType       `json:"server_type,omitempty"`
+	ColorDepth        int                 `json:"color_depth,omitempty"`
+	Domain            string              `json:"domain,omitempty"`
+	RedirectClipboard *bool               `json:"redirect_clipboard,omitempty"`
+	RedirectDrives    bool                `json:"redirect_drives,omitempty"`
+	AdminSession      bool                `json:"admin_session,omitempty"`
+	IgnoreCertWarning *bool               `json:"ignore_cert_warning,omitempty"`
+	AudioMode         RDPAudioMode        `json:"audio_mode,omitempty"`
+	KeyboardHookMode  RDPKeyboardHookMode `json:"keyboard_hook_mode,omitempty"`
+	SSHPort           int                 `json:"ssh_port,omitempty"`
+	SSHUsername       string              `json:"ssh_username,omitempty"`
+	SSHCredentialID   string              `json:"ssh_credential_id,omitempty"`
 }
 
 // UnmarshalJSON decodes RDPOptions while silently ignoring the 5 legacy external mstsc.exe keys

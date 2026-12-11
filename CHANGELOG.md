@@ -8,6 +8,26 @@
 
 ---
 
+## [0.3.4] - 2026-12-11
+
+### 新增
+- **統一 WebSocket 事件匯流排（`/ws/events`）**：將 `auth`、`rdp`、`edit`、`popout`、`updater` 與 `sftp` 即時事件整合至單一多工 WebSocket 連線（`eventHub`），支援主題快照、斷線重連 `resync` 與進度事件背壓保護，降低連線數與事件延遲。
+- **背景 SFTP 下載佇列與原生另存對話框**：新增 `SFTPDownloadManager`、單次授權 `save_token` 機制與傳輸進度列，支援單檔與目錄 ZIP 串流背景下載、即時進度／速率顯示、取消清理暫存檔、失敗重試、並發與歷史上限控制，以及備份還原／刪除主機時自動清除。
+- **工作區 3×3 格狀佈局與分頁操作**：新增 `WorkspaceLayoutMenu` 與 `dockLayout` 工具，支援最多 `3×3` 格狀分屏預設、平均分配窗格大小、一鍵合併與分頁右鍵「彈出獨立視窗」／「移至下一個窗格」（保留既有空窗格）及原生 RDP 分頁拖出彈出。
+- **終端功能鍵選單、鍵盤穿透與等比縮放**：新增 `TerminalKeysMenu`（支援 `F1`–`F12` 與常用特殊控制鍵）、鍵盤穿透模式（`Ctrl+Alt+Home` 退出），並在狹窄窗格下導入 `0.5px` 細緻字級步進、自動模式保底 `80×24` 與 CSS `transform: scale()` 等比縮放搭配滑鼠座標補償。
+- **RDP 鍵盤攔截設定與焦點釋放**：主機 RDP 選項新增 `keyboard_hook_mode`（`remote`／`local`／`fullscreen`），搭配低階鍵盤 Hook 與 `AllowAxToContainerEvents` 支援 `Ctrl+Alt+Home` 釋放遠端鍵盤焦點。
+- **外部編輯器關閉偵測與階層式資料夾選擇器**：支援透過行程結束與 Windows Restart Manager 檔案鎖追蹤編輯器關閉狀態，無未同步變更時自動清理暫存工作階段；新增可搜尋的樹狀資料夾選擇器（`FolderTreeSelect`）。
+
+### 改善與修正
+- **修正 SSH 終端滾輪捲動異常跳回最上面**：新增 `syncViewportScroll`，解決 Dockview 分頁切換／彈出還原離屏後 `.xterm-viewport.scrollTop` 被瀏覽器歸零未同步，以及等比縮放前計算捲動區域高度短少導致滾輪跳頂的問題。
+- **修正 Windows 視窗最小化還原 WebView2 空白／凍結**：為主視窗（`mainWindowRestoreGuard`）與 Popout 視窗加入兩階段還原重繪與 `WM_DPICHANGED`／`WM_SETFOCUS` 處理，並強化 RDP 視窗喚起與最小化同步。
+- **終端機與介面邊界修復**：保護 Windows `AltGr` 與 IME 組字輸入不被攔截、修正空主工作區與彈出視窗內容區分頁拖放、修正 xRDP 彈出視窗下 `EditSyncToast` 原生視窗避讓、修復 SFTP／Edit 前端狀態與後端事件競態，以及 `ConnectionManager`／`SFTPManager` 優雅關閉並發競態。
+
+### 文件與維護
+- 更新 `Makefile`、`internal/version/version.go`、`cmd/desktop/winres/winres.json`、`.github/workflows/build.yml`、`web/package.json`、`web/package-lock.json`、`README.md` 與 `CHANGELOG.md` 至 `0.3.4`。
+
+---
+
 ## [0.3.3] - 2026-12-08
 
 ### 改善與修正

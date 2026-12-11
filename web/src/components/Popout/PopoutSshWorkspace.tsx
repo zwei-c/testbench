@@ -19,6 +19,7 @@ import {
 } from "dockview-react";
 import { Minimize2, Plus, Radio, Search, X } from "lucide-react";
 import { api } from "../../api/client";
+import { eventHub } from "../../api/eventHub";
 import type { PopoutEvent, PopoutInfo, SSHHost } from "../../api/types";
 import { useBroadcastStore } from "../../stores/broadcastStore";
 import { useSettingsStore } from "../../stores/settingsStore";
@@ -38,6 +39,7 @@ import {
   BroadcastTabMenu,
   type BroadcastTabMenuState,
 } from "../Workspace/BroadcastTabMenu";
+import { TerminalKeysMenu } from "../Workspace/TerminalKeysMenu";
 import { TerminalSizeMenu } from "../Workspace/TerminalSizeMenu";
 import {
   PopoutTerminalPanel,
@@ -217,6 +219,7 @@ function PopoutGroupHeaderActions({
     <div className="flex h-full items-center gap-0.5 pr-1.5">
       {activePanel && (
         <>
+          <TerminalKeysMenu panelId={activePanel.id} />
           <TerminalSizeMenu panelId={activePanel.id} variant="topbar" />
           <button
             type="button"
@@ -577,6 +580,16 @@ export const PopoutSshWorkspace = forwardRef<
     let layoutRaf: number | null = null;
 
     dockDisposablesRef.current = [
+      dockApi.onWillShowOverlay((e) => {
+        if (e.kind === "edge" || (e.kind === "content" && e.position !== "center")) {
+          e.preventDefault();
+        }
+      }),
+      dockApi.onWillDrop((e) => {
+        if (e.kind === "edge" || (e.kind === "content" && e.position !== "center")) {
+          e.preventDefault();
+        }
+      }),
       dockApi.onWillDragPanel((ev) => {
         const panelId = ev.panel.id;
         const termMeta = useTerminalStore.getState().panels[panelId];
@@ -704,6 +717,8 @@ export const PopoutSshWorkspace = forwardRef<
           terminalRegistry.disposePanel(panel.id);
           if (wasRegistered) {
             void api.popout.close(panel.id, true).catch(() => {});
+          } else if (dockApi.panels.length === 0) {
+            void api.popout.closeWindow(windowId, true).catch(() => {});
           }
         }
 
@@ -735,102 +750,85 @@ export const PopoutSshWorkspace = forwardRef<
     const dockApi = dockApiRef.current;
     if (!dockApi) return;
 
-    const es = new EventSource(api.popout.eventsUrl());
+    const applySessions = (parsed: { sessions?: PopoutInfo[] } | PopoutInfo[]) => {
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.sessions)
+          ? parsed.sessions
+          : null;
+      if (!list) return;
 
-    const onSessions = (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(String(ev.data)) as
-          | { sessions?: PopoutInfo[] }
-          | PopoutInfo[];
-        const list = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed?.sessions)
-            ? parsed.sessions
-            : null;
-        if (!list) return;
+      const matching = list.filter(
+        (item) =>
+          item &&
+          item.kind === "ssh" &&
+          (item.window_id || item.panel_id) === windowId
+      );
+      const serverIds = new Set(matching.map((m) => m.panel_id));
 
-        const matching = list.filter(
-          (item) =>
-            item &&
-            item.kind === "ssh" &&
-            (item.window_id || item.panel_id) === windowId
-        );
-        const serverIds = new Set(matching.map((m) => m.panel_id));
-
-        for (const item of matching) {
-          attachServerTab(dockApi, item, false);
-        }
-
-        for (const panel of [...dockApi.panels]) {
-          if (
-            registeredIdsRef.current.has(panel.id) &&
-            !serverIds.has(panel.id) &&
-            !localCreatingIdsRef.current.has(panel.id)
-          ) {
-            registeredIdsRef.current.delete(panel.id);
-            removalReasonRef.current.set(panel.id, "server");
-            panel.api.close();
-          }
-        }
-
-        emitActiveState(dockApi);
-      } catch {
-        // Ignore malformed SSE payloads.
+      for (const item of matching) {
+        attachServerTab(dockApi, item, false);
       }
-    };
 
-    const onPopoutEvent = (ev: MessageEvent) => {
-      try {
-        const event = JSON.parse(String(ev.data)) as PopoutEvent;
+      for (const panel of [...dockApi.panels]) {
         if (
-          event?.type === "close_requested" &&
-          (event.window_id || "") === windowId
+          registeredIdsRef.current.has(panel.id) &&
+          !serverIds.has(panel.id) &&
+          !localCreatingIdsRef.current.has(panel.id)
         ) {
-          onCloseRequestedRef.current?.();
-          return;
+          registeredIdsRef.current.delete(panel.id);
+          removalReasonRef.current.set(panel.id, "server");
+          panel.api.close();
         }
-        if (!event?.panel_id) return;
-        const eventWindowId = event.window_id || event.panel_id;
-        if (eventWindowId !== windowId) return;
+      }
 
-        if (event.type === "opened" && event.kind === "ssh") {
-          attachServerTab(dockApi, event, event.origin !== "popout");
-          emitActiveState(dockApi);
-          return;
-        }
+      emitActiveState(dockApi);
+    };
 
-        if (event.type === "focused") {
-          const panel = dockApi.getPanel(event.panel_id);
-          if (panel) {
-            panel.api.setActive();
-            requestAnimationFrame(() => terminalRegistry.focus(event.panel_id));
-          }
-          return;
-        }
+    const applyPopoutEvent = (event: PopoutEvent) => {
+      if (
+        event?.type === "close_requested" &&
+        (event.window_id || "") === windowId
+      ) {
+        onCloseRequestedRef.current?.();
+        return;
+      }
+      if (!event?.panel_id) return;
+      const eventWindowId = event.window_id || event.panel_id;
+      if (eventWindowId !== windowId) return;
 
-        if (event.type === "closed") {
-          registeredIdsRef.current.delete(event.panel_id);
-          const panel = dockApi.getPanel(event.panel_id);
-          if (panel) {
-            removalReasonRef.current.set(event.panel_id, "server");
-            panel.api.close();
-          }
+      if (event.type === "opened" && event.kind === "ssh") {
+        attachServerTab(dockApi, event, event.origin !== "popout");
+        emitActiveState(dockApi);
+        return;
+      }
+
+      if (event.type === "focused") {
+        const panel = dockApi.getPanel(event.panel_id);
+        if (panel) {
+          panel.api.setActive();
+          requestAnimationFrame(() => terminalRegistry.focus(event.panel_id));
         }
-      } catch {
-        // Ignore malformed SSE payloads.
+        return;
+      }
+
+      if (event.type === "closed") {
+        registeredIdsRef.current.delete(event.panel_id);
+        const panel = dockApi.getPanel(event.panel_id);
+        if (panel) {
+          removalReasonRef.current.set(event.panel_id, "server");
+          panel.api.close();
+        }
       }
     };
 
-    es.addEventListener("sessions", onSessions as EventListener);
-    es.addEventListener("event", onPopoutEvent as EventListener);
-    es.onmessage = onPopoutEvent;
-
-    return () => {
-      es.removeEventListener("sessions", onSessions as EventListener);
-      es.removeEventListener("event", onPopoutEvent as EventListener);
-      es.onmessage = null;
-      es.close();
-    };
+    return eventHub.subscribe("popout", (env) => {
+      if (env.type === "snapshot") {
+        applySessions(env.data as { sessions?: PopoutInfo[] } | PopoutInfo[]);
+        return;
+      }
+      applyPopoutEvent(env.data as PopoutEvent);
+    });
   }, [attachServerTab, dockReady, emitActiveState, windowId]);
 
   useEffect(() => {
@@ -886,6 +884,8 @@ export const PopoutSshWorkspace = forwardRef<
           components={COMPONENTS}
           tabComponents={TAB_COMPONENTS}
           rightHeaderActionsComponent={PopoutGroupHeaderActions}
+          dndEdges={false}
+          disableFloatingGroups={true}
           onReady={handleReady}
         />
       </div>

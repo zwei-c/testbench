@@ -44,10 +44,28 @@ const (
 	wmDestroy       = 0x0002
 	wmMove          = 0x0003
 	wmSize          = 0x0005
+	wmSetFocus      = 0x0007
 	wmClose         = 0x0010
 	wmGetMinMaxInfo = 0x0024
+	wmTimer         = 0x0113
+	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
 	wmFinishClose   = wmApp + 2
+
+	sizeRestored  = 0
+	sizeMinimized = 1
+	sizeMaximized = 2
+
+	popoutRestoreTimerID  = 1
+	popoutRestoreSettleMs = 100
+	popoutRestoreNudgeMs  = 35
+
+	swpNoZOrder   = 0x0004
+	swpNoActivate = 0x0010
+
+	rdwInvalidate  = 0x0001
+	rdwAllChildren = 0x0080
+	rdwFrame       = 0x0400
 
 	dwmwaUseImmersiveDarkMode   = 20
 	dwmwaUseImmersiveDarkMode19 = 19
@@ -83,8 +101,14 @@ var (
 	procGetCursorPos          = user32.NewProc("GetCursorPos")
 	procWindowFromPoint       = user32.NewProc("WindowFromPoint")
 	procGetAncestor           = user32.NewProc("GetAncestor")
+	procGetClassNameW         = user32.NewProc("GetClassNameW")
 	procGetWindowThreadProcId = user32.NewProc("GetWindowThreadProcessId")
 	procGetWindowRect         = user32.NewProc("GetWindowRect")
+	procGetClientRect         = user32.NewProc("GetClientRect")
+	procSetWindowPos          = user32.NewProc("SetWindowPos")
+	procRedrawWindow          = user32.NewProc("RedrawWindow")
+	procSetTimer              = user32.NewProc("SetTimer")
+	procKillTimer             = user32.NewProc("KillTimer")
 	procMonitorFromPoint      = user32.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
 	procGetAsyncKeyState      = user32.NewProc("GetAsyncKeyState")
@@ -187,6 +211,10 @@ type popoutWindow struct {
 	closing          atomic.Bool
 	cancelRequested  atomic.Bool
 	doneCh           chan struct{}
+
+	// STA-thread-only minimize/restore refresh state.
+	wasMinimized bool
+	restorePhase int
 }
 
 type windowsBackend struct {
@@ -389,11 +417,19 @@ func (b *windowsBackend) InspectCursor() (CursorTarget, error) {
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcId.Call(rootHwnd, uintptr(unsafe.Pointer(&pid)))
 		if pid != 0 && pid == uint32(os.Getpid()) {
-			return CursorTarget{
-				Kind: CursorTargetMain,
-				X:    int(pt.X),
-				Y:    int(pt.Y),
-			}, nil
+			var classBuf [64]uint16
+			n, _, _ := procGetClassNameW.Call(rootHwnd, uintptr(unsafe.Pointer(&classBuf[0])), uintptr(len(classBuf)))
+			className := ""
+			if n > 0 && n <= uintptr(len(classBuf)) {
+				className = windows.UTF16ToString(classBuf[:n])
+			}
+			if className != "TestbenchEmbeddedRDPHost" {
+				return CursorTarget{
+					Kind: CursorTargetMain,
+					X:    int(pt.X),
+					Y:    int(pt.Y),
+				}, nil
+			}
 		}
 	} else {
 		hwndMapMu.Lock()
@@ -629,7 +665,15 @@ func closeWebView2Controller(ctrl *edge.ICoreWebView2Controller) {
 	}
 }
 
+func (pw *popoutWindow) cancelRestoreTimer(hwnd uintptr) {
+	if pw.restorePhase != 0 && hwnd != 0 {
+		_, _, _ = procKillTimer.Call(hwnd, popoutRestoreTimerID)
+	}
+	pw.restorePhase = 0
+}
+
 func (pw *popoutWindow) finishClose(hwnd uintptr) {
+	pw.cancelRestoreTimer(hwnd)
 	if pw.chromium != nil {
 		pw.chromium.ShuttingDown()
 		if ctrl := pw.chromium.GetController(); ctrl != nil {
@@ -660,6 +704,24 @@ func popoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintpt
 			if pw.closing.Load() {
 				return 0
 			}
+			if wParam == sizeMinimized {
+				pw.wasMinimized = true
+				pw.cancelRestoreTimer(hwnd)
+				if pw.req.Kind == KindXRDP && pw.embedRdpMgr != nil {
+					pw.embedRdpMgr.NotifyPopoutMoved(pw.req.PanelID)
+				}
+				return 0
+			}
+			if pw.wasMinimized {
+				pw.wasMinimized = false
+				pw.cancelRestoreTimer(hwnd)
+				if pw.chromium != nil {
+					_ = pw.chromium.NotifyParentWindowPositionChanged()
+				}
+				if tid, _, _ := procSetTimer.Call(hwnd, popoutRestoreTimerID, popoutRestoreSettleMs, 0); tid != 0 {
+					pw.restorePhase = 1
+				}
+			}
 			if pw.chromium != nil {
 				pw.chromium.Resize()
 			}
@@ -667,6 +729,72 @@ func popoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintpt
 				pw.embedRdpMgr.NotifyPopoutMoved(pw.req.PanelID)
 			}
 			return 0
+
+		case wmSetFocus:
+			if !pw.closing.Load() && pw.chromium != nil {
+				pw.chromium.Focus()
+				return 0
+			}
+
+		case wmDpiChanged:
+			if pw.closing.Load() {
+				return 0
+			}
+			if lParam != 0 {
+				suggested := *(**winRECT)(unsafe.Pointer(&lParam))
+				_, _, _ = procSetWindowPos.Call(
+					hwnd,
+					0,
+					uintptr(suggested.Left),
+					uintptr(suggested.Top),
+					uintptr(suggested.Right-suggested.Left),
+					uintptr(suggested.Bottom-suggested.Top),
+					swpNoZOrder|swpNoActivate,
+				)
+			}
+			if pw.chromium != nil {
+				pw.chromium.Resize()
+				_ = pw.chromium.NotifyParentWindowPositionChanged()
+			}
+			if pw.req.Kind == KindXRDP && pw.embedRdpMgr != nil {
+				pw.embedRdpMgr.NotifyPopoutMoved(pw.req.PanelID)
+			}
+			return 0
+
+		case wmTimer:
+			if wParam == popoutRestoreTimerID {
+				phase := pw.restorePhase
+				pw.cancelRestoreTimer(hwnd)
+				if pw.closing.Load() || pw.chromium == nil {
+					return 0
+				}
+				iconic, _, _ := procIsIconic.Call(hwnd)
+				if iconic != 0 {
+					return 0
+				}
+				if phase == 1 {
+					var cr winRECT
+					got, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr)))
+					cw := cr.Right - cr.Left
+					ch := cr.Bottom - cr.Top
+					if got != 0 && cw > 2 && ch > 2 {
+						pw.chromium.ResizeWithBounds(&edge.Rect{
+							Left:   0,
+							Top:    0,
+							Right:  cw,
+							Bottom: ch - 1,
+						})
+						if tid, _, _ := procSetTimer.Call(hwnd, popoutRestoreTimerID, popoutRestoreNudgeMs, 0); tid != 0 {
+							pw.restorePhase = 2
+							return 0
+						}
+					}
+				}
+				pw.chromium.Resize()
+				_ = pw.chromium.NotifyParentWindowPositionChanged()
+				_, _, _ = procRedrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwFrame)
+				return 0
+			}
 
 		case wmMove:
 			if pw.closing.Load() {
@@ -712,6 +840,7 @@ func popoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintpt
 			return 0
 
 		case wmDestroy:
+			pw.cancelRestoreTimer(hwnd)
 			hwndMapMu.Lock()
 			delete(hwndMap, hwnd)
 			hwndMapMu.Unlock()

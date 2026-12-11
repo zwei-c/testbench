@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,15 +122,20 @@ func (l fakeHostLookup) GetHost(_ context.Context, id string) (store.SSHHost, er
 }
 
 type fakeOpener struct {
-	mu    sync.Mutex
-	calls []string
+	mu       sync.Mutex
+	calls    []string
+	handleFn func(localPath, editorCmd string) OpenHandle
 }
 
-func (o *fakeOpener) Open(localPath, editorCmd string) error {
+func (o *fakeOpener) Open(localPath, editorCmd string) (OpenHandle, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.calls = append(o.calls, editorCmd+"|"+localPath)
-	return nil
+	fn := o.handleFn
+	o.mu.Unlock()
+	if fn != nil {
+		return fn(localPath, editorCmd), nil
+	}
+	return OpenHandle{}, nil
 }
 
 func (o *fakeOpener) count() int {
@@ -147,6 +153,7 @@ func newTestManager(t *testing.T, fs RemoteFS) (*Manager, *fakeOpener, string) {
 	mgr.pollInterval = 20 * time.Millisecond
 	mgr.debounceDelay = 30 * time.Millisecond
 	mgr.readRetryWait = 10 * time.Millisecond
+	mgr.handoffGrace = 80 * time.Millisecond
 	t.Cleanup(mgr.CloseAll)
 	return mgr, opener, tmpDir
 }
@@ -577,5 +584,321 @@ func TestManager_DefaultTempDirSweep(t *testing.T) {
 	mgr.CloseAll()
 	if _, err := os.Stat(filepath.Join(os.TempDir(), "testbench-edit")); !os.IsNotExist(err) {
 		t.Fatalf("expected CloseAll sweep of default editDir, stat err=%v", err)
+	}
+}
+
+func TestManager_EditorCloseAutoCleanupWhenClean(t *testing.T) {
+	fs := newFakeRemoteFS()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fs.put("h1", "/etc/clean.conf", []byte("unchanged"), 0o644, t0)
+
+	mgr, opener, _ := newTestManager(t, fs)
+	exitCh := make(chan struct{})
+	opener.handleFn = func(_, _ string) OpenHandle {
+		return OpenHandle{Exited: exitCh, WaitGuaranteed: true}
+	}
+
+	events, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, _, err := mgr.Open(context.Background(), "h1", "/etc/clean.conf", `C:\Tools\Code.exe`)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if info.CloseTracking != "process" {
+		t.Fatalf("CloseTracking = %q, want process", info.CloseTracking)
+	}
+
+	close(exitCh)
+	ev := waitForEvent(t, events, "closed")
+	if ev.Session.ID != info.ID {
+		t.Fatalf("closed session id = %q, want %q", ev.Session.ID, info.ID)
+	}
+	if _, err := os.Stat(filepath.Dir(info.LocalPath)); !os.IsNotExist(err) {
+		t.Fatalf("expected temp session dir cleaned up, stat err=%v", err)
+	}
+}
+
+func TestManager_EditorClosePreservesPendingUntilSynced(t *testing.T) {
+	fs := newFakeRemoteFS()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fs.put("h1", "/etc/pending.conf", []byte("before"), 0o644, t0)
+
+	mgr, opener, _ := newTestManager(t, fs)
+	exitCh := make(chan struct{})
+	opener.handleFn = func(_, _ string) OpenHandle {
+		return OpenHandle{Exited: exitCh, WaitGuaranteed: true}
+	}
+
+	events, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, _, err := mgr.Open(context.Background(), "h1", "/etc/pending.conf", `C:\Tools\Code.exe`)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write a local edit and close the editor immediately (testing flush inside handleEditorClosed too).
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(info.LocalPath, []byte("after"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	close(exitCh)
+
+	ev := waitForEvent(t, events, "updated")
+	if ev.Session.Status != StatusPending || !ev.Session.EditorClosed {
+		t.Fatalf("expected StatusPending with EditorClosed=true, got %+v", ev.Session)
+	}
+	if _, err := os.Stat(info.LocalPath); err != nil {
+		t.Fatalf("expected temp file preserved while pending: %v", err)
+	}
+
+	// SyncNow should upload and then auto-close because editor is already closed.
+	synced, err := mgr.SyncNow(context.Background(), info.ID, false)
+	if err != nil {
+		t.Fatalf("SyncNow: %v", err)
+	}
+	if !synced.EditorClosed {
+		t.Fatalf("expected synced snapshot to report EditorClosed=true")
+	}
+	_ = waitForEvent(t, events, "closed")
+	fs.mu.Lock()
+	got := string(fs.files["h1:/etc/pending.conf"].data)
+	fs.mu.Unlock()
+	if got != "after" {
+		t.Fatalf("remote content = %q, want after", got)
+	}
+	if len(mgr.List()) != 0 {
+		t.Fatalf("expected session removed after final sync, got %d", len(mgr.List()))
+	}
+}
+
+func TestManager_FastExitHandoffManualVsFileLock(t *testing.T) {
+	t.Run("no_lock_marks_manual", func(t *testing.T) {
+		fs := newFakeRemoteFS()
+		t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		fs.put("h1", "/etc/manual.conf", []byte("x"), 0o644, t0)
+
+		mgr, opener, _ := newTestManager(t, fs)
+		exitCh := make(chan struct{})
+		opener.handleFn = func(_, _ string) OpenHandle {
+			return OpenHandle{Exited: exitCh, WaitGuaranteed: false}
+		}
+		mgr.isFileInUse = func(string) (bool, bool) {
+			return false, true
+		}
+
+		events, unsub := mgr.Subscribe()
+		defer unsub()
+
+		info, _, err := mgr.Open(context.Background(), "h1", "/etc/manual.conf", `C:\Tools\npp.exe`)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		close(exitCh) // Fast exit before handoffGrace (80ms)
+
+		ev := waitForEvent(t, events, "updated")
+		if ev.Session.CloseTracking != "manual" {
+			t.Fatalf("CloseTracking = %q, want manual", ev.Session.CloseTracking)
+		}
+		if len(mgr.List()) != 1 {
+			t.Fatalf("expected session kept active in manual mode")
+		}
+		_ = info
+	})
+
+	t.Run("locked_tracks_until_unlocked", func(t *testing.T) {
+		fs := newFakeRemoteFS()
+		t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		fs.put("h1", "/etc/locked.conf", []byte("x"), 0o644, t0)
+
+		mgr, opener, _ := newTestManager(t, fs)
+		exitCh := make(chan struct{})
+		opener.handleFn = func(_, _ string) OpenHandle {
+			return OpenHandle{Exited: exitCh, WaitGuaranteed: false}
+		}
+
+		var lockMu sync.Mutex
+		locked := true
+		mgr.isFileInUse = func(string) (bool, bool) {
+			lockMu.Lock()
+			defer lockMu.Unlock()
+			return locked, true
+		}
+
+		events, unsub := mgr.Subscribe()
+		defer unsub()
+
+		info, _, err := mgr.Open(context.Background(), "h1", "/etc/locked.conf", `C:\Tools\wordpad.exe`)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		close(exitCh)
+
+		time.Sleep(60 * time.Millisecond)
+		if len(mgr.List()) != 1 {
+			t.Fatalf("expected session kept alive while file lock held")
+		}
+
+		lockMu.Lock()
+		locked = false
+		lockMu.Unlock()
+
+		ev := waitForEvent(t, events, "closed")
+		if ev.Session.ID != info.ID {
+			t.Fatalf("closed id = %q, want %q", ev.Session.ID, info.ID)
+		}
+	})
+}
+
+func TestManager_ReloadRemoteAutoClosesWhenEditorClosedAndRevertClearsPending(t *testing.T) {
+	fs := newFakeRemoteFS()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fs.put("h1", "/etc/reload.conf", []byte("orig"), 0o644, t0)
+
+	mgr, opener, _ := newTestManager(t, fs)
+	exitCh := make(chan struct{})
+	opener.handleFn = func(_, _ string) OpenHandle {
+		return OpenHandle{Exited: exitCh, WaitGuaranteed: true}
+	}
+
+	events, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, _, err := mgr.Open(context.Background(), "h1", "/etc/reload.conf", `C:\Tools\subl.exe`)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Edit -> pending, then revert back -> watching cleanly.
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(info.LocalPath, []byte("modified"), 0o600); err != nil {
+		t.Fatalf("WriteFile modified: %v", err)
+	}
+	_ = waitForEvent(t, events, string(StatusPending))
+
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(info.LocalPath, []byte("orig"), 0o600); err != nil {
+		t.Fatalf("WriteFile revert: %v", err)
+	}
+	reverted := waitForEvent(t, events, "updated")
+	if reverted.Session.Status != StatusWatching {
+		t.Fatalf("expected StatusWatching after revert, got %s", reverted.Session.Status)
+	}
+
+	// Now edit again and close editor -> pending with editorClosed=true.
+	time.Sleep(25 * time.Millisecond)
+	if err := os.WriteFile(info.LocalPath, []byte("unsaved"), 0o600); err != nil {
+		t.Fatalf("WriteFile unsaved: %v", err)
+	}
+	close(exitCh)
+	upd := waitForEvent(t, events, "updated")
+	if upd.Session.Status != StatusPending || !upd.Session.EditorClosed {
+		t.Fatalf("expected StatusPending with EditorClosed=true, got %+v", upd.Session)
+	}
+
+	// ReloadRemote discards edits -> since editor already closed, session auto-closes.
+	if _, err := mgr.ReloadRemote(context.Background(), info.ID); err != nil {
+		t.Fatalf("ReloadRemote: %v", err)
+	}
+	_ = waitForEvent(t, events, "closed")
+	if len(mgr.List()) != 0 {
+		t.Fatalf("expected session auto-closed after ReloadRemote, got %+v", mgr.List())
+	}
+}
+
+func TestManager_ReopenOverridesStaleExitAndStatusSyncingPreservedOnClose(t *testing.T) {
+	fs := newFakeRemoteFS()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fs.put("h1", "/etc/sync.conf", []byte("v1"), 0o644, t0)
+
+	mgr, opener, _ := newTestManager(t, fs)
+	exit1 := make(chan struct{})
+	exit2 := make(chan struct{})
+	var callNum int
+	opener.handleFn = func(_, _ string) OpenHandle {
+		callNum++
+		if callNum == 1 {
+			return OpenHandle{Exited: exit1, WaitGuaranteed: true}
+		}
+		return OpenHandle{Exited: exit2, WaitGuaranteed: true}
+	}
+
+	events, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, _, err := mgr.Open(context.Background(), "h1", "/etc/sync.conf", `C:\Tools\subl.exe`)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	// Reopen before exit1 fires -> stale exit1 must not close the session.
+	info2, reused, err := mgr.Open(context.Background(), "h1", "/etc/sync.conf", `C:\Tools\subl.exe`)
+	if err != nil || !reused || info2.ID != info.ID {
+		t.Fatalf("Open reopen: reused=%v id=%q err=%v", reused, info2.ID, err)
+	}
+	close(exit1)
+	time.Sleep(40 * time.Millisecond)
+	if len(mgr.List()) != 1 {
+		t.Fatalf("stale exit1 unexpectedly closed reopened session")
+	}
+
+	// Simulate editor closed during StatusSyncing -> session must stay open and mark editorClosed=true.
+	mgr.mu.Lock()
+	sess := mgr.sessions[info.ID]
+	sess.status = StatusSyncing
+	gen := sess.openGen
+	mgr.mu.Unlock()
+
+	if closed := mgr.handleEditorClosed(context.Background(), sess, gen); closed {
+		t.Fatalf("handleEditorClosed deleted session while StatusSyncing")
+	}
+	if list := mgr.List(); len(list) != 1 || !list[0].EditorClosed {
+		t.Fatalf("expected session preserved with EditorClosed=true, got %+v", list)
+	}
+	_ = events
+	close(exit2)
+}
+
+func TestManager_NonGuaranteedSlowHandoffFallsBackToFileLock(t *testing.T) {
+	fs := newFakeRemoteFS()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fs.put("h1", "/etc/handoff.conf", []byte("orig"), 0o644, t0)
+
+	mgr, opener, _ := newTestManager(t, fs)
+	mgr.handoffGrace = 20 * time.Millisecond
+	var locked atomic.Bool
+	locked.Store(true)
+	mgr.isFileInUse = func(_ string) (bool, bool) {
+		return locked.Load(), true
+	}
+
+	exitCh := make(chan struct{})
+	opener.handleFn = func(_, _ string) OpenHandle {
+		return OpenHandle{Exited: exitCh, WaitGuaranteed: false}
+	}
+
+	events, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, _, err := mgr.Open(context.Background(), "h1", "/etc/handoff.conf", "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Simulate launcher exiting AFTER handoffGrace while the handed-off app still locks the file.
+	time.Sleep(35 * time.Millisecond)
+	close(exitCh)
+	time.Sleep(50 * time.Millisecond)
+
+	if list := mgr.List(); len(list) != 1 || list[0].ID != info.ID {
+		t.Fatalf("expected session kept alive via file lock tracking after slow handoff, got %+v", list)
+	}
+
+	// Once lock is released, watchLoop should detect closure and clean up.
+	locked.Store(false)
+	_ = waitForEvent(t, events, "closed")
+	if list := mgr.List(); len(list) != 0 {
+		t.Fatalf("expected session auto-closed after lock release, got %+v", list)
 	}
 }

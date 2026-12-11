@@ -133,6 +133,9 @@ func (c *Core) Close() {
 		if c.EditMgr != nil {
 			c.EditMgr.CloseAll()
 		}
+		if c.Server != nil {
+			c.Server.BeginClose()
+		}
 		if c.SFTPMgr != nil {
 			c.SFTPMgr.CloseAll()
 		}
@@ -141,6 +144,9 @@ func (c *Core) Close() {
 		}
 		if c.SSHMgr != nil {
 			c.SSHMgr.CloseAll()
+		}
+		if c.Server != nil {
+			c.Server.WaitClose()
 		}
 		if c.Store != nil {
 			if err := c.Store.Close(); err != nil && c.Logger != nil {

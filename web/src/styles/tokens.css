@@ -164,7 +164,7 @@ optgroup {
   background: var(--accent);
 }
 
-/* Xterm container sizing: keep padding on outer wrapper so FitAddon measures zero-padding stage */
+/* Xterm container sizing: keep padding on outer wrapper so bounds measurement stays exact */
 .xterm-mount-root {
   width: 100%;
   height: 100%;
@@ -174,7 +174,7 @@ optgroup {
 }
 
 .xterm-mount-root--fixed {
-  overflow: auto;
+  overflow: hidden;
 }
 
 .xterm-mount-stage {
@@ -186,7 +186,7 @@ optgroup {
   overflow: hidden;
 }
 
-.xterm-mount-root--fixed .xterm-mount-stage {
+.xterm-mount-root--fixed:not(.xterm-mount-root--scaled) .xterm-mount-stage {
   width: max-content;
   height: max-content;
   min-width: 100%;
@@ -199,13 +199,17 @@ optgroup {
   width: 100%;
 }
 
-.xterm-mount-root--fixed .xterm-mount-stage .xterm {
+.xterm-mount-root--fixed:not(.xterm-mount-root--scaled) .xterm-mount-stage .xterm {
   width: max-content;
   height: max-content;
   min-width: 100%;
   min-height: 100%;
-  padding-right: 6px;
-  box-sizing: content-box;
+  box-sizing: border-box;
+}
+
+.xterm-mount-root--scaled .xterm-mount-stage {
+  overflow: hidden;
+  will-change: transform;
 }
 
 /* noVNC container sizing */

@@ -1,5 +1,4 @@
 import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { api } from "../api/client";
@@ -25,9 +24,15 @@ import {
   type BroadcastCandidatePanel,
 } from "../utils/broadcast";
 import { matchesKeyCombo } from "../utils/keybindings";
+import { encodeFunctionKey, isFunctionKeyName } from "../utils/terminalKeys";
 import {
+  MIN_AUTO_TERM_COLS,
+  MIN_AUTO_TERM_ROWS,
   MIN_FIXED_TERM_FONT_SIZE,
+  TERMINAL_FONT_SIZE_STEP,
+  computeAutoGridDimensions,
   computeFixedFontSize,
+  computeProportionalDisplayScale,
   isTerminalDeviceResponse,
   parseFixedSizeMode,
   shouldSendPtyResize,
@@ -65,11 +70,14 @@ interface TerminalInstance {
   root: HTMLDivElement;
   stage: HTMLDivElement;
   term: Terminal;
-  fitAddon: FitAddon;
   searchAddon: SearchAddon;
   visibilityRaf: number | null;
   opened: boolean;
   sizeMode: TerminalSizeMode;
+  baseCellWidthPerPx: number;
+  baseCellHeightPerPx: number;
+  displayScale: number;
+  lastFitKey: string;
 
   ws: WebSocket | null;
   pingTimer: number | null;
@@ -118,15 +126,31 @@ class TerminalRegistry {
   private instances = new Map<string, TerminalInstance>();
   private fontSize = loadFontSize();
   private suppressBroadcast = false;
+  private wasDocumentHidden = false;
+  private restoreRefreshRaf: number | null = null;
 
   constructor() {
     if (typeof window !== "undefined") {
       this.watchDevicePixelRatio();
     }
-    if (typeof document !== "undefined" && document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        this.refreshAllOpenedMetrics();
+    if (typeof document !== "undefined") {
+      this.wasDocumentHidden = document.visibilityState === "hidden";
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+          this.wasDocumentHidden = true;
+          this.cancelRestoreRefresh();
+          return;
+        }
+        if (document.visibilityState === "visible" && this.wasDocumentHidden) {
+          this.wasDocumentHidden = false;
+          this.scheduleRestoreRefresh();
+        }
       });
+      if (document.fonts?.ready) {
+        void document.fonts.ready.then(() => {
+          this.refreshAllOpenedMetrics();
+        });
+      }
     }
   }
 
@@ -146,6 +170,40 @@ class TerminalRegistry {
     if (inst.visibilityRaf !== null) {
       window.cancelAnimationFrame(inst.visibilityRaf);
       inst.visibilityRaf = null;
+    }
+  }
+
+  private syncViewportScroll(inst: TerminalInstance) {
+    if (!inst.opened || !this.isInstanceVisible(inst)) return;
+    const core = (inst.term as unknown as {
+      _core?: {
+        viewport?: {
+          _lastRecordedViewportHeight?: number;
+          _lastScrollTop?: number;
+          _viewportElement?: HTMLElement;
+          _ignoreNextScrollEvent?: boolean;
+          syncScrollArea?: (immediate?: boolean) => void;
+        };
+      };
+    })._core;
+    const viewport = core?.viewport;
+    if (!viewport?.syncScrollArea) return;
+    const vpEl = viewport._viewportElement;
+    const prevScrollTop = vpEl?.scrollTop;
+    // Invalidate Viewport's cached heights/scrollTop so syncScrollArea(true) always
+    // re-measures offsetHeight, rebuilds .xterm-scroll-area height, and restores DOM
+    // scrollTop even after DOM detachment (tab switch / popout / display:none) reset it to 0.
+    viewport._lastRecordedViewportHeight = -1;
+    viewport._lastScrollTop = -1;
+    viewport.syncScrollArea(true);
+    if (vpEl) {
+      viewport._lastScrollTop = vpEl.scrollTop;
+      // On non-integer DPR (e.g. 125%), assigning float scrollTop can clamp to the same integer
+      // without firing a browser 'scroll' event; clear _ignoreNextScrollEvent so the next wheel
+      // tick is not swallowed.
+      if (prevScrollTop !== undefined && vpEl.scrollTop === prevScrollTop) {
+        viewport._ignoreNextScrollEvent = false;
+      }
     }
   }
 
@@ -174,6 +232,7 @@ class TerminalRegistry {
       renderer?.handleResize?.(inst.term.cols, inst.term.rows);
       core?._renderService?.handleResize?.(inst.term.cols, inst.term.rows);
     }
+    this.syncViewportScroll(inst);
   }
 
   private scheduleVisibilitySync(
@@ -206,13 +265,74 @@ class TerminalRegistry {
     });
   }
 
-  private refreshAllOpenedMetrics() {
+  private resetStageTransform(inst: TerminalInstance) {
+    inst.displayScale = 1;
+    inst.root.classList.remove("xterm-mount-root--scaled");
+    inst.stage.style.width = "";
+    inst.stage.style.height = "";
+    inst.stage.style.transform = "";
+    inst.stage.style.transformOrigin = "";
+  }
+
+  private applyStageScale(
+    inst: TerminalInstance,
+    stageWidth: number,
+    stageHeight: number,
+    scale: number
+  ) {
+    inst.displayScale = scale;
+    inst.root.classList.add("xterm-mount-root--scaled");
+    inst.stage.style.width = `${stageWidth}px`;
+    inst.stage.style.height = `${stageHeight}px`;
+    inst.stage.style.transform = `scale(${scale})`;
+    inst.stage.style.transformOrigin = "top left";
+  }
+
+  private getAvailableBounds(inst: TerminalInstance): {
+    availableWidth: number;
+    availableHeight: number;
+  } {
+    const rootStyle = window.getComputedStyle(inst.root);
+    const padX =
+      (parseFloat(rootStyle.paddingLeft) || 0) +
+      (parseFloat(rootStyle.paddingRight) || 0);
+    const padY =
+      (parseFloat(rootStyle.paddingTop) || 0) +
+      (parseFloat(rootStyle.paddingBottom) || 0);
+    return {
+      availableWidth: Math.max(0, inst.root.clientWidth - padX),
+      availableHeight: Math.max(0, inst.root.clientHeight - padY),
+    };
+  }
+
+  private cancelRestoreRefresh() {
+    if (this.restoreRefreshRaf !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.restoreRefreshRaf);
+      this.restoreRefreshRaf = null;
+    }
+  }
+
+  private scheduleRestoreRefresh() {
+    if (typeof window === "undefined") return;
+    this.cancelRestoreRefresh();
+    this.restoreRefreshRaf = window.requestAnimationFrame(() => {
+      this.restoreRefreshRaf = window.requestAnimationFrame(() => {
+        this.restoreRefreshRaf = null;
+        this.refreshAllOpenedMetrics(false);
+      });
+    });
+  }
+
+  private refreshAllOpenedMetrics(forcePtyResize = true) {
     for (const [id, inst] of this.instances) {
+      inst.baseCellWidthPerPx = 0;
+      inst.baseCellHeightPerPx = 0;
+      inst.lastFitKey = "";
       if (!inst.opened || !this.isInstanceVisible(inst)) {
         continue;
       }
       this.syncDomRendererMetrics(inst, true);
-      this.fitAndSync(id);
+      this.fitAndSync(id, forcePtyResize);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
     }
   }
@@ -229,13 +349,13 @@ class TerminalRegistry {
       // Ignore localStorage errors.
     }
     for (const [id, inst] of this.instances) {
+      inst.baseCellWidthPerPx = 0;
+      inst.baseCellHeightPerPx = 0;
+      inst.lastFitKey = "";
       if (!this.isInstanceVisible(inst)) {
         continue;
       }
-      if (parseFixedSizeMode(inst.sizeMode) === null) {
-        inst.term.options.fontSize = clamped;
-      }
-      this.fitAndSync(id);
+      this.fitAndSync(id, true);
       if (inst.opened && this.isInstanceVisible(inst)) {
         this.syncDomRendererMetrics(inst, true);
         inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
@@ -297,11 +417,9 @@ class TerminalRegistry {
       },
     });
 
-    const fitAddon = new FitAddon();
     const searchAddon = new SearchAddon();
     const webLinksAddon = new WebLinksAddon();
 
-    term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
     term.loadAddon(webLinksAddon);
 
@@ -319,11 +437,14 @@ class TerminalRegistry {
       root,
       stage,
       term,
-      fitAddon,
       searchAddon,
       visibilityRaf: null,
       opened: false,
       sizeMode: savedMode,
+      baseCellWidthPerPx: 0,
+      baseCellHeightPerPx: 0,
+      displayScale: 1,
+      lastFitKey: "",
       ws: null,
       pingTimer: null,
       retryTimer: null,
@@ -352,90 +473,141 @@ class TerminalRegistry {
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== "keydown") return true;
 
+      const panelMeta = useTerminalStore.getState().panels[panelId];
+      const passthrough = Boolean(panelMeta?.passthrough);
+
+      // Ctrl+Alt+Home exits keyboard passthrough mode safely on Windows (avoids OS Ctrl+Shift+Esc).
+      if (
+        passthrough &&
+        (ev.ctrlKey || ev.metaKey) &&
+        ev.altKey &&
+        !ev.shiftKey &&
+        ev.key === "Home"
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        useTerminalStore.getState().updatePanel(panelId, { passthrough: false });
+        return false;
+      }
+
       const kb = useSettingsStore.getState().keybindings;
+      const fnNum = isFunctionKeyName(ev.key);
 
-      // Copy selection
-      if (matchesKeyCombo(ev, kb.terminalCopy)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const sel = term.getSelection();
-        if (sel) {
-          void navigator.clipboard.writeText(sel).catch(() => {});
+      if (!passthrough) {
+        // Copy selection
+        if (matchesKeyCombo(ev, kb.terminalCopy)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const sel = term.getSelection();
+          if (sel) {
+            void navigator.clipboard.writeText(sel).catch(() => {});
+          }
+          return false;
         }
-        return false;
+
+        // Paste clipboard
+        if (matchesKeyCombo(ev, kb.terminalPaste)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void readClipboardTextSafely()
+            .then((txt) => {
+              if (txt) {
+                this.pasteToTargets(panelId, txt);
+              }
+            })
+            .catch(() => {});
+          return false;
+        }
+
+        // Open/toggle terminal search bar
+        if (matchesKeyCombo(ev, kb.terminalSearch)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          inst.onToggleSearch?.();
+          return false;
+        }
+
+        // Zoom terminal font size
+        if (matchesKeyCombo(ev, kb.terminalZoomIn)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.setFontSize(this.fontSize + 1);
+          return false;
+        }
+        if (matchesKeyCombo(ev, kb.terminalZoomOut)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.setFontSize(this.fontSize - 1);
+          return false;
+        }
+        if (matchesKeyCombo(ev, kb.terminalZoomReset)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.setFontSize(DEFAULT_TERM_FONT_SIZE);
+          return false;
+        }
+
+        // Reconnect disconnected terminal session without needing to click outside xterm.
+        const panelStatus = panelMeta?.status;
+        if (
+          (panelStatus === "disconnected" || panelStatus === "error") &&
+          matchesKeyCombo(ev, kb.reconnectSession)
+        ) {
+          ev.preventDefault();
+          return false;
+        }
+
+        // Let app-level global shortcuts bubble out to App.tsx without sending escape codes to PTY.
+        const ctrlOrMeta = ev.ctrlKey || ev.metaKey;
+        const key = ev.key.toLowerCase();
+        const quickHasShiftOrAlt = ev.shiftKey || ev.altKey;
+        if (
+          matchesKeyCombo(ev, kb.closePanel) ||
+          matchesKeyCombo(ev, kb.toggleSidebar) ||
+          matchesKeyCombo(ev, kb.toggleSidebarMode) ||
+          matchesKeyCombo(ev, kb.nextPanel) ||
+          matchesKeyCombo(ev, kb.prevPanel) ||
+          matchesKeyCombo(ev, kb.toggleBroadcast) ||
+          (quickHasShiftOrAlt && matchesKeyCombo(ev, kb.quickSwitcher)) ||
+          (ctrlOrMeta && ev.shiftKey && (key === "k" || key === "p"))
+        ) {
+          return false;
+        }
       }
 
-      // Paste clipboard
-      if (matchesKeyCombo(ev, kb.terminalPaste)) {
+      // Send F1..F12 (with or without Shift/Alt/Ctrl) directly as standard VT/xterm sequences
+      // and prevent WebView2/browser accelerator defaults (e.g. F1 help, F5 refresh, F10 menu, F12 devtools).
+      if (fnNum !== null) {
         ev.preventDefault();
         ev.stopPropagation();
-        void readClipboardTextSafely()
-          .then((txt) => {
-            if (txt) {
-              this.pasteToTargets(panelId, txt);
-            }
-          })
-          .catch(() => {});
+        const seq = encodeFunctionKey(fnNum, {
+          shift: ev.shiftKey,
+          alt: ev.altKey,
+          ctrl: ev.ctrlKey || ev.metaKey,
+        });
+        this.dispatchUserInput(panelId, seq);
         return false;
       }
 
-      // Open/toggle terminal search bar
-      if (matchesKeyCombo(ev, kb.terminalSearch)) {
+      // Prevent browser/WebView2 default menu or accelerator focus for Alt/Ctrl combos sent to PTY,
+      // while preserving IME composition and Windows AltGr (third-level shift: Ctrl+Alt) input.
+      const isComposing = ev.isComposing || ev.keyCode === 229;
+      const isAltGr =
+        ev.getModifierState?.("AltGraph") ||
+        (ev.ctrlKey && ev.altKey && !ev.metaKey && (!ev.keyCode || ev.keyCode > 47));
+      if (!isComposing && !isAltGr && (ev.altKey || ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
-        ev.stopPropagation();
-        inst.onToggleSearch?.();
-        return false;
       }
 
-      // Zoom terminal font size
-      if (matchesKeyCombo(ev, kb.terminalZoomIn)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.setFontSize(this.fontSize + 1);
-        return false;
-      }
-      if (matchesKeyCombo(ev, kb.terminalZoomOut)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.setFontSize(this.fontSize - 1);
-        return false;
-      }
-      if (matchesKeyCombo(ev, kb.terminalZoomReset)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.setFontSize(DEFAULT_TERM_FONT_SIZE);
-        return false;
-      }
-
-      // Reconnect disconnected terminal session without needing to click outside xterm.
-      const panelStatus = useTerminalStore.getState().panels[panelId]?.status;
-      if (
-        (panelStatus === "disconnected" || panelStatus === "error") &&
-        matchesKeyCombo(ev, kb.reconnectSession)
-      ) {
-        ev.preventDefault();
-        return false;
-      }
-
-      // Let app-level global shortcuts bubble out to App.tsx without sending escape codes to PTY.
-      const ctrlOrMeta = ev.ctrlKey || ev.metaKey;
-      const key = ev.key.toLowerCase();
-      const quickHasShiftOrAlt = ev.shiftKey || ev.altKey;
-      if (
-        matchesKeyCombo(ev, kb.closePanel) ||
-        matchesKeyCombo(ev, kb.toggleSidebar) ||
-        matchesKeyCombo(ev, kb.toggleSidebarMode) ||
-        matchesKeyCombo(ev, kb.nextPanel) ||
-        matchesKeyCombo(ev, kb.prevPanel) ||
-        matchesKeyCombo(ev, kb.toggleBroadcast) ||
-        (quickHasShiftOrAlt && matchesKeyCombo(ev, kb.quickSwitcher)) ||
-        (ctrlOrMeta && ev.shiftKey && (key === "k" || key === "p"))
-      ) {
-        return false;
-      }
-
-      // Plain Ctrl+C passes through so remote receives SIGINT.
+      // Plain Ctrl+C and all other combinations pass through to xterm.js -> PTY.
       return true;
+    });
+
+    // Prevent standalone Alt / F10 keyup from activating an invisible WebView2 system menu.
+    root.addEventListener("keyup", (e) => {
+      if (e.key === "Alt" || e.key === "F10") {
+        e.preventDefault();
+      }
     });
 
     root.addEventListener("contextmenu", (e) => {
@@ -559,6 +731,22 @@ class TerminalRegistry {
     inst.ws.send(encoder.encode(text));
   }
 
+  sendInputWithBroadcast(panelId: string, text: string) {
+    this.dispatchUserInput(panelId, text);
+  }
+
+  togglePassthrough(panelId: string, shouldFocus = true): boolean {
+    const store = useTerminalStore.getState();
+    const cur = store.panels[panelId];
+    if (!cur) return false;
+    const next = !cur.passthrough;
+    store.updatePanel(panelId, { passthrough: next });
+    if (shouldFocus) {
+      this.focus(panelId);
+    }
+    return next;
+  }
+
   sendCommand(panelId: string, command: string): boolean {
     const inst = this.instances.get(panelId);
     if (!inst || !inst.ws || inst.ws.readyState !== WebSocket.OPEN) {
@@ -624,12 +812,12 @@ class TerminalRegistry {
     const cols = fixed
       ? fixed.cols
       : inst.opened && inst.term.cols > 0
-        ? inst.term.cols
+        ? Math.max(MIN_AUTO_TERM_COLS, inst.term.cols)
         : 120;
     const rows = fixed
       ? fixed.rows
       : inst.opened && inst.term.rows > 0
-        ? inst.term.rows
+        ? Math.max(MIN_AUTO_TERM_ROWS, inst.term.rows)
         : 40;
 
     try {
@@ -899,12 +1087,12 @@ class TerminalRegistry {
     const cols = fixed
       ? fixed.cols
       : inst.opened && inst.term.cols > 0
-        ? inst.term.cols
+        ? Math.max(MIN_AUTO_TERM_COLS, inst.term.cols)
         : 120;
     const rows = fixed
       ? fixed.rows
       : inst.opened && inst.term.rows > 0
-        ? inst.term.rows
+        ? Math.max(MIN_AUTO_TERM_ROWS, inst.term.rows)
         : 40;
 
     try {
@@ -1134,6 +1322,66 @@ class TerminalRegistry {
     inst.term.open(inst.stage);
     inst.opened = true;
 
+    // Capture baseline cell metrics at full preferred fontSize before any compact pane scaling,
+    // and compensate mouse coordinates when CSS transform scale < 1 is active.
+    this.syncDomRendererMetrics(inst, false);
+    const core = (inst.term as unknown as {
+      _core?: {
+        _renderService?: {
+          dimensions?: {
+            css?: { cell?: { width?: number; height?: number } };
+          };
+        };
+        _mouseService?: {
+          getCoords?: (
+            event: { clientX: number; clientY: number },
+            element: HTMLElement,
+            cols: number,
+            rows: number,
+            isSelection?: boolean
+          ) => [number, number] | undefined;
+          getMouseReportCoords?: (
+            event: { clientX: number; clientY: number },
+            element: HTMLElement
+          ) => { col: number; row: number; x: number; y: number } | undefined;
+        };
+      };
+    })._core;
+    const baseFs = inst.term.options.fontSize || this.fontSize || DEFAULT_TERM_FONT_SIZE;
+    const cellCss = core?._renderService?.dimensions?.css?.cell;
+    if (cellCss?.width && cellCss.width > 0 && cellCss?.height && cellCss.height > 0 && baseFs > 0) {
+      inst.baseCellWidthPerPx = cellCss.width / baseFs;
+      inst.baseCellHeightPerPx = cellCss.height / baseFs;
+    }
+
+    const mouseService = core?._mouseService;
+    if (mouseService) {
+      const compensateEvent = (
+        ev: { clientX: number; clientY: number },
+        element: HTMLElement
+      ): { clientX: number; clientY: number } => {
+        const scale = inst.displayScale;
+        if (!(scale > 0 && scale < 1)) {
+          return ev;
+        }
+        const rect = element.getBoundingClientRect();
+        return {
+          clientX: rect.left + (ev.clientX - rect.left) / scale,
+          clientY: rect.top + (ev.clientY - rect.top) / scale,
+        };
+      };
+      const origGetCoords = mouseService.getCoords?.bind(mouseService);
+      if (origGetCoords) {
+        mouseService.getCoords = (event, element, cols, rows, isSelection) =>
+          origGetCoords(compensateEvent(event, element), element, cols, rows, isSelection);
+      }
+      const origGetReportCoords = mouseService.getMouseReportCoords?.bind(mouseService);
+      if (origGetReportCoords) {
+        mouseService.getMouseReportCoords = (event, element) =>
+          origGetReportCoords(compensateEvent(event, element), element);
+      }
+    }
+
     return true;
   }
 
@@ -1153,6 +1401,8 @@ class TerminalRegistry {
     if (wasDetached && inst.opened && this.isInstanceVisible(inst)) {
       this.syncDomRendererMetrics(inst, true);
       inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+    } else {
+      this.syncViewportScroll(inst);
     }
     this.scheduleVisibilitySync(panelId, inst, {
       expectedHostEl: hostEl,
@@ -1201,6 +1451,9 @@ class TerminalRegistry {
   forceResyncAndRedraw(panelId: string) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
+    inst.baseCellWidthPerPx = 0;
+    inst.baseCellHeightPerPx = 0;
+    inst.lastFitKey = "";
     this.syncDomRendererMetrics(inst, true);
     this.fitAndSync(panelId, true);
     if (inst.opened && this.isInstanceVisible(inst)) {
@@ -1249,51 +1502,100 @@ class TerminalRegistry {
       return;
     }
 
-    const fixed = parseFixedSizeMode(inst.sizeMode);
+    const { availableWidth, availableHeight } = this.getAvailableBounds(inst);
+    if (availableWidth <= 0 || availableHeight <= 0) {
+      return;
+    }
+
+    const fitKey = `${availableWidth}x${availableHeight}|${inst.sizeMode}|${this.fontSize}`;
+    if (!force && inst.lastFitKey === fitKey && inst.term.cols > 0 && inst.term.rows > 0) {
+      this.syncViewportScroll(inst);
+      const wsOpen = Boolean(inst.ws && inst.ws.readyState === WebSocket.OPEN);
+      if (
+        shouldSendPtyResize({
+          wsOpen,
+          cols: inst.term.cols,
+          rows: inst.term.rows,
+          lastSentCols: inst.lastSentCols,
+          lastSentRows: inst.lastSentRows,
+          force: false,
+        })
+      ) {
+        inst.ws!.send(JSON.stringify({ type: "resize", cols: inst.term.cols, rows: inst.term.rows }));
+        inst.lastSentCols = inst.term.cols;
+        inst.lastSentRows = inst.term.rows;
+      }
+      return;
+    }
+
+    this.resetStageTransform(inst);
+
+    const core = (inst.term as unknown as {
+      _core?: {
+        _renderService?: {
+          dimensions?: {
+            css?: {
+              cell?: { width?: number; height?: number };
+              canvas?: { width?: number; height?: number };
+            };
+          };
+        };
+        viewport?: { scrollBarWidth?: number };
+      };
+    })._core;
+
     let fontSizeChanged = false;
+    if (inst.baseCellWidthPerPx <= 0 || inst.baseCellHeightPerPx <= 0) {
+      if (inst.term.options.fontSize !== this.fontSize) {
+        inst.term.options.fontSize = this.fontSize;
+        fontSizeChanged = true;
+      }
+      this.syncDomRendererMetrics(inst, fontSizeChanged);
+      const baseCell = core?._renderService?.dimensions?.css?.cell;
+      if (
+        baseCell?.width &&
+        baseCell.width > 0 &&
+        baseCell?.height &&
+        baseCell.height > 0 &&
+        this.fontSize > 0
+      ) {
+        inst.baseCellWidthPerPx = baseCell.width / this.fontSize;
+        inst.baseCellHeightPerPx = baseCell.height / this.fontSize;
+      }
+    }
+
+    let cellCss = core?._renderService?.dimensions?.css?.cell;
+    if (!cellCss?.width || !cellCss?.height) {
+      this.syncDomRendererMetrics(inst, false);
+      cellCss = core?._renderService?.dimensions?.css?.cell;
+    }
+
+    const currentFs =
+      inst.term.options.fontSize || this.fontSize || DEFAULT_TERM_FONT_SIZE;
+    const cellWidthPerPx =
+      inst.baseCellWidthPerPx > 0
+        ? inst.baseCellWidthPerPx
+        : cellCss?.width && cellCss.width > 0 && currentFs > 0
+          ? cellCss.width / currentFs
+          : 0.6;
+    const cellHeightPerPx =
+      inst.baseCellHeightPerPx > 0
+        ? inst.baseCellHeightPerPx
+        : cellCss?.height && cellCss.height > 0 && currentFs > 0
+          ? cellCss.height / currentFs
+          : 1.2;
+    const scrollbarWidth =
+      inst.term.options.scrollback === 0
+        ? 0
+        : (core?.viewport?.scrollBarWidth ?? 6);
+
+    const fixed = parseFixedSizeMode(inst.sizeMode);
+    let autoScaled = false;
+
     if (fixed) {
       if (inst.term.cols !== fixed.cols || inst.term.rows !== fixed.rows) {
         inst.term.resize(fixed.cols, fixed.rows);
       }
-
-      const rootStyle = window.getComputedStyle(inst.root);
-      const padX =
-        (parseFloat(rootStyle.paddingLeft) || 0) +
-        (parseFloat(rootStyle.paddingRight) || 0);
-      const padY =
-        (parseFloat(rootStyle.paddingTop) || 0) +
-        (parseFloat(rootStyle.paddingBottom) || 0);
-      const availableWidth = Math.max(0, inst.root.clientWidth - padX);
-      const availableHeight = Math.max(0, inst.root.clientHeight - padY);
-
-      const core = (inst.term as unknown as {
-        _core?: {
-          _renderService?: {
-            dimensions?: {
-              css?: {
-                cell?: { width?: number; height?: number };
-                canvas?: { width?: number; height?: number };
-              };
-            };
-          };
-          viewport?: { scrollBarWidth?: number };
-        };
-      })._core;
-      const cellCss = core?._renderService?.dimensions?.css?.cell;
-      const currentFs =
-        inst.term.options.fontSize || this.fontSize || DEFAULT_TERM_FONT_SIZE;
-      const cellWidthPerPx =
-        cellCss?.width && cellCss.width > 0 && currentFs > 0
-          ? cellCss.width / currentFs
-          : 0.6;
-      const cellHeightPerPx =
-        cellCss?.height && cellCss.height > 0 && currentFs > 0
-          ? cellCss.height / currentFs
-          : 1.2;
-      const scrollbarWidth =
-        inst.term.options.scrollback === 0
-          ? 0
-          : (core?.viewport?.scrollBarWidth ?? 6);
 
       const nextFontSize = computeFixedFontSize({
         availableWidth,
@@ -1305,9 +1607,13 @@ class TerminalRegistry {
         scrollbarWidth,
         maxFontSize: this.fontSize,
         minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+        step: TERMINAL_FONT_SIZE_STEP,
       });
 
-      let appliedFs = nextFontSize;
+      let appliedFs =
+        inst.baseCellWidthPerPx > 0 || nextFontSize < this.fontSize - 1
+          ? nextFontSize
+          : this.fontSize;
       if (inst.term.options.fontSize !== appliedFs) {
         inst.term.options.fontSize = appliedFs;
         fontSizeChanged = true;
@@ -1331,29 +1637,162 @@ class TerminalRegistry {
         ) {
           break;
         }
-        appliedFs -= 1;
+        appliedFs = Math.max(
+          MIN_FIXED_TERM_FONT_SIZE,
+          Math.round((appliedFs - TERMINAL_FONT_SIZE_STEP) * 1000) / 1000
+        );
         inst.term.options.fontSize = appliedFs;
         fontSizeChanged = true;
         this.syncDomRendererMetrics(inst, true);
       }
+
+      cellCss = core?._renderService?.dimensions?.css?.cell;
+      if (
+        appliedFs === this.fontSize &&
+        cellCss?.width &&
+        cellCss.width > 0 &&
+        cellCss?.height &&
+        cellCss.height > 0
+      ) {
+        inst.baseCellWidthPerPx = cellCss.width / appliedFs;
+        inst.baseCellHeightPerPx = cellCss.height / appliedFs;
+      }
+
+      const canvasCss = core?._renderService?.dimensions?.css?.canvas;
+      const measuredCanvasWidth =
+        canvasCss?.width && canvasCss.width > 0
+          ? canvasCss.width
+          : fixed.cols * (cellCss?.width || appliedFs * cellWidthPerPx);
+      const measuredCanvasHeight =
+        canvasCss?.height && canvasCss.height > 0
+          ? canvasCss.height
+          : fixed.rows * (cellCss?.height || appliedFs * cellHeightPerPx);
+
+      const scaleResult = computeProportionalDisplayScale({
+        availableWidth,
+        availableHeight,
+        canvasCssWidth: measuredCanvasWidth,
+        canvasCssHeight: measuredCanvasHeight,
+        scrollbarWidth,
+      });
+      if (scaleResult.scaled) {
+        this.applyStageScale(
+          inst,
+          scaleResult.stageWidth,
+          scaleResult.stageHeight,
+          scaleResult.scale
+        );
+      } else {
+        this.resetStageTransform(inst);
+      }
+      autoScaled = appliedFs < this.fontSize || scaleResult.scaled;
     } else {
-      if (inst.term.options.fontSize !== this.fontSize) {
-        inst.term.options.fontSize = this.fontSize;
+      const nextFontSize = computeFixedFontSize({
+        availableWidth,
+        availableHeight,
+        targetCols: MIN_AUTO_TERM_COLS,
+        targetRows: MIN_AUTO_TERM_ROWS,
+        cellWidthPerPx,
+        cellHeightPerPx,
+        scrollbarWidth,
+        maxFontSize: this.fontSize,
+        minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+        step: TERMINAL_FONT_SIZE_STEP,
+      });
+
+      let appliedFs =
+        inst.baseCellWidthPerPx > 0 || nextFontSize < this.fontSize - 1
+          ? nextFontSize
+          : this.fontSize;
+      if (inst.term.options.fontSize !== appliedFs) {
+        inst.term.options.fontSize = appliedFs;
+        fontSizeChanged = true;
+      }
+      this.syncDomRendererMetrics(inst, fontSizeChanged);
+
+      cellCss = core?._renderService?.dimensions?.css?.cell;
+      let grid = computeAutoGridDimensions({
+        availableWidth,
+        availableHeight,
+        cellWidth: cellCss?.width || appliedFs * cellWidthPerPx,
+        cellHeight: cellCss?.height || appliedFs * cellHeightPerPx,
+        scrollbarWidth,
+        minCols: MIN_AUTO_TERM_COLS,
+        minRows: MIN_AUTO_TERM_ROWS,
+      });
+
+      while (appliedFs > MIN_FIXED_TERM_FONT_SIZE && !grid.meetsMinimum) {
+        appliedFs = Math.max(
+          MIN_FIXED_TERM_FONT_SIZE,
+          Math.round((appliedFs - TERMINAL_FONT_SIZE_STEP) * 1000) / 1000
+        );
+        inst.term.options.fontSize = appliedFs;
         fontSizeChanged = true;
         this.syncDomRendererMetrics(inst, true);
+        cellCss = core?._renderService?.dimensions?.css?.cell;
+        grid = computeAutoGridDimensions({
+          availableWidth,
+          availableHeight,
+          cellWidth: cellCss?.width || appliedFs * cellWidthPerPx,
+          cellHeight: cellCss?.height || appliedFs * cellHeightPerPx,
+          scrollbarWidth,
+          minCols: MIN_AUTO_TERM_COLS,
+          minRows: MIN_AUTO_TERM_ROWS,
+        });
       }
-      if (inst.stage.clientWidth <= 0 || inst.stage.clientHeight <= 0) {
-        return;
+
+      if (
+        appliedFs === this.fontSize &&
+        cellCss?.width &&
+        cellCss.width > 0 &&
+        cellCss?.height &&
+        cellCss.height > 0
+      ) {
+        inst.baseCellWidthPerPx = cellCss.width / appliedFs;
+        inst.baseCellHeightPerPx = cellCss.height / appliedFs;
       }
-      try {
-        inst.fitAddon.fit();
-      } catch {
-        return;
+
+      if (inst.term.cols !== grid.cols || inst.term.rows !== grid.rows) {
+        inst.term.resize(grid.cols, grid.rows);
       }
-      if (fontSizeChanged) {
-        this.syncDomRendererMetrics(inst, true);
+      this.syncDomRendererMetrics(inst, fontSizeChanged);
+
+      cellCss = core?._renderService?.dimensions?.css?.cell;
+      const canvasCss = core?._renderService?.dimensions?.css?.canvas;
+      const measuredCanvasWidth =
+        canvasCss?.width && canvasCss.width > 0
+          ? canvasCss.width
+          : grid.cols * (cellCss?.width || appliedFs * cellWidthPerPx);
+      const measuredCanvasHeight =
+        canvasCss?.height && canvasCss.height > 0
+          ? canvasCss.height
+          : grid.rows * (cellCss?.height || appliedFs * cellHeightPerPx);
+
+      const scaleResult = computeProportionalDisplayScale({
+        availableWidth,
+        availableHeight,
+        canvasCssWidth: measuredCanvasWidth,
+        canvasCssHeight: measuredCanvasHeight,
+        scrollbarWidth,
+      });
+      if (scaleResult.scaled) {
+        this.applyStageScale(
+          inst,
+          scaleResult.stageWidth,
+          scaleResult.stageHeight,
+          scaleResult.scale
+        );
+      } else {
+        this.resetStageTransform(inst);
       }
+      autoScaled = appliedFs < this.fontSize || scaleResult.scaled;
     }
+
+    // Re-sync Viewport scrollArea and DOM scrollTop AFTER final applyStageScale/resetStageTransform
+    // so .xterm-viewport.offsetHeight matches the final stage size.
+    this.syncViewportScroll(inst);
+
+    inst.lastFitKey = fitKey;
 
     inst.resolveDomReady?.();
     inst.resolveDomReady = null;
@@ -1363,8 +1802,13 @@ class TerminalRegistry {
     if (cols <= 0 || rows <= 0) return;
 
     const meta = useTerminalStore.getState().panels[panelId];
-    if (meta && (meta.cols !== cols || meta.rows !== rows)) {
-      useTerminalStore.getState().updatePanel(panelId, { cols, rows });
+    if (
+      meta &&
+      (meta.cols !== cols ||
+        meta.rows !== rows ||
+        Boolean(meta.autoScaled) !== autoScaled)
+    ) {
+      useTerminalStore.getState().updatePanel(panelId, { cols, rows, autoScaled });
     }
 
     const wsOpen = Boolean(inst.ws && inst.ws.readyState === WebSocket.OPEN);

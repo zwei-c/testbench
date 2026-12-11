@@ -2,6 +2,8 @@ package server
 
 import (
 	"net/http"
+	"reflect"
+	"slices"
 
 	"testbench/internal/store"
 )
@@ -36,18 +38,58 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	prev, prevErr := s.store.GetHost(r.Context(), id)
 	host, err := s.store.UpdateHost(r.Context(), id, in)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	if s.sshMgr != nil {
-		s.sshMgr.InvalidateHost(id)
-	}
-	if s.sftpMgr != nil {
-		s.sftpMgr.InvalidateHost(id)
+	if prevErr != nil || hostConnectionChanged(prev, host) {
+		if s.sshMgr != nil {
+			s.sshMgr.InvalidateHost(id)
+		}
+		if s.sftpMgr != nil {
+			s.sftpMgr.InvalidateHost(id)
+		}
 	}
 	writeJSON(w, http.StatusOK, host)
+}
+
+func hostConnectionChanged(a, b store.SSHHost) bool {
+	if !equalOptString(a.FolderID, b.FolderID) {
+		return true
+	}
+	if a.Protocol != b.Protocol ||
+		a.Address != b.Address ||
+		a.Port != b.Port ||
+		a.Username != b.Username ||
+		a.CredentialID != b.CredentialID ||
+		a.KeepaliveSec != b.KeepaliveSec ||
+		a.TimeoutSec != b.TimeoutSec ||
+		a.DisableSFTP != b.DisableSFTP ||
+		a.IgnoreFolderJumps != b.IgnoreFolderJumps {
+		return true
+	}
+	if !slices.Equal(a.JumpHostIDs, b.JumpHostIDs) {
+		return true
+	}
+	if !reflect.DeepEqual(a.RDPOptions, b.RDPOptions) {
+		return true
+	}
+	if !reflect.DeepEqual(a.VNCOptions, b.VNCOptions) {
+		return true
+	}
+	return false
+}
+
+func equalOptString(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +109,9 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.editMgr != nil {
 		s.editMgr.CloseHost(id)
+	}
+	if s.sftpDlMgr != nil {
+		s.sftpDlMgr.CancelHost(id)
 	}
 	if s.sftpMgr != nil {
 		s.sftpMgr.InvalidateHost(id)

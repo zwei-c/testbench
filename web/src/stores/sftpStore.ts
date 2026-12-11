@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { ApiError, UploadAbortedError, api } from "../api/client";
-import type { SFTPEntry, UploadTask } from "../api/types";
+import { eventHub } from "../api/eventHub";
+import type { DownloadEvent, DownloadTask, SFTPEntry, UploadTask } from "../api/types";
+import { isDesktop } from "../runtime/desktop";
 import {
   EMPTY_SFTP_ENTRIES,
   type SftpHostView,
@@ -92,6 +94,7 @@ interface SFTPStoreState {
   sortAsc: boolean;
 
   uploads: UploadTask[];
+  downloads: DownloadTask[];
   conflictPrompt: ConflictPromptState | null;
   mountedSurfaces: Set<string>;
 
@@ -115,6 +118,17 @@ interface SFTPStoreState {
   cancelUpload: (taskId: string) => void;
   retryUpload: (taskId: string) => void;
   clearCompletedUploads: () => void;
+  connectDownloadEvents: () => () => void;
+  startDownload: (
+    hostId: string,
+    remotePath: string,
+    defaultName: string,
+    isDir: boolean,
+    ownerDoc?: Document
+  ) => Promise<{ canceled: boolean; started: boolean; fileName: string }>;
+  cancelDownload: (taskId: string) => void;
+  retryDownload: (taskId: string) => void;
+  clearCompletedTransfers: () => void;
   resolveConflict: (choice: ConflictChoice) => void;
   registerSurface: (surfaceId: string) => void;
   unregisterSurface: (surfaceId: string) => void;
@@ -127,6 +141,27 @@ let queueRunning = false;
 const pendingFiles = new Map<string, File>();
 const taskSurfaceIds = new Map<string, string>();
 const activeAborts = new Map<string, () => void>();
+const browserDownloadAborts = new Map<string, AbortController>();
+
+function upsertDownloadTask(list: DownloadTask[], next: DownloadTask): DownloadTask[] {
+  const idx = list.findIndex((d) => d.id === next.id);
+  if (idx === -1) return [next, ...list];
+  const copy = [...list];
+  copy[idx] = next;
+  return copy;
+}
+
+function saveBlobInBrowser(blob: Blob, fileName: string, ownerDoc: Document = document) {
+  const url = URL.createObjectURL(blob);
+  const a = ownerDoc.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.style.display = "none";
+  ownerDoc.body.appendChild(a);
+  a.click();
+  ownerDoc.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
 
 function projectActiveView(
   activeHostId: string | null,
@@ -177,6 +212,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   sortAsc: true,
 
   uploads: [],
+  downloads: [],
   conflictPrompt: null,
   mountedSurfaces: new Set<string>(),
 
@@ -470,8 +506,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
         if (
           u.status === "queued" ||
           u.status === "uploading" ||
-          u.status === "conflict" ||
-          u.status === "error"
+          u.status === "conflict"
         ) {
           kept.push(u);
         } else {
@@ -481,6 +516,251 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       }
       return { uploads: kept };
     }),
+
+  connectDownloadEvents: () =>
+    eventHub.subscribe("sftp", (env) => {
+      if (env.type === "snapshot") {
+        const parsed = env.data as { downloads?: DownloadTask[] };
+        if (Array.isArray(parsed?.downloads)) {
+          const remoteDownloads = parsed.downloads;
+          set((s) => {
+            const localWeb = s.downloads.filter((d) => d.id.startsWith("dl-web-"));
+            return { downloads: [...localWeb, ...remoteDownloads] };
+          });
+        }
+        return;
+      }
+      const parsed = env.data as DownloadEvent;
+      if (!parsed?.task?.id) return;
+      if (parsed.type === "removed") {
+        set((s) => ({
+          downloads: s.downloads.filter((d) => d.id !== parsed.task.id),
+        }));
+        return;
+      }
+      set((s) => ({
+        downloads: upsertDownloadTask(s.downloads, parsed.task),
+      }));
+    }),
+
+  startDownload: async (hostId, remotePath, defaultName, isDir, ownerDoc = document) => {
+    const fileName = defaultName || (isDir ? "archive.zip" : "download");
+    if (isDesktop()) {
+      try {
+        const picked = await api.sftp.pickSavePath(fileName, isDir);
+        if (picked.canceled || !picked.save_token) {
+          return { canceled: true, started: false, fileName };
+        }
+        const task = await api.sftp.startDownload(hostId, remotePath, picked.save_token);
+        set((s) => {
+          // Do not clobber newer WS events (e.g. fast completion or progress) that arrived before the HTTP 202 response.
+          if (s.downloads.some((d) => d.id === task.id)) {
+            return s;
+          }
+          return {
+            downloads: [task, ...s.downloads],
+          };
+        });
+        return { canceled: false, started: true, fileName: task.file_name };
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 501)) {
+          throw err;
+        }
+      }
+    }
+
+    // Browser dev mode / non-Wails fallback with streamed progress tracking.
+    const id = `dl-web-${crypto.randomUUID().slice(0, 8)}`;
+    const controller = new AbortController();
+    browserDownloadAborts.set(id, controller);
+    const initialTask: DownloadTask = {
+      id,
+      host_id: hostId,
+      remote_path: remotePath,
+      file_name: fileName,
+      is_dir: isDir,
+      total_bytes: -1,
+      transferred_bytes: 0,
+      speed_bps: 0,
+      status: "downloading",
+      created_at: new Date().toISOString(),
+    };
+    set((s) => ({ downloads: upsertDownloadTask(s.downloads, initialTask) }));
+
+    void (async () => {
+      try {
+        const url = isDir
+          ? api.sftp.downloadZipUrl(hostId, remotePath)
+          : api.sftp.downloadUrl(hostId, remotePath);
+        const resp = await fetch(url, { signal: controller.signal });
+        if (!resp.ok) {
+          throw new ApiError(resp.status, `HTTP ${resp.status}`);
+        }
+        const lenHeader = resp.headers.get("Content-Length");
+        const totalBytes = lenHeader ? Number(lenHeader) : -1;
+        set((s) => ({
+          downloads: s.downloads.map((d) =>
+            d.id === id ? { ...d, total_bytes: Number.isFinite(totalBytes) ? totalBytes : -1 } : d
+          ),
+        }));
+
+        if (!resp.body) {
+          const blob = await resp.blob();
+          saveBlobInBrowser(blob, fileName, ownerDoc);
+          set((s) => ({
+            downloads: s.downloads.map((d) =>
+              d.id === id
+                ? {
+                    ...d,
+                    total_bytes: blob.size,
+                    transferred_bytes: blob.size,
+                    speed_bps: 0,
+                    status: "done",
+                    completed_at: new Date().toISOString(),
+                  }
+                : d
+            ),
+          }));
+          return;
+        }
+
+        const reader = resp.body.getReader();
+        const chunks: BlobPart[] = [];
+        let received = 0;
+        let lastTime = Date.now();
+        let lastBytes = 0;
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            received += value.byteLength;
+            const now = Date.now();
+            const dt = (now - lastTime) / 1000;
+            if (dt >= 0.1) {
+              const speed = (received - lastBytes) / dt;
+              lastTime = now;
+              lastBytes = received;
+              set((s) => ({
+                downloads: s.downloads.map((d) =>
+                  d.id === id ? { ...d, transferred_bytes: received, speed_bps: speed } : d
+                ),
+              }));
+            }
+          }
+        }
+
+        const blob = new Blob(chunks);
+        saveBlobInBrowser(blob, fileName, ownerDoc);
+        set((s) => ({
+          downloads: s.downloads.map((d) =>
+            d.id === id
+              ? {
+                  ...d,
+                  total_bytes: d.total_bytes > 0 ? d.total_bytes : received,
+                  transferred_bytes: received,
+                  speed_bps: 0,
+                  status: "done",
+                  completed_at: new Date().toISOString(),
+                }
+              : d
+          ),
+        }));
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          set((s) => ({
+            downloads: s.downloads.map((d) =>
+              d.id === id ? { ...d, speed_bps: 0, status: "canceled" } : d
+            ),
+          }));
+        } else {
+          set((s) => ({
+            downloads: s.downloads.map((d) =>
+              d.id === id
+                ? {
+                    ...d,
+                    speed_bps: 0,
+                    status: "error",
+                    error: err instanceof Error ? err.message : "下載失敗",
+                  }
+                : d
+            ),
+          }));
+        }
+      } finally {
+        browserDownloadAborts.delete(id);
+      }
+    })();
+
+    return { canceled: false, started: true, fileName };
+  },
+
+  cancelDownload: (taskId) => {
+    const aborter = browserDownloadAborts.get(taskId);
+    if (aborter) {
+      aborter.abort();
+      return;
+    }
+    void api.sftp
+      .cancelDownload(taskId)
+      .then((updated) => {
+        if (updated.status === "downloading") {
+          return;
+        }
+        set((s) => ({
+          downloads: upsertDownloadTask(s.downloads, updated),
+        }));
+      })
+      .catch(() => {});
+  },
+
+  retryDownload: (taskId) => {
+    const existing = get().downloads.find((d) => d.id === taskId);
+    if (!existing) return;
+    if (taskId.startsWith("dl-web-")) {
+      set((s) => ({
+        downloads: s.downloads.filter((d) => d.id !== taskId),
+      }));
+      void get()
+        .startDownload(
+          existing.host_id,
+          existing.remote_path,
+          existing.file_name,
+          existing.is_dir
+        )
+        .catch(() => {});
+      return;
+    }
+    const prevCompletedAt = existing.completed_at;
+    void api.sftp
+      .retryDownload(taskId)
+      .then((updated) => {
+        set((s) => {
+          const cur = s.downloads.find((d) => d.id === taskId);
+          // Skip applying the REST 202 snapshot if WS already delivered progress or a newer terminal state.
+          if (
+            cur &&
+            (cur.status === "downloading" ||
+              (cur.completed_at && cur.completed_at !== prevCompletedAt))
+          ) {
+            return s;
+          }
+          return {
+            downloads: upsertDownloadTask(s.downloads, updated),
+          };
+        });
+      })
+      .catch(() => {});
+  },
+
+  clearCompletedTransfers: () => {
+    get().clearCompletedUploads();
+    set((s) => ({
+      downloads: s.downloads.filter((d) => d.status === "downloading"),
+    }));
+    void api.sftp.clearDownloads().catch(() => {});
+  },
 
   resolveConflict: (choice) => {
     const prompt = get().conflictPrompt;

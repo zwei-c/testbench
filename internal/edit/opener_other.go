@@ -8,6 +8,10 @@ func newPlatformOpener() Opener {
 	return unsupportedOpener{}
 }
 
-func (unsupportedOpener) Open(localPath, editorCmd string) error {
-	return ErrUnsupportedPlatform
+func (unsupportedOpener) Open(localPath, editorCmd string) (OpenHandle, error) {
+	return OpenHandle{}, ErrUnsupportedPlatform
+}
+
+func isFileInUse(string) (locked bool, supported bool) {
+	return false, false
 }

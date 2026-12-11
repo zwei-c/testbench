@@ -64,12 +64,29 @@ const (
 
 	wmDestroy       = 0x0002
 	wmSize          = 0x0005
+	wmActivate      = 0x0006
 	wmClose         = 0x0010
 	wmQuit          = 0x0012
 	wmGetMinMaxInfo = 0x0024
+	wmKeyDown       = 0x0100
+	wmSysKeyDown    = 0x0104
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
 	wmRunTask       = wmApp + 1
+	wmSyncKbdHook   = wmApp + 10
+
+	waInactive = 0
+
+	pmNoRemove   = 0x0000
+	whKeyboardLL = 13
+
+	vkControl = 0x11
+	vkMenu    = 0x12
+	vkHome    = 0x24
+	vkLeft    = 0x25
+	vkRight   = 0x27
+
+	dispidFocusReleased = 23
 
 	sizeMinimized = 1
 
@@ -117,6 +134,7 @@ var (
 	procGetClientRect           = user32.NewProc("GetClientRect")
 	procClientToScreen          = user32.NewProc("ClientToScreen")
 	procGetMessageW             = user32.NewProc("GetMessageW")
+	procPeekMessageW            = user32.NewProc("PeekMessageW")
 	procTranslateMessage        = user32.NewProc("TranslateMessage")
 	procDispatchMessageW        = user32.NewProc("DispatchMessageW")
 	procPostMessageW            = user32.NewProc("PostMessageW")
@@ -131,6 +149,12 @@ var (
 	procIsIconic                = user32.NewProc("IsIconic")
 	procSetWinEventHook         = user32.NewProc("SetWinEventHook")
 	procUnhookWinEvent          = user32.NewProc("UnhookWinEvent")
+	procSetWindowsHookExW       = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx     = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx          = user32.NewProc("CallNextHookEx")
+	procGetForegroundWindow     = user32.NewProc("GetForegroundWindow")
+	procIsChild                 = user32.NewProc("IsChild")
+	procGetAsyncKeyState        = user32.NewProc("GetAsyncKeyState")
 	procCreateSolidBrush        = gdi32.NewProc("CreateSolidBrush")
 	procDeleteObject            = gdi32.NewProc("DeleteObject")
 	procGetCurrentProcessId     = k32.NewProc("GetCurrentProcessId")
@@ -145,8 +169,9 @@ var (
 	iidIOleInPlaceFrame   = ole.NewGUID("{00000116-0000-0000-C000-000000000046}")
 	iidIOleClientSite     = ole.NewGUID("{00000118-0000-0000-C000-000000000046}")
 	iidIOleInPlaceSite    = ole.NewGUID("{00000119-0000-0000-C000-000000000046}")
-	iidIMsTscAxEvents     = ole.NewGUID("{336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6}")
-	iidIMsTscNonScript    = ole.NewGUID("{C1E6743A-41C1-4A74-832A-0DD06C1C7A0E}")
+	iidIMsTscAxEvents         = ole.NewGUID("{336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6}")
+	iidIMsTscNonScript        = ole.NewGUID("{C1E6743A-41C1-4A74-832A-0DD06C1C7A0E}")
+	iidIMsRdpExtendedSettings = ole.NewGUID("{302D8188-0052-4807-806A-362B628F9AC5}")
 	rdpClientCLSIDs       = []*ole.GUID{
 		ole.NewGUID("{1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8}"), // MsRdpClient11NotSafeForScripting
 		ole.NewGUID("{A0C63C30-F08D-4AB4-907C-34905D770C7D}"), // MsRdpClient10NotSafeForScripting
@@ -218,6 +243,14 @@ type winDispParams struct {
 	CNamedArgs        uint32
 }
 
+type kbdLLHookStruct struct {
+	VkCode      uint32
+	ScanCode    uint32
+	Flags       uint32
+	Time        uint32
+	DwExtraInfo uintptr
+}
+
 type comVtbl [20]uintptr
 
 type comHead struct {
@@ -244,6 +277,7 @@ var (
 	comWndProc          uintptr
 	comWinEventProc     uintptr
 	comEnumWinProc      uintptr
+	comKeyboardHookProc uintptr
 	comClientSiteVtbl   [9]uintptr
 	comInPlaceSiteVtbl  [15]uintptr
 	comInPlaceFrameVtbl [15]uintptr
@@ -265,6 +299,7 @@ func initStaticCOMTables() {
 		comWndProc = windows.NewCallback(hostWndProc)
 		comWinEventProc = windows.NewCallback(mainWinEventHookProc)
 		comEnumWinProc = windows.NewCallback(enumMainWindowProc)
+		comKeyboardHookProc = windows.NewCallback(kbdLowLevelHookProc)
 
 		comClientSiteVtbl = [9]uintptr{
 			windows.NewCallback(siteQueryInterface),
@@ -364,8 +399,8 @@ type embeddedView struct {
 	activeTimer   *time.Timer
 	closeTimer    *time.Timer
 	finishTimer   *time.Timer
-	closing       bool
-	destroyed     bool
+	closing       atomic.Bool
+	destroyed     atomic.Bool
 }
 
 func (v *embeddedView) releaseRef() int32 {
@@ -454,6 +489,7 @@ type windowsEmbedBackend struct {
 
 	hookMu       sync.Mutex
 	hookTid      uint32
+	hookReady    chan struct{}
 	hookDone     chan struct{}
 	mainHwnd     atomic.Uintptr
 	mainOccluded atomic.Bool
@@ -483,7 +519,11 @@ func (b *windowsEmbedBackend) ensureHookLoop() {
 
 	b.hookMu.Lock()
 	if b.hookDone != nil {
+		ready := b.hookReady
 		b.hookMu.Unlock()
+		if ready != nil {
+			<-ready
+		}
 		return
 	}
 	mainHwnd := findMainWindowHWND()
@@ -492,12 +532,22 @@ func (b *windowsEmbedBackend) ensureHookLoop() {
 		return
 	}
 	done := make(chan struct{})
+	ready := make(chan struct{})
 	b.hookDone = done
+	b.hookReady = ready
 	b.hookMu.Unlock()
 
-	ready := make(chan struct{})
 	go b.runHookLoop(mainHwnd, ready, done)
 	<-ready
+}
+
+func (b *windowsEmbedBackend) requestSyncKbdHook() {
+	b.hookMu.Lock()
+	tid := b.hookTid
+	b.hookMu.Unlock()
+	if tid != 0 {
+		_, _, _ = procPostThreadMessageW.Call(uintptr(tid), wmSyncKbdHook, 0, 0)
+	}
 }
 
 func (b *windowsEmbedBackend) stopHookLoop() {
@@ -505,6 +555,7 @@ func (b *windowsEmbedBackend) stopHookLoop() {
 	tid := b.hookTid
 	done := b.hookDone
 	b.hookTid = 0
+	b.hookReady = nil
 	b.hookDone = nil
 	b.hookMu.Unlock()
 
@@ -525,11 +576,18 @@ func (b *windowsEmbedBackend) runHookLoop(mainHwnd uintptr, ready chan<- struct{
 	defer runtime.UnlockOSThread()
 	defer close(done)
 
+	var msg winMSG
+	// Force creation of this thread's message queue before signaling ready to callers.
+	_, _, _ = procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, pmNoRemove)
+
 	tid := windows.GetCurrentThreadId()
 	b.hookMu.Lock()
-	if b.hookDone == done {
-		b.hookTid = tid
+	if b.hookDone != done {
+		b.hookMu.Unlock()
+		close(ready)
+		return
 	}
+	b.hookTid = tid
 	b.hookMu.Unlock()
 
 	b.mainHwnd.Store(mainHwnd)
@@ -538,19 +596,55 @@ func (b *windowsEmbedBackend) runHookLoop(mainHwnd uintptr, ready chan<- struct{
 	staLock.Unlock()
 
 	hookMin, hookLoc := b.installMainHooksOnSTA(mainHwnd)
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	var hookKbd uintptr
+	syncKbdHook := func() {
+		staLock.Lock()
+		hasViews := len(staHwndViews) > 0
+		staLock.Unlock()
+
+		if !hasViews {
+			if hookKbd != 0 {
+				_, _, _ = procUnhookWindowsHookEx.Call(hookKbd)
+				hookKbd = 0
+			}
+			return
+		}
+		if hookKbd != 0 {
+			_, _, _ = procUnhookWindowsHookEx.Call(hookKbd)
+			hookKbd = 0
+		}
+		nextHook, _, hookErr := procSetWindowsHookExW.Call(
+			whKeyboardLL,
+			comKeyboardHookProc,
+			hInst,
+			0,
+		)
+		if nextHook == 0 && b.logger != nil {
+			b.logger.Warn("install rdp low-level keyboard hook failed", "err", hookErr)
+		}
+		hookKbd = nextHook
+	}
+	syncKbdHook()
 
 	close(ready)
 
-	var msg winMSG
 	for {
 		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
 			break
 		}
+		if msg.Message == wmSyncKbdHook {
+			syncKbdHook()
+			continue
+		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
+	if hookKbd != 0 {
+		_, _, _ = procUnhookWindowsHookEx.Call(hookKbd)
+	}
 	if hookMin != 0 {
 		_, _, _ = procUnhookWinEvent.Call(hookMin)
 	}
@@ -806,7 +900,7 @@ func (b *windowsEmbedBackend) UpdateBounds(panelID string, bounds EmbedBounds) e
 		return store.ErrNotFound
 	}
 	w.post(func() {
-		if w.view == nil || w.view.closing || w.view.destroyed {
+		if w.view == nil || w.view.closing.Load() || w.view.destroyed.Load() {
 			return
 		}
 		w.view.bounds = bounds
@@ -850,7 +944,7 @@ func (b *windowsEmbedBackend) NotifyPopoutMoved(panelID string) {
 		return
 	}
 	w.post(func() {
-		if w.view == nil || w.view.closing || w.view.destroyed || w.view.windowMode != WindowModeWebPopout {
+		if w.view == nil || w.view.closing.Load() || w.view.destroyed.Load() || w.view.windowMode != WindowModeWebPopout {
 			return
 		}
 		w.syncPositionOnSTA(false)
@@ -896,7 +990,7 @@ func (b *windowsEmbedBackend) SetPanelOccluded(panelID string, occluded bool) {
 		return
 	}
 	w.post(func() {
-		if w.view == nil || w.view.closing || w.view.destroyed {
+		if w.view == nil || w.view.closing.Load() || w.view.destroyed.Load() {
 			return
 		}
 		w.view.panelOccluded = occluded
@@ -1142,6 +1236,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	if b.logger != nil {
 		b.logger.Info("embedded rdp connect initiated", "panel_id", params.PanelID)
 	}
+	b.requestSyncKbdHook()
 
 	runtime.KeepAlive(v)
 	return nil
@@ -1219,6 +1314,9 @@ func configureRDPDispatch(v *embeddedView, params EmbedViewParams, deskW, deskH 
 			_ = putDispProp(adv, "DisplayConnectionBar", false)
 			_ = putDispProp(adv, "EnableAutoReconnect", true)
 			_ = putDispProp(adv, "GrabFocusOnConnect", false)
+			_ = putDispProp(adv, "EnableWindowsKey", int32(1))
+			_ = putDispProp(adv, "HotKeyFocusReleaseLeft", int32(vkLeft))
+			_ = putDispProp(adv, "HotKeyFocusReleaseRight", int32(vkRight))
 
 			audioMode := int32(0)
 			switch params.Options.AudioMode {
@@ -1233,6 +1331,44 @@ func configureRDPDispatch(v *embeddedView, params EmbedViewParams, deskW, deskH 
 		// (ToIDispatch does not AddRef, so calling both double-releases MsRdpClient and crashes).
 		_ = advVar.Clear()
 		break
+	}
+
+	hookMode := int32(1) // Default: send Windows key combos (Alt+Tab, Win, etc.) to remote whenever focused.
+	switch params.Options.KeyboardHookMode {
+	case store.RDPKeyboardLocal:
+		hookMode = 0
+	case store.RDPKeyboardFullscreen:
+		hookMode = 2
+	}
+	for _, propName := range []string{"SecuredSettings3", "SecuredSettings2", "SecuredSettings"} {
+		secVar, err := oleutil.GetProperty(disp, propName)
+		if err != nil || secVar == nil {
+			continue
+		}
+		sec := secVar.ToIDispatch()
+		if sec != nil {
+			_ = putDispProp(sec, "KeyboardHookMode", hookMode)
+		}
+		// VariantClear releases the IDispatch inside secVar; do NOT also call sec.Release().
+		_ = secVar.Clear()
+		if sec != nil {
+			break
+		}
+	}
+
+	if ext, err := queryRawInterface(v.unk, iidIMsRdpExtendedSettings); err == nil && ext != nil {
+		bstr := ole.SysAllocString("AllowAxToContainerEvents")
+		val := ole.NewVariant(ole.VT_BOOL, 0xffff)
+		_ = callComHR(
+			vtblSlot(ext, 3), // IMsRdpExtendedSettings::put_Property
+			uintptr(unsafe.Pointer(ext)),
+			uintptr(unsafe.Pointer(bstr)),
+			uintptr(unsafe.Pointer(&val)),
+		)
+		runtime.KeepAlive(val)
+		_ = val.Clear()
+		_ = ole.SysFreeString(bstr)
+		ext.Release()
 	}
 
 	if !params.PromptCredentials && params.Password != "" {
@@ -1281,7 +1417,7 @@ func (w *viewWorker) setWindowModeOnSTA(mode WindowMode, title string) error {
 
 func (w *viewWorker) setWindowModeWithHWNDOnSTA(mode WindowMode, title string, targetHWND uintptr) error {
 	v := w.view
-	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+	if v == nil || v.closing.Load() || v.destroyed.Load() || v.hostHwnd == 0 {
 		return store.ErrNotFound
 	}
 	if v.windowMode == mode {
@@ -1428,7 +1564,7 @@ func (w *viewWorker) setWindowModeWithHWNDOnSTA(mode WindowMode, title string, t
 
 func (w *viewWorker) focusOnSTA() error {
 	v := w.view
-	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+	if v == nil || v.closing.Load() || v.destroyed.Load() || v.hostHwnd == 0 {
 		return store.ErrNotFound
 	}
 	if v.windowMode == WindowModeNativePopout {
@@ -1453,9 +1589,28 @@ func (w *viewWorker) focusOnSTA() error {
 	return nil
 }
 
+func (w *viewWorker) releaseFocusOnSTA() {
+	v := w.view
+	if v == nil || v.closing.Load() || v.destroyed.Load() {
+		return
+	}
+	target := w.backend.mainHwnd.Load()
+	if v.windowMode == WindowModeWebPopout && v.popoutHwnd != 0 {
+		target = v.popoutHwnd
+	}
+	if target == 0 {
+		return
+	}
+	iconic, _, _ := procIsIconic.Call(target)
+	if iconic != 0 {
+		_, _, _ = procShowWindow.Call(target, swRestore)
+	}
+	_, _, _ = procSetForegroundWindow.Call(target)
+}
+
 func (w *viewWorker) syncPositionOnSTA(allowDisplayResize bool) {
 	v := w.view
-	if v == nil || v.closing || v.destroyed || v.hostHwnd == 0 {
+	if v == nil || v.closing.Load() || v.destroyed.Load() || v.hostHwnd == 0 {
 		return
 	}
 	if v.windowMode == WindowModeNativePopout {
@@ -1568,7 +1723,7 @@ func (w *viewWorker) scheduleDisplayResizeOnSTA(v *embeddedView, width, height i
 	}
 	v.resizeTimer = time.AfterFunc(delay, func() {
 		w.post(func() {
-			if w.view != v || v.closing || v.destroyed || v.disp == nil || v.state != "active" {
+			if w.view != v || v.closing.Load() || v.destroyed.Load() || v.disp == nil || v.state != "active" {
 				return
 			}
 			res, _ := oleutil.CallMethod(
@@ -1609,10 +1764,10 @@ func queryRDPConnected(disp *ole.IDispatch) int {
 
 func (w *viewWorker) beginCloseOnSTA() {
 	v := w.view
-	if v == nil || v.destroyed || v.closing {
+	if v == nil || v.destroyed.Load() || v.closing.Load() {
 		return
 	}
-	v.closing = true
+	v.closing.Store(true)
 	v.shown = false
 	if v.resizeTimer != nil {
 		v.resizeTimer.Stop()
@@ -1647,7 +1802,7 @@ func (w *viewWorker) beginCloseOnSTA() {
 		}
 		v.closeTimer = time.AfterFunc(3*time.Second, func() {
 			w.post(func() {
-				if v != nil && !v.destroyed {
+				if v != nil && !v.destroyed.Load() {
 					if b.logger != nil {
 						b.logger.Warn("embedded rdp close timeout, forcing COM teardown", "panel_id", v.params.PanelID)
 					}
@@ -1663,12 +1818,12 @@ func (w *viewWorker) beginCloseOnSTA() {
 
 func (w *viewWorker) scheduleFinishCloseOnSTA(delay time.Duration) {
 	v := w.view
-	if v == nil || v.destroyed || v.finishTimer != nil {
+	if v == nil || v.destroyed.Load() || v.finishTimer != nil {
 		return
 	}
 	v.finishTimer = time.AfterFunc(delay, func() {
 		w.post(func() {
-			if v != nil && !v.destroyed {
+			if v != nil && !v.destroyed.Load() {
 				w.finishCloseOnSTA()
 			}
 		})
@@ -1681,10 +1836,10 @@ func (w *viewWorker) finishCloseOnSTA() {
 		_, _, _ = procPostQuitMessage.Call(0)
 		return
 	}
-	if v.destroyed {
+	if v.destroyed.Load() {
 		return
 	}
-	v.destroyed = true
+	v.destroyed.Store(true)
 	w.view = nil
 
 	if v.closeTimer != nil {
@@ -1744,6 +1899,7 @@ func (w *viewWorker) finishCloseOnSTA() {
 		staLock.Lock()
 		delete(staHwndViews, v.hostHwnd)
 		staLock.Unlock()
+		w.backend.requestSyncKbdHook()
 		_, _, _ = procDestroyWindow.Call(v.hostHwnd)
 		v.hostHwnd = 0
 	}
@@ -1909,6 +2065,66 @@ func lookupViewByHwnd(hwnd uintptr) *embeddedView {
 	return v
 }
 
+func findActiveViewForForeground(fg uintptr) *embeddedView {
+	if fg == 0 {
+		return nil
+	}
+	type hwndView struct {
+		hwnd uintptr
+		view *embeddedView
+	}
+	staLock.Lock()
+	if v, ok := staHwndViews[fg]; ok {
+		staLock.Unlock()
+		return v
+	}
+	candidates := make([]hwndView, 0, len(staHwndViews))
+	for hwnd, v := range staHwndViews {
+		if hwnd != 0 && v != nil {
+			candidates = append(candidates, hwndView{hwnd: hwnd, view: v})
+		}
+	}
+	staLock.Unlock()
+
+	for _, c := range candidates {
+		isChild, _, _ := procIsChild.Call(c.hwnd, fg)
+		if isChild != 0 {
+			return c.view
+		}
+	}
+	return nil
+}
+
+func kbdLowLevelHookProc(nCode, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			logWin32CallbackPanic("kbdLowLevelHookProc", r)
+			ret, _, _ = procCallNextHookEx.Call(0, nCode, wParam, lParam)
+		}
+	}()
+	const llkhfInjected = 0x10
+	if int32(nCode) >= 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown) && lParam != 0 {
+		kb := *(**kbdLLHookStruct)(unsafe.Pointer(&lParam))
+		if (kb.Flags&llkhfInjected) == 0 && kb.VkCode == vkHome {
+			ctrlState, _, _ := procGetAsyncKeyState.Call(vkControl)
+			altState, _, _ := procGetAsyncKeyState.Call(vkMenu)
+			if (int16(ctrlState)&-32768) != 0 && (int16(altState)&-32768) != 0 {
+				fg, _, _ := procGetForegroundWindow.Call()
+				if v := findActiveViewForForeground(fg); v != nil && !v.closing.Load() && !v.destroyed.Load() {
+					if w := v.worker; w != nil {
+						w.post(func() {
+							w.releaseFocusOnSTA()
+						})
+					}
+					return 1
+				}
+			}
+		}
+	}
+	ret, _, _ = procCallNextHookEx.Call(0, nCode, wParam, lParam)
+	return ret
+}
+
 func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1919,7 +2135,7 @@ func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 	v := lookupViewByHwnd(hwnd)
 	switch msg {
 	case wmClose:
-		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout {
+		if v != nil && !v.closing.Load() && !v.destroyed.Load() && v.windowMode == WindowModeNativePopout {
 			if v.worker != nil {
 				_ = v.worker.setWindowModeOnSTA(WindowModeEmbedded, "")
 			}
@@ -1930,8 +2146,12 @@ func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 		return 0
 	case wmDestroy:
 		return 0
+	case wmActivate:
+		if (wParam&0xFFFF) != waInactive && v != nil && !v.closing.Load() && !v.destroyed.Load() && v.worker != nil && v.worker.backend != nil {
+			v.worker.backend.requestSyncKbdHook()
+		}
 	case wmSize:
-		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout {
+		if v != nil && !v.closing.Load() && !v.destroyed.Load() && v.windowMode == WindowModeNativePopout {
 			if wParam != sizeMinimized {
 				width := int32(lParam & 0xFFFF)
 				height := int32((lParam >> 16) & 0xFFFF)
@@ -1945,14 +2165,14 @@ func hostWndProc(hwnd, msg, wParam, lParam uintptr) (ret uintptr) {
 		}
 		return 0
 	case wmGetMinMaxInfo:
-		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout && lParam != 0 {
+		if v != nil && !v.closing.Load() && !v.destroyed.Load() && v.windowMode == WindowModeNativePopout && lParam != 0 {
 			mmi := *(**winMINMAXINFO)(unsafe.Pointer(&lParam))
 			mmi.PtMinTrackSize.X = 640
 			mmi.PtMinTrackSize.Y = 480
 			return 0
 		}
 	case wmDpiChanged:
-		if v != nil && !v.closing && !v.destroyed && v.windowMode == WindowModeNativePopout && lParam != 0 {
+		if v != nil && !v.closing.Load() && !v.destroyed.Load() && v.windowMode == WindowModeNativePopout && lParam != 0 {
 			suggested := *(**winRECT)(unsafe.Pointer(&lParam))
 			w := suggested.Right - suggested.Left
 			h := suggested.Bottom - suggested.Top
@@ -2226,11 +2446,11 @@ func sinkInvoke(
 		}
 	}()
 	v := lookupView(this)
-	if v == nil || v.destroyed {
+	if v == nil || v.destroyed.Load() {
 		return uintptr(ole.S_OK)
 	}
 
-	if v.closing {
+	if v.closing.Load() {
 		switch dispID {
 		case 4, 10:
 			code := 0
@@ -2270,19 +2490,20 @@ func sinkInvoke(
 		}
 		if w := v.worker; w != nil {
 			w.post(func() {
-				if w.view != v || v.closing || v.destroyed {
+				if w.view != v || v.closing.Load() || v.destroyed.Load() {
 					return
 				}
 				v.connectedAt = time.Now()
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
+				w.backend.requestSyncKbdHook()
 				if !isXRDP && v.state == "connected" {
 					if v.activeTimer != nil {
 						v.activeTimer.Stop()
 					}
 					v.activeTimer = time.AfterFunc(5*time.Second, func() {
 						w.post(func() {
-							if w.view != v || v.closing || v.destroyed || v.state != "connected" {
+							if w.view != v || v.closing.Load() || v.destroyed.Load() || v.state != "connected" {
 								return
 							}
 							v.state = "active"
@@ -2305,7 +2526,7 @@ func sinkInvoke(
 		v.state = "active"
 		if w := v.worker; w != nil {
 			w.post(func() {
-				if w.view != v || v.closing || v.destroyed {
+				if w.view != v || v.closing.Load() || v.destroyed.Load() {
 					return
 				}
 				if v.activeTimer != nil {
@@ -2315,6 +2536,7 @@ func sinkInvoke(
 				v.connectedAt = time.Now()
 				v.readyToShow = true
 				w.syncPositionOnSTA(false)
+				w.backend.requestSyncKbdHook()
 				if v.shown && v.hostHwnd != 0 {
 					_, _, _ = procRedrawWindow.Call(
 						v.hostHwnd,
@@ -2327,6 +2549,12 @@ func sinkInvoke(
 		}
 		if v.params.OnEvent != nil {
 			go v.params.OnEvent("active", "", 0)
+		}
+	case dispidFocusReleased: // OnFocusReleased(long direction)
+		if w := v.worker; w != nil {
+			w.post(func() {
+				w.releaseFocusOnSTA()
+			})
 		}
 	case 4: // OnDisconnected(long discReason)
 		code := 0

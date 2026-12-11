@@ -4,6 +4,7 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import type { Folder } from "../../api/types";
 import { useDialogA11y } from "../../hooks/useDialogA11y";
 import { getAncestorFolderJumps, MAX_JUMPS } from "../../utils/jumpChain";
+import { FolderTreeSelect } from "./FolderTreeSelect";
 import { JumpChainEditor } from "./JumpChainEditor";
 
 interface FolderModalProps {
@@ -62,10 +63,6 @@ export function FolderModal({
     initialFocusRef: nameInputRef,
   });
 
-  const folderMap = useMemo(
-    () => new Map(folders.map((f) => [f.id, f])),
-    [folders]
-  );
   const hostMap = useMemo(
     () => new Map(hosts.map((h) => [h.id, h])),
     [hosts]
@@ -73,19 +70,6 @@ export function FolderModal({
 
   if (!open) return null;
 
-  function isDescendantOrSelf(candidateId: string): boolean {
-    if (!editingFolder) return false;
-    let curr: string | null = candidateId;
-    const visited = new Set<string>();
-    while (curr && !visited.has(curr)) {
-      if (curr === editingFolder.id) return true;
-      visited.add(curr);
-      curr = folderMap.get(curr)?.parent_id ?? null;
-    }
-    return false;
-  }
-
-  const availableParents = folders.filter((f) => !isDescendantOrSelf(f.id));
   const parentInherited = getAncestorFolderJumps(parentId || null, folders);
 
   const previewJumpIds: string[] = [];
@@ -188,20 +172,14 @@ export function FolderModal({
               <label htmlFor={parentSelectId} className="mb-1 block text-xs text-[var(--text-secondary)]">
                 上層資料夾
               </label>
-              <select
+              <FolderTreeSelect
                 id={parentSelectId}
-                name="folder-parent"
+                folders={folders}
                 value={parentId}
-                onChange={(e) => setParentId(e.target.value)}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-              >
-                <option value="">（最上層）</option>
-                {availableParents.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setParentId}
+                emptyLabel="（最上層）"
+                excludeFolderId={editingFolder?.id ?? null}
+              />
             </div>
             <div>
               <label htmlFor={orderInputId} className="mb-1 block text-xs text-[var(--text-secondary)]">

@@ -388,6 +388,14 @@ func (m *Manager) Open(_ context.Context, req OpenRequest) (PopoutInfo, error) {
 	return info, nil
 }
 
+// InspectCursor inspects the OS cursor target relative to Testbench windows.
+func (m *Manager) InspectCursor() (CursorTarget, error) {
+	if m.backend == nil || !m.backend.Supported() {
+		return CursorTarget{}, ErrUnsupportedPlatform
+	}
+	return m.backend.InspectCursor()
+}
+
 // DropAtCursor inspects the OS cursor target after a tab drag ends outside Dockview,
 // either ignoring drops over the main window/Escape, attaching into an SSH popout window under the cursor,
 // or opening a new native popout window at the cursor coordinates.

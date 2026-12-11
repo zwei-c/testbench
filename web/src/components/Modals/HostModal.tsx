@@ -5,6 +5,7 @@ import type {
   HostProtocol,
   RDPAudioMode,
   RDPColorDepth,
+  RDPKeyboardHookMode,
   RDPServerType,
   SSHHost,
   VNCScaleMode,
@@ -16,6 +17,7 @@ import {
   MAX_JUMPS,
 } from "../../utils/jumpChain";
 import { ConfirmActionModal } from "./ConfirmActionModal";
+import { FolderTreeSelect } from "./FolderTreeSelect";
 import { JumpChainEditor } from "./JumpChainEditor";
 
 export interface HostModalProps {
@@ -48,6 +50,7 @@ export function HostModal({
   const audioId = useId();
   const rdpServerTypeId = useId();
   const rdpColorDepthId = useId();
+  const rdpKeyboardHookId = useId();
   const rdpSshPortId = useId();
   const rdpSshUsernameId = useId();
   const rdpSshCredId = useId();
@@ -95,6 +98,8 @@ export function HostModal({
   const [rdpAdminSession, setRdpAdminSession] = useState(false);
   const [rdpIgnoreCertWarning, setRdpIgnoreCertWarning] = useState(true);
   const [rdpAudioMode, setRdpAudioMode] = useState<RDPAudioMode>("local");
+  const [rdpKeyboardHookMode, setRdpKeyboardHookMode] =
+    useState<RDPKeyboardHookMode>("remote");
   const [rdpSshPortStr, setRdpSshPortStr] = useState("22");
   const [rdpSshUsername, setRdpSshUsername] = useState("");
   const [rdpSshCredentialId, setRdpSshCredentialId] = useState("");
@@ -165,6 +170,7 @@ export function HostModal({
       setRdpAdminSession(Boolean(opts?.admin_session));
       setRdpIgnoreCertWarning(opts?.ignore_cert_warning ?? true);
       setRdpAudioMode(opts?.audio_mode ?? "local");
+      setRdpKeyboardHookMode(opts?.keyboard_hook_mode ?? "remote");
       setRdpSshPortStr(String(opts?.ssh_port || 22));
       setRdpSshUsername(opts?.ssh_username ?? "");
       setRdpSshCredentialId(opts?.ssh_credential_id ?? "");
@@ -202,6 +208,7 @@ export function HostModal({
       setRdpAdminSession(false);
       setRdpIgnoreCertWarning(true);
       setRdpAudioMode("local");
+      setRdpKeyboardHookMode("remote");
       setRdpSshPortStr("22");
       setRdpSshUsername("");
       setRdpSshCredentialId("");
@@ -449,6 +456,7 @@ export function HostModal({
               admin_session: rdpAdminSession,
               ignore_cert_warning: rdpIgnoreCertWarning,
               audio_mode: rdpAudioMode,
+              keyboard_hook_mode: rdpKeyboardHookMode,
               ...(isXrdp
                 ? {
                     ssh_port: parsedRdpSshPort,
@@ -617,23 +625,16 @@ export function HostModal({
                 <label htmlFor={folderFieldId} className="mb-1 block text-xs text-[var(--text-secondary)]">
                   所屬資料夾
                 </label>
-                <select
+                <FolderTreeSelect
                   id={folderFieldId}
-                  name="host-folder"
+                  folders={folders}
                   value={folderId}
-                  onChange={(e) => {
+                  onChange={(nextFolderId) => {
                     setDirty(true);
-                    setFolderId(e.target.value);
+                    setFolderId(nextFolderId);
                   }}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-                >
-                  <option value="">（未分類）</option>
-                  {folders.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
-                </select>
+                  emptyLabel="（未分類）"
+                />
               </div>
             </div>
 
@@ -973,6 +974,25 @@ export function HostModal({
                       <option value="local">本機播放</option>
                       <option value="remote">遠端主機</option>
                       <option value="none">靜音</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1.5 sm:col-span-2">
+                    <label htmlFor={rdpKeyboardHookId} className="shrink-0 text-[var(--text-muted)]">
+                      Windows 組合鍵
+                    </label>
+                    <select
+                      id={rdpKeyboardHookId}
+                      name="rdp-keyboard-hook"
+                      value={rdpKeyboardHookMode}
+                      onChange={(e) => {
+                        setDirty(true);
+                        setRdpKeyboardHookMode(e.target.value as RDPKeyboardHookMode);
+                      }}
+                      className="flex-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                    >
+                      <option value="remote">傳送至遠端主機（含 Alt+Tab / Win，Ctrl+Alt+Home 跳出）</option>
+                      <option value="fullscreen">僅全螢幕時傳送至遠端</option>
+                      <option value="local">留在本機電腦處理</option>
                     </select>
                   </div>
                 </div>

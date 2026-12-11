@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import { api } from "../../api/client";
+import { eventHub } from "../../api/eventHub";
 import type { AuthChallenge } from "../../api/types";
 import { useDialogA11y } from "../../hooks/useDialogA11y";
-import { sseUrl } from "../../runtime/desktop";
 import { useRdpStore } from "../../stores/rdpStore";
 
-export function AuthChallengeModal() {
+interface AuthChallengeModalProps {
+  isPopout?: boolean;
+  rdpPanelId?: string;
+}
+
+export function AuthChallengeModal({
+  isPopout = false,
+  rdpPanelId,
+}: AuthChallengeModalProps) {
   const titleId = useId();
   const baseInputId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -18,37 +26,32 @@ export function AuthChallengeModal() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const es = new EventSource(sseUrl("/api/auth-challenges/stream"));
-
-    const onChallenges = (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(String(ev.data)) as {
-          challenges?: AuthChallenge[];
-        };
-        if (Array.isArray(parsed.challenges)) {
-          setQueue(parsed.challenges);
-        }
-      } catch {
-        // Ignore malformed event payloads.
+    return eventHub.subscribe<{ challenges?: AuthChallenge[] }>("auth", (env) => {
+      const challenges = env.data?.challenges;
+      if (Array.isArray(challenges)) {
+        setQueue(challenges);
       }
-    };
-
-    es.addEventListener("challenges", onChallenges as EventListener);
-    return () => {
-      es.removeEventListener("challenges", onChallenges as EventListener);
-      es.close();
-    };
+    });
   }, []);
 
   const active = queue[0] ?? null;
   const activeId = active?.id ?? null;
 
   useEffect(() => {
+    if (rdpPanelId) {
+      useRdpStore
+        .getState()
+        .setPanelOcclusionReason(rdpPanelId, "auth", queue.length > 0);
+      return () => {
+        useRdpStore.getState().setPanelOcclusionReason(rdpPanelId, "auth", false);
+      };
+    }
+    if (isPopout) return;
     useRdpStore.getState().setOcclusionReason("auth", queue.length > 0);
     return () => {
       useRdpStore.getState().setOcclusionReason("auth", false);
     };
-  }, [queue.length]);
+  }, [isPopout, queue.length, rdpPanelId]);
 
   useEffect(() => {
     if (!active) {

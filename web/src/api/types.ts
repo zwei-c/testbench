@@ -4,6 +4,7 @@ export type HostProtocol = "ssh" | "rdp" | "vnc";
 export type RDPAudioMode = "local" | "remote" | "none";
 export type RDPServerType = "windows" | "xrdp";
 export type RDPColorDepth = 16 | 24 | 32;
+export type RDPKeyboardHookMode = "local" | "remote" | "fullscreen";
 export type VNCScaleMode = "fit" | "actual" | "remote";
 
 export interface VNCOptions {
@@ -56,6 +57,7 @@ export interface RDPOptions {
   admin_session?: boolean;
   ignore_cert_warning?: boolean;
   audio_mode?: RDPAudioMode;
+  keyboard_hook_mode?: RDPKeyboardHookMode;
   ssh_port?: number;
   ssh_username?: string;
   ssh_credential_id?: string;
@@ -270,6 +272,38 @@ export interface UploadTask {
   error?: string;
 }
 
+export type DownloadTaskStatus =
+  | "downloading"
+  | "done"
+  | "canceled"
+  | "error";
+
+export interface DownloadTask {
+  id: string;
+  host_id: string;
+  remote_path: string;
+  file_name: string;
+  is_dir: boolean;
+  total_bytes: number;
+  transferred_bytes: number;
+  speed_bps: number;
+  status: DownloadTaskStatus;
+  error?: string;
+  created_at: string;
+  completed_at?: string;
+}
+
+export interface DownloadEvent {
+  type: "added" | "progress" | "updated" | "removed";
+  task: DownloadTask;
+}
+
+export interface PickSavePathResult {
+  canceled: boolean;
+  save_token?: string;
+  file_name?: string;
+}
+
 export type EditSessionStatus =
   | "watching"
   | "pending"
@@ -293,6 +327,8 @@ export interface EditSessionInfo {
   last_synced_at?: string;
   last_error?: string;
   started_at: string;
+  editor_closed?: boolean;
+  close_tracking?: "process" | "manual";
 }
 
 export interface EditEvent {
@@ -363,7 +399,7 @@ export type PopoutKind = "ssh" | "xrdp";
 export type PopoutOrigin = "main" | "popout";
 
 export interface PopoutOpenRequest {
-  kind: PopoutKind;
+  kind: PopoutKind | "rdp-native";
   window_id?: string;
   panel_id: string;
   host_id: string;
@@ -377,7 +413,7 @@ export interface PopoutOpenRequest {
 }
 
 export interface PopoutDropAtCursorResult {
-  action: "none" | "opened" | "attached";
+  action: "none" | "opened" | "attached" | "native-popout";
   info?: PopoutInfo;
 }
 

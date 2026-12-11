@@ -18,6 +18,8 @@ import type {
   HostTestResult,
   PopoutDropAtCursorResult,
   PopoutInfo,
+  DownloadTask,
+  PickSavePathResult,
   PopoutOpenRequest,
   SFTPEntry,
   SFTPListResponse,
@@ -27,7 +29,7 @@ import type {
   UpdaterStatus,
   VNCSessionInfo,
 } from "./types";
-import { apiUrl, authHeaders, downloadUrlWithToken, sseUrl, wsUrl } from "../runtime/desktop";
+import { apiUrl, authHeaders, downloadUrlWithToken, wsUrl } from "../runtime/desktop";
 
 export class ApiError extends Error {
   status: number;
@@ -50,15 +52,54 @@ export class UploadAbortedError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(path), {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-      ...init?.headers,
-    },
-  });
+async function request<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const { timeoutMs = 15000, signal: callerSignal, ...restInit } = init ?? {};
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      ...restInit,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+        ...restInit?.headers,
+      },
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, "請求逾時，請稍後重試");
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
 
   if (res.status === 204) {
     return undefined as T;
@@ -158,6 +199,7 @@ export const api = {
   testHost: (id: string): Promise<HostTestResult> =>
     request<HostTestResult>(`/api/hosts/${encodeURIComponent(id)}/test`, {
       method: "POST",
+      timeoutMs: 60000,
     }),
 
   // Sessions
@@ -169,6 +211,7 @@ export const api = {
     request<CreateSessionResponse>("/api/sessions", {
       method: "POST",
       body: JSON.stringify({ host_id, cols, rows }),
+      timeoutMs: 60000,
     }),
   deleteSession: (sessionId: string): Promise<void> =>
     request<void>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
@@ -181,6 +224,7 @@ export const api = {
       request<VNCSessionInfo>("/api/vnc/sessions", {
         method: "POST",
         body: JSON.stringify(input),
+        timeoutMs: 60000,
       }),
     deleteSession: (sessionId: string): Promise<void> =>
       request<void>(`/api/vnc/sessions/${encodeURIComponent(sessionId)}`, {
@@ -196,6 +240,7 @@ export const api = {
       request<EmbedRDPSessionInfo>("/api/rdp/embed/open", {
         method: "POST",
         body: JSON.stringify(input),
+        timeoutMs: 60000,
       }),
     updateBounds: (panelId: string, bounds: EmbedRDPBounds): Promise<void> =>
       request<void>(
@@ -248,7 +293,8 @@ export const api = {
     list: (hostId: string, remotePath?: string): Promise<SFTPListResponse> => {
       const qs = remotePath ? `?path=${encodeURIComponent(remotePath)}` : "";
       return request<SFTPListResponse>(
-        `/api/hosts/${encodeURIComponent(hostId)}/sftp/list${qs}`
+        `/api/hosts/${encodeURIComponent(hostId)}/sftp/list${qs}`,
+        { timeoutMs: 60000 }
       );
     },
     downloadUrl: (hostId: string, remotePath: string): string =>
@@ -259,6 +305,41 @@ export const api = {
       downloadUrlWithToken(
         `/api/hosts/${encodeURIComponent(hostId)}/sftp/download-zip?path=${encodeURIComponent(remotePath)}`
       ),
+    pickSavePath: (
+      defaultName: string,
+      isDir: boolean
+    ): Promise<PickSavePathResult> =>
+      request<PickSavePathResult>("/api/sftp/pick-save-path", {
+        method: "POST",
+        body: JSON.stringify({ default_name: defaultName, is_dir: isDir }),
+        timeoutMs: 0,
+      }),
+    listDownloads: (): Promise<DownloadTask[]> =>
+      request<DownloadTask[]>("/api/sftp/downloads"),
+    startDownload: (
+      hostId: string,
+      remotePath: string,
+      saveToken: string
+    ): Promise<DownloadTask> =>
+      request<DownloadTask>(
+        `/api/hosts/${encodeURIComponent(hostId)}/sftp/downloads`,
+        {
+          method: "POST",
+          body: JSON.stringify({ path: remotePath, save_token: saveToken }),
+        }
+      ),
+    cancelDownload: (taskId: string): Promise<DownloadTask> =>
+      request<DownloadTask>(
+        `/api/sftp/downloads/${encodeURIComponent(taskId)}/cancel`,
+        { method: "POST" }
+      ),
+    retryDownload: (taskId: string): Promise<DownloadTask> =>
+      request<DownloadTask>(
+        `/api/sftp/downloads/${encodeURIComponent(taskId)}/retry`,
+        { method: "POST" }
+      ),
+    clearDownloads: (): Promise<void> =>
+      request<void>("/api/sftp/downloads/clear", { method: "POST" }),
     uploadFile: (
       hostId: string,
       dir: string,
@@ -332,6 +413,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ path: remotePath, recursive }),
+          timeoutMs: 60000,
         }
       ),
     touch: (hostId: string, remotePath: string): Promise<SFTPEntry> =>
@@ -340,6 +422,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ path: remotePath }),
+          timeoutMs: 60000,
         }
       ),
     rename: (
@@ -352,6 +435,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ old_path: oldPath, new_path: newPath }),
+          timeoutMs: 60000,
         }
       ),
     remove: (
@@ -363,6 +447,7 @@ export const api = {
         `/api/hosts/${encodeURIComponent(hostId)}/sftp/entry?path=${encodeURIComponent(remotePath)}&recursive=${recursive ? "true" : "false"}`,
         {
           method: "DELETE",
+          timeoutMs: 120000,
         }
       ),
     chmod: (
@@ -375,6 +460,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ path: remotePath, mode }),
+          timeoutMs: 60000,
         }
       ),
     disconnect: (hostId: string): Promise<void> =>
@@ -398,6 +484,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ path: remotePath, editor_cmd: editorCmd }),
+          timeoutMs: 60000,
         }
       ),
     list: async (): Promise<EditSessionInfo[]> => {
@@ -410,6 +497,7 @@ export const api = {
         {
           method: "POST",
           body: JSON.stringify({ force }),
+          timeoutMs: 60000,
         }
       ),
     setAutoSync: (id: string, autoSync: boolean): Promise<EditSessionInfo> =>
@@ -425,13 +513,13 @@ export const api = {
         `/api/edit/sessions/${encodeURIComponent(id)}/reload`,
         {
           method: "POST",
+          timeoutMs: 60000,
         }
       ),
     close: (id: string): Promise<void> =>
       request<void>(`/api/edit/sessions/${encodeURIComponent(id)}`, {
         method: "DELETE",
       }),
-    eventsUrl: (): string => sseUrl("/api/edit/events"),
   },
 
   // Auth Challenges (2FA / keyboard-interactive)
@@ -459,11 +547,13 @@ export const api = {
       request<BackupEnvelope>("/api/backup/export", {
         method: "POST",
         body: JSON.stringify(input),
+        timeoutMs: 60000,
       }),
     import: (input: BackupImportRequest): Promise<BackupImportSummary> =>
       request<BackupImportSummary>("/api/backup/import", {
         method: "POST",
         body: JSON.stringify(input),
+        timeoutMs: 60000,
       }),
   },
 
@@ -503,7 +593,6 @@ export const api = {
         }
       );
     },
-    eventsUrl: (): string => sseUrl("/api/popout/events"),
   },
 
   // Persisted Application Settings
@@ -544,6 +633,5 @@ export const api = {
       request<UpdaterStatus>("/api/updater/apply", {
         method: "POST",
       }),
-    eventsUrl: (): string => sseUrl("/api/updater/events"),
   },
 };

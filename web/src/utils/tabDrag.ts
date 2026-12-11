@@ -1,6 +1,6 @@
 export const TESTBENCH_TAB_DRAG_MIME = "application/x-testbench-tab";
 
-export type TabDragKind = "ssh" | "xrdp";
+export type TabDragKind = "ssh" | "xrdp" | "rdp-native";
 
 export interface TabDragPayload {
   kind: TabDragKind;
@@ -23,7 +23,13 @@ export function parseTabDragPayload(raw: string): TabDragPayload | null {
   try {
     const parsed = JSON.parse(raw) as Partial<TabDragPayload> | null;
     if (!parsed || typeof parsed !== "object") return null;
-    if (parsed.kind !== "ssh" && parsed.kind !== "xrdp") return null;
+    if (
+      parsed.kind !== "ssh" &&
+      parsed.kind !== "xrdp" &&
+      parsed.kind !== "rdp-native"
+    ) {
+      return null;
+    }
     if (typeof parsed.sourceWindow !== "string" || !parsed.sourceWindow) {
       return null;
     }

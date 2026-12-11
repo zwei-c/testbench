@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
@@ -31,13 +32,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { SFTPEntry, SSHHost } from "../../api/types";
-import {
-  hasDesktopBindings,
-  isDesktop,
-  isPopoutWindow,
-  saveSFTPDirectoryZip,
-  saveSFTPFile,
-} from "../../runtime/desktop";
+import { isDesktop } from "../../runtime/desktop";
 import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { useRdpStore } from "../../stores/rdpStore";
@@ -96,55 +91,47 @@ function formatModTime(iso: string): string {
   return modTimeFormatter.format(d);
 }
 
-function triggerDownload(
-  hostId: string,
-  remotePath: string,
-  fileName: string,
-  ownerDoc: Document = document
-) {
-  const a = ownerDoc.createElement("a");
-  a.href = api.sftp.downloadUrl(hostId, remotePath);
-  a.download = fileName;
-  a.style.display = "none";
-  ownerDoc.body.appendChild(a);
-  a.click();
-  ownerDoc.body.removeChild(a);
-}
-
-function triggerZipDownload(
-  hostId: string,
-  remotePath: string,
-  dirName: string,
-  ownerDoc: Document = document
-) {
-  const a = ownerDoc.createElement("a");
-  a.href = api.sftp.downloadZipUrl(hostId, remotePath);
-  a.download = `${dirName}.zip`;
-  a.style.display = "none";
-  ownerDoc.body.appendChild(a);
-  a.click();
-  ownerDoc.body.removeChild(a);
+function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "";
+  return `${formatBytes(bps)}/s`;
 }
 
 function TransferQueueBar() {
   const uploads = useSftpStore((s) => s.uploads);
+  const downloads = useSftpStore((s) => s.downloads);
   const cancelUpload = useSftpStore((s) => s.cancelUpload);
   const retryUpload = useSftpStore((s) => s.retryUpload);
-  const clearCompletedUploads = useSftpStore((s) => s.clearCompletedUploads);
+  const cancelDownload = useSftpStore((s) => s.cancelDownload);
+  const retryDownload = useSftpStore((s) => s.retryDownload);
+  const clearCompletedTransfers = useSftpStore((s) => s.clearCompletedTransfers);
   const [collapsed, setCollapsed] = useState(false);
 
-  if (uploads.length === 0) return null;
+  const totalCount = uploads.length + downloads.length;
+  if (totalCount === 0) return null;
 
-  const activeCount = uploads.filter(
+  const activeUpCount = uploads.filter(
     (u) => u.status === "queued" || u.status === "uploading" || u.status === "conflict"
   ).length;
-  const hasCompleted = uploads.some(
-    (u) =>
-      u.status === "done" ||
-      u.status === "skipped" ||
-      u.status === "canceled" ||
-      u.status === "error"
-  );
+  const activeDownCount = downloads.filter((d) => d.status === "downloading").length;
+  const activeCount = activeUpCount + activeDownCount;
+  const hasCompleted =
+    uploads.some(
+      (u) =>
+        u.status === "done" ||
+        u.status === "skipped" ||
+        u.status === "canceled" ||
+        u.status === "error"
+    ) || downloads.some((d) => d.status !== "downloading");
+
+  const summaryParts: string[] = [];
+  if (activeCount > 0) {
+    summaryParts.push(`${activeCount} 進行中`);
+  } else {
+    summaryParts.push(`${totalCount}`);
+  }
+  if (uploads.length > 0 && downloads.length > 0) {
+    summaryParts.push(`↑${uploads.length} ↓${downloads.length}`);
+  }
 
   return (
     <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70">
@@ -159,14 +146,12 @@ function TransferQueueBar() {
           ) : (
             <ChevronDown className="h-3.5 w-3.5" />
           )}
-          <span>
-            傳輸佇列 ({activeCount > 0 ? `${activeCount} 進行中` : `${uploads.length}`})
-          </span>
+          <span>傳輸佇列 ({summaryParts.join(" · ")})</span>
         </button>
         {hasCompleted && (
           <button
             type="button"
-            onClick={clearCompletedUploads}
+            onClick={clearCompletedTransfers}
             className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             清除已完成
@@ -175,7 +160,95 @@ function TransferQueueBar() {
       </div>
 
       {!collapsed && (
-        <div className="max-h-36 space-y-1.5 overflow-y-auto px-2.5 pb-2">
+        <div className="max-h-40 space-y-1.5 overflow-y-auto px-2.5 pb-2">
+          {downloads.map((task) => {
+            const isActive = task.status === "downloading";
+            const knownTotal = task.total_bytes > 0;
+            const pct = knownTotal
+              ? Math.min(100, Math.round((task.transferred_bytes / task.total_bytes) * 100))
+              : 0;
+            const speedText = formatSpeed(task.speed_bps);
+            return (
+              <div
+                key={task.id}
+                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1 font-medium text-[var(--text-primary)]" title={task.remote_path}>
+                    <ArrowDown aria-hidden="true" className="h-3 w-3 shrink-0 text-[var(--protocol-rdp)]" />
+                    <span className="truncate">{task.file_name}</span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {isActive && (
+                      <span className="font-mono-tech tabular-nums text-[var(--protocol-rdp)]">
+                        {knownTotal ? `${pct}%` : "下載中"}
+                      </span>
+                    )}
+                    {task.status === "done" && (
+                      <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-[var(--status-active)]" />
+                    )}
+                    {task.status === "canceled" && (
+                      <span className="text-[var(--text-muted)]">已取消</span>
+                    )}
+                    {(task.status === "error" || task.status === "canceled") && (
+                      <button
+                        type="button"
+                        onClick={() => retryDownload(task.id)}
+                        title="重試下載"
+                        aria-label={`重試下載 ${task.file_name}`}
+                        className="rounded p-0.5 text-[var(--accent)] hover:underline"
+                      >
+                        <RotateCcw aria-hidden="true" className="h-3 w-3" />
+                      </button>
+                    )}
+                    {isActive && (
+                      <button
+                        type="button"
+                        onClick={() => cancelDownload(task.id)}
+                        title="取消下載"
+                        aria-label={`取消下載 ${task.file_name}`}
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <X aria-hidden="true" className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isActive && (
+                  <>
+                    <div className="mt-1 h-1 w-full overflow-hidden rounded bg-[var(--bg-elevated)]">
+                      {knownTotal ? (
+                        <div
+                          className="h-full w-full origin-left bg-[var(--protocol-rdp)] transition-transform duration-75"
+                          style={{
+                            transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
+                          }}
+                        />
+                      ) : (
+                        <div className="h-full w-2/3 animate-pulse rounded bg-[var(--protocol-rdp)]/80" />
+                      )}
+                    </div>
+                    <div className="font-mono-tech mt-0.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-[var(--text-muted)]">
+                      <span>
+                        {knownTotal
+                          ? `${formatBytes(task.transferred_bytes)} / ${formatBytes(task.total_bytes)}`
+                          : formatBytes(task.transferred_bytes)}
+                      </span>
+                      {speedText && <span>{speedText}</span>}
+                    </div>
+                  </>
+                )}
+
+                {task.status === "error" && task.error && (
+                  <div className="mt-0.5 truncate text-[11px] text-[var(--status-error)]" title={task.error}>
+                    {task.error}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
           {uploads.map((task) => {
             const isActive = task.status === "queued" || task.status === "uploading";
             return (
@@ -184,8 +257,9 @@ function TransferQueueBar() {
                 className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-medium text-[var(--text-primary)]" title={task.fileName}>
-                    {task.fileName}
+                  <span className="flex min-w-0 items-center gap-1 font-medium text-[var(--text-primary)]" title={task.fileName}>
+                    <ArrowUp aria-hidden="true" className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                    <span className="truncate">{task.fileName}</span>
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
                     {task.status === "uploading" && (
@@ -591,14 +665,18 @@ export function SftpPane({
   }
 
   async function handleDownloadFile(targetHostId: string, remotePath: string, fileName: string) {
-    if (!isDesktop() || isPopoutWindow() || !hasDesktopBindings()) {
-      triggerDownload(targetHostId, remotePath, fileName, paneRef.current?.ownerDocument ?? document);
-      return;
-    }
     try {
-      const res = await saveSFTPFile(targetHostId, remotePath, fileName);
-      if (!res.canceled) {
-        onNotice("success", "已儲存檔案", res.path);
+      const res = await useSftpStore
+        .getState()
+        .startDownload(
+          targetHostId,
+          remotePath,
+          fileName,
+          false,
+          paneRef.current?.ownerDocument ?? document
+        );
+      if (res.started) {
+        onNotice("info", "已加入下載佇列", res.fileName);
       }
     } catch (err) {
       onNotice("error", "下載失敗", err instanceof Error ? err.message : String(err));
@@ -606,14 +684,18 @@ export function SftpPane({
   }
 
   async function handleDownloadZip(targetHostId: string, remotePath: string, dirName: string) {
-    if (!isDesktop() || isPopoutWindow() || !hasDesktopBindings()) {
-      triggerZipDownload(targetHostId, remotePath, dirName, paneRef.current?.ownerDocument ?? document);
-      return;
-    }
     try {
-      const res = await saveSFTPDirectoryZip(targetHostId, remotePath, `${dirName}.zip`);
-      if (!res.canceled) {
-        onNotice("success", "已儲存壓縮檔", res.path);
+      const res = await useSftpStore
+        .getState()
+        .startDownload(
+          targetHostId,
+          remotePath,
+          `${dirName}.zip`,
+          true,
+          paneRef.current?.ownerDocument ?? document
+        );
+      if (res.started) {
+        onNotice("info", "已加入打包下載佇列", res.fileName);
       }
     } catch (err) {
       onNotice("error", "打包下載失敗", err instanceof Error ? err.message : String(err));

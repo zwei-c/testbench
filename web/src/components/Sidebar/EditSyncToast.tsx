@@ -21,9 +21,15 @@ function formatDelta(localSize: number, remoteSize: number): string {
 
 interface EditSyncToastProps {
   sidebarCollapsed?: boolean;
+  isPopout?: boolean;
+  rdpPanelId?: string;
 }
 
-export function EditSyncToast({ sidebarCollapsed = false }: EditSyncToastProps) {
+export function EditSyncToast({
+  sidebarCollapsed = false,
+  isPopout = false,
+  rdpPanelId,
+}: EditSyncToastProps) {
   const sessions = useEditStore((s) => s.sessions);
   const dismissedIds = useEditStore((s) => s.dismissedIds);
   const syncSession = useEditStore((s) => s.syncSession);
@@ -31,15 +37,16 @@ export function EditSyncToast({ sidebarCollapsed = false }: EditSyncToastProps) 
   const reloadSession = useEditStore((s) => s.reloadSession);
   const dismissToast = useEditStore((s) => s.dismissToast);
   const sidebarWidth = useSftpStore((s) => s.sidebarWidth);
-  const hasVisibleEmbedRdp = useRdpStore((s) =>
-    Object.entries(s.embedPanels).some(
+  const hasVisibleEmbedRdp = useRdpStore((s) => {
+    if (rdpPanelId) return true;
+    return Object.entries(s.embedPanels).some(
       ([id, p]) =>
         (p.state === "connecting" ||
           p.state === "connected" ||
           p.state === "active") &&
         Boolean(s.embedVisiblePanels[id])
-    )
-  );
+    );
+  });
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<Record<string, string>>({});
@@ -50,16 +57,27 @@ export function EditSyncToast({ sidebarCollapsed = false }: EditSyncToastProps) 
       !dismissedIds[s.id]
   );
 
-  const dockInSidebar = hasVisibleEmbedRdp && !sidebarCollapsed;
+  const dockInSidebar = !isPopout && hasVisibleEmbedRdp && !sidebarCollapsed;
   const shouldOcclude =
-    visible.length > 0 && hasVisibleEmbedRdp && sidebarCollapsed;
+    visible.length > 0 && hasVisibleEmbedRdp && !dockInSidebar;
 
   useEffect(() => {
+    if (rdpPanelId) {
+      useRdpStore
+        .getState()
+        .setPanelOcclusionReason(rdpPanelId, "editSyncToast", shouldOcclude);
+      return () => {
+        useRdpStore
+          .getState()
+          .setPanelOcclusionReason(rdpPanelId, "editSyncToast", false);
+      };
+    }
+    if (isPopout) return;
     useRdpStore.getState().setOcclusionReason("editSyncToast", shouldOcclude);
     return () => {
       useRdpStore.getState().setOcclusionReason("editSyncToast", false);
     };
-  }, [shouldOcclude]);
+  }, [isPopout, rdpPanelId, shouldOcclude]);
 
   if (visible.length === 0) return null;
 
@@ -100,7 +118,11 @@ export function EditSyncToast({ sidebarCollapsed = false }: EditSyncToastProps) 
                 )}
                 <div className="min-w-0">
                   <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                    {isConflict ? "遠端檔案衝突：請確認操作" : "偵測到外部編輯存檔"}
+                    {isConflict
+                      ? "遠端檔案衝突：請確認操作"
+                      : s.editor_closed
+                        ? "偵測到未同步變更（編輯器已關閉）"
+                        : "偵測到外部編輯存檔"}
                   </div>
                   <div
                     className="font-mono-tech truncate text-[11px] text-[var(--text-secondary)]"

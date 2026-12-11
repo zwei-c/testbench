@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Check, MinusCircle, Radio, X } from "lucide-react";
+import { ArrowRightLeft, Check, ExternalLink, MinusCircle, Radio, X } from "lucide-react";
 import { useBroadcastStore } from "../../stores/broadcastStore";
 import { BROADCAST_GROUPS } from "../../utils/broadcast";
 import { clampMenuPosition } from "../../utils/sftpHelpers";
@@ -10,6 +10,9 @@ export interface BroadcastTabMenuState {
   panelIds: string[];
   title: string;
   isGroupAction?: boolean;
+  hideBroadcastOptions?: boolean;
+  onPopout?: () => void;
+  onMoveToNextGroup?: () => void;
 }
 
 interface BroadcastTabMenuProps {
@@ -51,13 +54,18 @@ export function BroadcastTabMenu({ menu, onClose }: BroadcastTabMenuProps) {
     };
   }, [onClose]);
 
+  const extraActionsCount =
+    (menu.onPopout ? 1 : 0) + (menu.onMoveToNextGroup ? 1 : 0);
+  const estimatedHeight = menu.hideBroadcastOptions
+    ? 60 + extraActionsCount * 34
+    : 310 + (extraActionsCount > 0 ? 12 + extraActionsCount * 34 : 0);
   const pos = clampMenuPosition(
     menu.x,
     menu.y,
     window.innerWidth,
     window.innerHeight,
     232,
-    310
+    estimatedHeight
   );
   const hasAnyAssigned = menu.panelIds.some((id) => Boolean(panelGroups[id]));
 
@@ -71,14 +79,54 @@ export function BroadcastTabMenu({ menu, onClose }: BroadcastTabMenuProps) {
     >
       <div className="px-2 py-1">
         <div className="text-[10px] font-medium text-[var(--text-muted)]">
-          {menu.isGroupAction ? "將此分頁群組加入廣播" : "廣播群組設定"}
+          {menu.hideBroadcastOptions
+            ? "分頁視窗操作"
+            : menu.isGroupAction
+              ? "將此分頁群組加入廣播"
+              : "廣播群組設定"}
         </div>
         <div className="truncate text-xs font-medium text-[var(--text-primary)]">
           {menu.title}
         </div>
       </div>
 
-      <div className="my-1 border-t border-[var(--border-subtle)]" />
+      {(menu.onPopout || menu.onMoveToNextGroup) && (
+        <>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {menu.onPopout && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                menu.onPopout?.();
+                onClose();
+              }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span>彈出獨立視窗</span>
+            </button>
+          )}
+          {menu.onMoveToNextGroup && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                menu.onMoveToNextGroup?.();
+                onClose();
+              }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ArrowRightLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span>移至下一個窗格</span>
+            </button>
+          )}
+        </>
+      )}
+
+      {!menu.hideBroadcastOptions && (
+        <>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
 
       {BROADCAST_GROUPS.map((g) => {
         const allInGroup =
@@ -171,6 +219,8 @@ export function BroadcastTabMenu({ menu, onClose }: BroadcastTabMenuProps) {
           <X aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
           <span>關閉同步輸入</span>
         </button>
+      )}
+        </>
       )}
     </div>
   );

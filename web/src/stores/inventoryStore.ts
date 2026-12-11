@@ -114,8 +114,16 @@ export const useInventoryStore = create<InventoryState>((set, get) => ({
 
   updateHost: async (id, input) => {
     const updated = await api.updateHost(id, input);
-    const hosts = await api.listHosts();
-    set({ hosts });
+    set((s) => {
+      const exists = s.hosts.some((h) => h.id === id);
+      const next = exists
+        ? s.hosts.map((h) => (h.id === id ? updated : h))
+        : [...s.hosts, updated];
+      next.sort(
+        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
+      );
+      return { hosts: next };
+    });
     return updated;
   },
 

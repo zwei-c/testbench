@@ -144,3 +144,25 @@ func windowsNotepadPath() string {
 	}
 	return root + `\System32\notepad.exe`
 }
+
+// resolveEditorLaunchArgs selects wait flags for editors that normally detach or hand off
+// to an existing GUI instance, returning the argument list and whether waiting on the process
+// exit reliably reflects when the edited file tab/window closes.
+func resolveEditorLaunchArgs(exePath, localPath string) (args []string, waitGuaranteed bool) {
+	base := strings.TrimSpace(exePath)
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	switch strings.ToLower(base) {
+	case "code.exe", "code-insiders.exe", "cursor.exe", "windsurf.exe", "codium.exe", "antigravity.exe":
+		return []string{"--wait", localPath}, false
+	case "sublime_text.exe":
+		return []string{"-w", localPath}, false
+	case "subl.exe":
+		return []string{"-w", localPath}, true
+	case "gvim.exe":
+		return []string{"-f", localPath}, true
+	default:
+		return []string{localPath}, false
+	}
+}

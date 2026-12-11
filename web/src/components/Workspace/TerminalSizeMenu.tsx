@@ -34,6 +34,9 @@ export function TerminalSizeMenu({
   );
   const cols = useTerminalStore((s) => s.panels[panelId]?.cols ?? 0);
   const rows = useTerminalStore((s) => s.panels[panelId]?.rows ?? 0);
+  const autoScaled = useTerminalStore((s) =>
+    Boolean(s.panels[panelId]?.autoScaled)
+  );
 
   const isFixed = parseFixedSizeMode(sizeMode) !== null;
   const activePreset = TERMINAL_SIZE_PRESETS.find((p) => p.mode === sizeMode);
@@ -42,6 +45,12 @@ export function TerminalSizeMenu({
     : cols > 0 && rows > 0
       ? `${cols}×${rows}`
       : "自動";
+  const triggerTitle =
+    !isFixed && autoScaled
+      ? `終端尺寸：${cols}×${rows}（已自動依比例縮放以維持至少 80×24）`
+      : isFixed && autoScaled
+        ? `${activePreset?.label ?? sizeMode}（已依視窗比例縮放顯示）`
+        : "終端機畫面尺寸與 SOL 鎖定模式";
 
   useEffect(() => {
     onOpenChangeRef.current?.(open);
@@ -129,8 +138,8 @@ export function TerminalSizeMenu({
         onClick={handleToggle}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="終端機畫面尺寸與 SOL 鎖定模式"
-        aria-label="終端機畫面尺寸與 SOL 鎖定模式"
+        title={triggerTitle}
+        aria-label={triggerTitle}
         className={triggerClass}
       >
         <span>{triggerLabel}</span>

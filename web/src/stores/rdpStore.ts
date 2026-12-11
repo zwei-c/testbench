@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/client";
+import { eventHub } from "../api/eventHub";
 import type {
   EmbedRDPBounds,
   EmbedRDPOpenRequest,
@@ -7,7 +8,6 @@ import type {
   EmbedRDPStatusEvent,
   EmbedRDPWindowMode,
 } from "../api/types";
-import { sseUrl } from "../runtime/desktop";
 
 export interface AutoReturnedNotice {
   id: number;
@@ -378,118 +378,114 @@ export const useRdpStore = create<RdpState>((set, get) => ({
   dismissAutoReturnedNotice: () => set({ autoReturnedNotice: null }),
 
   connectEmbedEvents: () => {
-    const es = new EventSource(sseUrl("/api/rdp/embed/events"));
-
-    const onSnapshot = (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(String(ev.data)) as {
-          sessions?: EmbedRDPSessionInfo[];
-        };
-        if (!Array.isArray(parsed.sessions)) return;
-        const backendMap = new Map<string, EmbedRDPSessionInfo>();
-        for (const item of parsed.sessions) {
-          backendMap.set(item.panel_id, {
-            ...item,
-            window_mode: item.window_mode ?? "embedded",
-          });
+    const applySnapshot = (sessions: EmbedRDPSessionInfo[]) => {
+      const backendMap = new Map<string, EmbedRDPSessionInfo>();
+      for (const item of sessions) {
+        backendMap.set(item.panel_id, {
+          ...item,
+          window_mode: item.window_mode ?? "embedded",
+        });
+      }
+      set((s) => {
+        const next: Record<string, EmbedRDPSessionInfo> = {};
+        const nextVis: Record<string, boolean> = {};
+        for (const [panelId, item] of backendMap) {
+          next[panelId] = item;
+          if (item.window_mode === "native-popout") {
+            nextVis[panelId] = false;
+          } else if (panelId in s.embedVisiblePanels) {
+            nextVis[panelId] = s.embedVisiblePanels[panelId];
+          }
         }
-        set((s) => {
-          const next: Record<string, EmbedRDPSessionInfo> = {};
-          const nextVis: Record<string, boolean> = {};
-          for (const [panelId, item] of backendMap) {
-            next[panelId] = item;
-            if (item.window_mode === "native-popout") {
-              nextVis[panelId] = false;
-            } else if (panelId in s.embedVisiblePanels) {
+        for (const [panelId, cur] of Object.entries(s.embedPanels)) {
+          if (
+            !backendMap.has(panelId) &&
+            (s.embedLaunchingPanels[panelId] ||
+              cur.state === "error" ||
+              cur.state === "disconnected")
+          ) {
+            next[panelId] = cur;
+            if (panelId in s.embedVisiblePanels) {
               nextVis[panelId] = s.embedVisiblePanels[panelId];
             }
           }
-          for (const [panelId, cur] of Object.entries(s.embedPanels)) {
-            if (!backendMap.has(panelId) && s.embedLaunchingPanels[panelId]) {
-              next[panelId] = cur;
-              if (panelId in s.embedVisiblePanels) {
-                nextVis[panelId] = s.embedVisiblePanels[panelId];
-              }
-            }
-          }
-          return { embedPanels: next, embedVisiblePanels: nextVis };
-        });
-      } catch {
-        // Ignore malformed payloads.
-      }
+        }
+        return { embedPanels: next, embedVisiblePanels: nextVis };
+      });
     };
 
-    const onState = (ev: MessageEvent) => {
-      try {
-        const event = JSON.parse(String(ev.data)) as EmbedRDPStatusEvent;
-        set((s) => {
-          const cur = s.embedPanels[event.panel_id];
-          if (!cur) return s;
-          const isEnded =
-            event.state === "disconnected" || event.state === "error";
-          const wasNativePopout = cur.window_mode === "native-popout";
-          const nextWindowMode: EmbedRDPWindowMode =
-            event.window_mode ??
-            (wasNativePopout && isEnded
-              ? "embedded"
-              : cur.window_mode ?? "embedded");
-          const autoReturned =
-            wasNativePopout && isEnded && nextWindowMode === "embedded";
+    const applyState = (event: EmbedRDPStatusEvent) => {
+      set((s) => {
+        const cur = s.embedPanels[event.panel_id];
+        if (!cur) return s;
+        const isEnded =
+          event.state === "disconnected" || event.state === "error";
+        const wasNativePopout = cur.window_mode === "native-popout";
+        const nextWindowMode: EmbedRDPWindowMode =
+          event.window_mode ??
+          (wasNativePopout && isEnded
+            ? "embedded"
+            : cur.window_mode ?? "embedded");
+        const autoReturned =
+          wasNativePopout && isEnded && nextWindowMode === "embedded";
 
-          let nextVis = s.embedVisiblePanels;
-          if (isEnded) {
-            if (event.panel_id in s.embedVisiblePanels) {
-              nextVis = { ...s.embedVisiblePanels };
-              delete nextVis[event.panel_id];
-            }
-          } else if (nextWindowMode === "native-popout") {
-            if (s.embedVisiblePanels[event.panel_id] !== false) {
-              nextVis = {
-                ...s.embedVisiblePanels,
-                [event.panel_id]: false,
-              };
-            }
+        let nextVis = s.embedVisiblePanels;
+        if (isEnded) {
+          if (event.panel_id in s.embedVisiblePanels) {
+            nextVis = { ...s.embedVisiblePanels };
+            delete nextVis[event.panel_id];
           }
+        } else if (nextWindowMode === "native-popout") {
+          if (s.embedVisiblePanels[event.panel_id] !== false) {
+            nextVis = {
+              ...s.embedVisiblePanels,
+              [event.panel_id]: false,
+            };
+          }
+        }
 
-          const nextNotice: AutoReturnedNotice | null = autoReturned
-            ? {
-                id: ++nextAutoReturnId,
-                panelId: event.panel_id,
-                hostName: cur.host_name || "RDP 主機",
-                reason:
-                  event.error?.trim() ||
-                  (event.state === "disconnected"
-                    ? "遠端桌面連線已中斷"
-                    : "RDP 連線發生錯誤"),
-              }
-            : s.autoReturnedNotice;
+        const nextNotice: AutoReturnedNotice | null = autoReturned
+          ? {
+              id: ++nextAutoReturnId,
+              panelId: event.panel_id,
+              hostName: cur.host_name || "RDP 主機",
+              reason:
+                event.error?.trim() ||
+                (event.state === "disconnected"
+                  ? "遠端桌面連線已中斷"
+                  : "RDP 連線發生錯誤"),
+            }
+          : s.autoReturnedNotice;
 
-          return {
-            embedVisiblePanels: nextVis,
-            autoReturnedNotice: nextNotice,
-            embedPanels: {
-              ...s.embedPanels,
-              [event.panel_id]: {
-                ...cur,
-                state: event.state,
-                window_mode: nextWindowMode,
-                error: event.error,
-                disconnect_code: event.disconnect_code,
-              },
+        return {
+          embedVisiblePanels: nextVis,
+          autoReturnedNotice: nextNotice,
+          embedPanels: {
+            ...s.embedPanels,
+            [event.panel_id]: {
+              ...cur,
+              state: event.state,
+              window_mode: nextWindowMode,
+              error: event.error,
+              disconnect_code: event.disconnect_code,
             },
-          };
-        });
-      } catch {
-        // Ignore malformed payloads.
-      }
+          },
+        };
+      });
     };
 
-    es.addEventListener("sessions", onSnapshot as EventListener);
-    es.addEventListener("state", onState as EventListener);
-    return () => {
-      es.removeEventListener("sessions", onSnapshot as EventListener);
-      es.removeEventListener("state", onState as EventListener);
-      es.close();
-    };
+    return eventHub.subscribe("rdp", (env) => {
+      if (env.type === "snapshot") {
+        const parsed = env.data as { sessions?: EmbedRDPSessionInfo[] };
+        if (Array.isArray(parsed?.sessions)) {
+          applySnapshot(parsed.sessions);
+        }
+        return;
+      }
+      const event = env.data as EmbedRDPStatusEvent;
+      if (event?.panel_id) {
+        applyState(event);
+      }
+    });
   },
 }));

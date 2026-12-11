@@ -29,6 +29,7 @@ const (
 	defaultDebounceDelay = 350 * time.Millisecond
 	defaultReadRetries   = 5
 	defaultReadRetryWait = 150 * time.Millisecond
+	defaultHandoffGrace  = 1500 * time.Millisecond
 )
 
 var (
@@ -61,27 +62,38 @@ type HostLookup interface {
 	GetHost(ctx context.Context, id string) (store.SSHHost, error)
 }
 
+// OpenHandle describes process tracking capabilities for an opened external editor instance.
+type OpenHandle struct {
+	// Exited is closed when the launched editor process exits (nil if process handle is unavailable).
+	Exited <-chan struct{}
+	// WaitGuaranteed is true when Exited reliably tracks closing the opened document/window
+	// (e.g. VS Code --wait, Sublime -w, gvim -f).
+	WaitGuaranteed bool
+}
+
 // Opener launches a local temporary file in an external desktop editor.
 type Opener interface {
-	Open(localPath, editorCmd string) error
+	Open(localPath, editorCmd string) (OpenHandle, error)
 }
 
 // SessionInfo is the JSON-serializable snapshot of an active external edit session.
 type SessionInfo struct {
-	ID           string `json:"id"`
-	HostID       string `json:"host_id"`
-	HostName     string `json:"host_name"`
-	RemotePath   string `json:"remote_path"`
-	FileName     string `json:"file_name"`
-	LocalPath    string `json:"local_path"`
-	Status       Status `json:"status"`
-	AutoSync     bool   `json:"auto_sync"`
-	LocalSize    int64  `json:"local_size"`
-	RemoteSize   int64  `json:"remote_size"`
-	SyncCount    int    `json:"sync_count"`
-	LastSyncedAt string `json:"last_synced_at,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
-	StartedAt    string `json:"started_at"`
+	ID            string `json:"id"`
+	HostID        string `json:"host_id"`
+	HostName      string `json:"host_name"`
+	RemotePath    string `json:"remote_path"`
+	FileName      string `json:"file_name"`
+	LocalPath     string `json:"local_path"`
+	Status        Status `json:"status"`
+	AutoSync      bool   `json:"auto_sync"`
+	LocalSize     int64  `json:"local_size"`
+	RemoteSize    int64  `json:"remote_size"`
+	SyncCount     int    `json:"sync_count"`
+	LastSyncedAt  string `json:"last_synced_at,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
+	StartedAt     string `json:"started_at"`
+	EditorClosed  bool   `json:"editor_closed,omitempty"`
+	CloseTracking string `json:"close_tracking,omitempty"`
 }
 
 // Event is pushed over SSE whenever an external edit session changes state.
@@ -113,10 +125,19 @@ type session struct {
 	lastSyncedAt          time.Time
 	lastError             string
 	startedAt             time.Time
+	editorClosed          bool
+	closeTracking         string
+	openGen               uint64
 
-	opMu   sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	opMu     sync.Mutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	reopenCh chan reopenEvent
+}
+
+type reopenEvent struct {
+	handle OpenHandle
+	gen    uint64
 }
 
 type openInFlight struct {
@@ -126,19 +147,21 @@ type openInFlight struct {
 
 func (s *session) snapshot() SessionInfo {
 	info := SessionInfo{
-		ID:         s.id,
-		HostID:     s.hostID,
-		HostName:   s.hostName,
-		RemotePath: s.remotePath,
-		FileName:   s.fileName,
-		LocalPath:  s.localPath,
-		Status:     s.status,
-		AutoSync:   s.autoSync,
-		LocalSize:  s.localSize,
-		RemoteSize: s.remoteSize,
-		SyncCount:  s.syncCount,
-		LastError:  s.lastError,
-		StartedAt:  s.startedAt.UTC().Format(time.RFC3339),
+		ID:            s.id,
+		HostID:        s.hostID,
+		HostName:      s.hostName,
+		RemotePath:    s.remotePath,
+		FileName:      s.fileName,
+		LocalPath:     s.localPath,
+		Status:        s.status,
+		AutoSync:      s.autoSync,
+		LocalSize:     s.localSize,
+		RemoteSize:    s.remoteSize,
+		SyncCount:     s.syncCount,
+		LastError:     s.lastError,
+		StartedAt:     s.startedAt.UTC().Format(time.RFC3339),
+		EditorClosed:  s.editorClosed,
+		CloseTracking: s.closeTracking,
 	}
 	if !s.lastSyncedAt.IsZero() {
 		info.LastSyncedAt = s.lastSyncedAt.UTC().Format(time.RFC3339)
@@ -146,19 +169,28 @@ func (s *session) snapshot() SessionInfo {
 	return info
 }
 
+func closeTrackingMode(h OpenHandle) string {
+	if h.Exited != nil {
+		return "process"
+	}
+	return "manual"
+}
+
 // Manager tracks external desktop editor sessions and coordinates safe confirm-before-upload syncing.
 type Manager struct {
-	hosts   HostLookup
-	fs      RemoteFS
-	opener  Opener
-	editDir string
-	logger  *slog.Logger
+	hosts       HostLookup
+	fs          RemoteFS
+	opener      Opener
+	isFileInUse func(string) (bool, bool)
+	editDir     string
+	logger      *slog.Logger
 
 	maxFileSize   int64
 	pollInterval  time.Duration
 	debounceDelay time.Duration
 	readRetries   int
 	readRetryWait time.Duration
+	handoffGrace  time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -185,6 +217,7 @@ func NewManager(hosts HostLookup, fs RemoteFS, tempDir string, logger *slog.Logg
 		hosts:         hosts,
 		fs:            fs,
 		opener:        newPlatformOpener(),
+		isFileInUse:   isFileInUse,
 		editDir:       editDir,
 		logger:        logger,
 		maxFileSize:   DefaultMaxFileSize,
@@ -192,6 +225,7 @@ func NewManager(hosts HostLookup, fs RemoteFS, tempDir string, logger *slog.Logg
 		debounceDelay: defaultDebounceDelay,
 		readRetries:   defaultReadRetries,
 		readRetryWait: defaultReadRetryWait,
+		handoffGrace:  defaultHandoffGrace,
 		sessions:      make(map[string]*session),
 		byKey:         make(map[string]string),
 		inFlight:      make(map[string]*openInFlight),
@@ -263,17 +297,37 @@ func (m *Manager) Open(ctx context.Context, hostID, rawRemotePath, editorCmd str
 		if existingID, ok := m.byKey[key]; ok {
 			if existing, ok2 := m.sessions[existingID]; ok2 {
 				localPath := existing.localPath
-				cmdToUse := strings.TrimSpace(editorCmd)
+				trimmedCmd := strings.TrimSpace(editorCmd)
+				cmdToUse := trimmedCmd
 				if cmdToUse == "" {
 					cmdToUse = existing.editorCmd
-				} else {
-					existing.editorCmd = cmdToUse
 				}
-				snap := existing.snapshot()
 				m.mu.Unlock()
-				if err := m.opener.Open(localPath, cmdToUse); err != nil {
+				handle, err := m.opener.Open(localPath, cmdToUse)
+				if err != nil {
 					return SessionInfo{}, true, err
 				}
+				m.mu.Lock()
+				cur, stillExists := m.sessions[existingID]
+				if !stillExists || cur != existing {
+					m.mu.Unlock()
+					continue
+				}
+				if trimmedCmd != "" {
+					cur.editorCmd = trimmedCmd
+				}
+				cur.editorClosed = false
+				cur.closeTracking = closeTrackingMode(handle)
+				cur.openGen++
+				nextGen := cur.openGen
+				select {
+				case <-cur.reopenCh:
+				default:
+				}
+				cur.reopenCh <- reopenEvent{handle: handle, gen: nextGen}
+				snap := cur.snapshot()
+				m.mu.Unlock()
+				m.emit("updated", snap)
 				return snap, true, nil
 			}
 		}
@@ -369,7 +423,8 @@ func (m *Manager) Open(ctx context.Context, hostID, rawRemotePath, editorCmd str
 		return finishFlightErr(fmt.Errorf("stat temp edit file: %w", err))
 	}
 
-	if err := m.opener.Open(localPath, strings.TrimSpace(editorCmd)); err != nil {
+	handle, err := m.opener.Open(localPath, strings.TrimSpace(editorCmd))
+	if err != nil {
 		_ = os.RemoveAll(sessionDir)
 		return finishFlightErr(err)
 	}
@@ -398,8 +453,11 @@ func (m *Manager) Open(ctx context.Context, hostID, rawRemotePath, editorCmd str
 		localSize:             localStat.Size(),
 		remoteSize:            meta.Size,
 		startedAt:             time.Now().UTC(),
+		closeTracking:         closeTrackingMode(handle),
+		openGen:               1,
 		cancel:                cancel,
 		done:                  make(chan struct{}),
+		reopenCh:              make(chan reopenEvent, 1),
 	}
 
 	m.mu.Lock()
@@ -425,7 +483,7 @@ func (m *Manager) Open(ctx context.Context, hostID, rawRemotePath, editorCmd str
 	snap := sess.snapshot()
 	m.mu.Unlock()
 
-	go m.watchLoop(watchCtx, sess)
+	go m.watchLoop(watchCtx, sess, handle)
 	m.emit("opened", snap)
 	return snap, false, nil
 }
@@ -473,9 +531,13 @@ func (m *Manager) SyncNow(ctx context.Context, id string, force bool) (SessionIn
 	m.mu.Unlock()
 
 	sess.opMu.Lock()
-	defer sess.opMu.Unlock()
+	snap, err := m.syncNowLocked(ctx, sess, force)
+	sess.opMu.Unlock()
 
-	return m.syncNowLocked(ctx, sess, force)
+	if err == nil {
+		m.closeIfStillEditorClosed(sess)
+	}
+	return snap, err
 }
 
 func (m *Manager) syncNowLocked(ctx context.Context, sess *session, force bool) (SessionInfo, error) {
@@ -568,12 +630,12 @@ func (m *Manager) ReloadRemote(ctx context.Context, id string) (SessionInfo, err
 	m.mu.Unlock()
 
 	sess.opMu.Lock()
-	defer sess.opMu.Unlock()
 
 	m.mu.Lock()
 	cur, ok := m.sessions[id]
 	if !ok || cur != sess {
 		m.mu.Unlock()
+		sess.opMu.Unlock()
 		return SessionInfo{}, ErrSessionNotFound
 	}
 	hostID := cur.hostID
@@ -584,16 +646,19 @@ func (m *Manager) ReloadRemote(ctx context.Context, id string) (SessionInfo, err
 	var buf bytes.Buffer
 	meta, err := m.fs.DownloadTo(ctx, hostID, remotePath, &buf, m.maxFileSize)
 	if err != nil {
+		sess.opMu.Unlock()
 		if errors.Is(err, ssh.ErrSFTPTooLarge) {
 			err = fmt.Errorf("%w: %v", ErrFileTooLarge, err)
 		}
 		return m.markError(id, err), err
 	}
 	if err := os.WriteFile(localPath, buf.Bytes(), 0o600); err != nil {
+		sess.opMu.Unlock()
 		return m.markError(id, fmt.Errorf("rewrite local temp file: %w", err)), err
 	}
 	localStat, err := os.Stat(localPath)
 	if err != nil {
+		sess.opMu.Unlock()
 		return m.markError(id, err), err
 	}
 
@@ -602,6 +667,7 @@ func (m *Manager) ReloadRemote(ctx context.Context, id string) (SessionInfo, err
 	cur, exists := m.sessions[id]
 	if !exists || cur != sess {
 		m.mu.Unlock()
+		sess.opMu.Unlock()
 		return SessionInfo{}, ErrSessionNotFound
 	}
 	cur.lastSyncedHash = newHash
@@ -615,9 +681,21 @@ func (m *Manager) ReloadRemote(ctx context.Context, id string) (SessionInfo, err
 	cur.lastError = ""
 	snap := cur.snapshot()
 	m.mu.Unlock()
+	sess.opMu.Unlock()
 
 	m.emit("updated", snap)
+	m.closeIfStillEditorClosed(sess)
 	return snap, nil
+}
+
+func (m *Manager) closeIfStillEditorClosed(sess *session) {
+	m.mu.Lock()
+	cur, ok := m.sessions[sess.id]
+	shouldClose := ok && cur == sess && cur.editorClosed && (cur.status == StatusSynced || cur.status == StatusWatching)
+	m.mu.Unlock()
+	if shouldClose {
+		_ = m.Close(sess.id)
+	}
 }
 
 // Close stops watching an external edit session and deletes its temporary directory.
@@ -716,7 +794,7 @@ func (m *Manager) markError(id string, opErr error) SessionInfo {
 	return snap
 }
 
-func (m *Manager) watchLoop(ctx context.Context, sess *session) {
+func (m *Manager) watchLoop(ctx context.Context, sess *session, initialHandle OpenHandle) {
 	defer close(sess.done)
 
 	ticker := time.NewTicker(m.pollInterval)
@@ -729,43 +807,193 @@ func (m *Manager) watchLoop(ctx context.Context, sess *session) {
 		obsSize      int64
 	)
 
+	exitedCh := initialHandle.Exited
+	waitGuaranteed := initialHandle.WaitGuaranteed
+	currentGen := uint64(1)
+	launchedAt := time.Now()
+	lockWatching := false
+	unlockedStreak := 0
+	var lastLockCheck time.Time
+	lockCheckInterval := 1500 * time.Millisecond
+	if m.pollInterval < 100*time.Millisecond {
+		lockCheckInterval = m.pollInterval
+	}
+
+	if exitedCh == nil && m.isFileInUse != nil {
+		if locked, supported := m.isFileInUse(sess.localPath); supported && locked {
+			lockWatching = true
+			lastLockCheck = time.Now()
+			m.setCloseTracking(sess, currentGen, "process")
+		}
+	}
+
+	adoptReopen := func(ev reopenEvent) {
+		exitedCh = ev.handle.Exited
+		waitGuaranteed = ev.handle.WaitGuaranteed
+		currentGen = ev.gen
+		launchedAt = time.Now()
+		lockWatching = false
+		unlockedStreak = 0
+		if exitedCh == nil && m.isFileInUse != nil {
+			if locked, supported := m.isFileInUse(sess.localPath); supported && locked {
+				lockWatching = true
+				lastLockCheck = time.Now()
+				m.setCloseTracking(sess, currentGen, "process")
+			}
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			fi, err := os.Stat(sess.localPath)
-			if err != nil {
+		case nextEv := <-sess.reopenCh:
+			adoptReopen(nextEv)
+		case <-exitedCh:
+			exitedCh = nil
+			select {
+			case nextEv := <-sess.reopenCh:
+				adoptReopen(nextEv)
+				continue
+			default:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if waitGuaranteed {
+				if m.handleEditorClosed(ctx, sess, currentGen) {
+					return
+				}
 				continue
 			}
-
-			m.mu.Lock()
-			knownMtime := sess.lastLocalMtime
-			knownSize := sess.lastLocalSize
-			m.mu.Unlock()
-
-			if !fi.ModTime().Equal(knownMtime) || fi.Size() != knownSize {
-				if !dirty || !fi.ModTime().Equal(obsMtime) || fi.Size() != obsSize {
-					dirty = true
-					obsMtime = fi.ModTime()
-					obsSize = fi.Size()
-					lastObserved = time.Now()
+			if m.isFileInUse != nil {
+				if locked, supported := m.isFileInUse(sess.localPath); supported && locked {
+					lockWatching = true
+					unlockedStreak = 0
+					lastLockCheck = time.Now()
 					continue
 				}
-				if time.Since(lastObserved) < m.debounceDelay {
-					continue
+			}
+			if time.Since(launchedAt) >= m.handoffGrace {
+				if m.handleEditorClosed(ctx, sess, currentGen) {
+					return
 				}
-				dirty = false
-				m.handleLocalChange(ctx, sess, fi)
+				continue
+			}
+			m.setCloseTracking(sess, currentGen, "manual")
+		case <-ticker.C:
+			fi, err := os.Stat(sess.localPath)
+			if err == nil {
+				m.mu.Lock()
+				knownMtime := sess.lastLocalMtime
+				knownSize := sess.lastLocalSize
+				m.mu.Unlock()
+
+				if !fi.ModTime().Equal(knownMtime) || fi.Size() != knownSize {
+					if !dirty || !fi.ModTime().Equal(obsMtime) || fi.Size() != obsSize {
+						dirty = true
+						obsMtime = fi.ModTime()
+						obsSize = fi.Size()
+						lastObserved = time.Now()
+						continue
+					}
+					if time.Since(lastObserved) < m.debounceDelay {
+						continue
+					}
+					dirty = false
+					m.handleLocalChange(ctx, sess, fi)
+				}
+			}
+
+			if lockWatching && m.isFileInUse != nil && time.Since(lastLockCheck) >= lockCheckInterval {
+				lastLockCheck = time.Now()
+				if locked, supported := m.isFileInUse(sess.localPath); supported {
+					if locked {
+						unlockedStreak = 0
+					} else {
+						unlockedStreak++
+						if unlockedStreak >= 2 {
+							lockWatching = false
+							unlockedStreak = 0
+							if m.handleEditorClosed(ctx, sess, currentGen) {
+								return
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 }
 
+func (m *Manager) setCloseTracking(sess *session, expectedGen uint64, mode string) {
+	m.mu.Lock()
+	cur, exists := m.sessions[sess.id]
+	if !exists || cur != sess || cur.openGen != expectedGen || cur.closeTracking == mode {
+		m.mu.Unlock()
+		return
+	}
+	cur.closeTracking = mode
+	snap := cur.snapshot()
+	m.mu.Unlock()
+
+	m.emit("updated", snap)
+}
+
+func (m *Manager) handleEditorClosed(ctx context.Context, sess *session, expectedGen uint64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+
+	sess.opMu.Lock()
+
+	m.mu.Lock()
+	cur, exists := m.sessions[sess.id]
+	if !exists || cur != sess || cur.openGen != expectedGen || ctx.Err() != nil {
+		m.mu.Unlock()
+		sess.opMu.Unlock()
+		return false
+	}
+	m.mu.Unlock()
+
+	if _, err := os.Stat(sess.localPath); err == nil {
+		m.handleLocalChangeLocked(ctx, sess, true)
+	}
+
+	m.mu.Lock()
+	cur, exists = m.sessions[sess.id]
+	if !exists || cur != sess || cur.openGen != expectedGen || ctx.Err() != nil {
+		m.mu.Unlock()
+		sess.opMu.Unlock()
+		return false
+	}
+	switch cur.status {
+	case StatusPending, StatusConflict, StatusError, StatusSyncing:
+		cur.editorClosed = true
+		snap := cur.snapshot()
+		m.mu.Unlock()
+		sess.opMu.Unlock()
+		m.emit("updated", snap)
+		return false
+	}
+	delete(m.sessions, sess.id)
+	delete(m.byKey, sessionKey(sess.hostID, sess.remotePath))
+	snap := cur.snapshot()
+	m.mu.Unlock()
+	sess.opMu.Unlock()
+
+	_ = os.RemoveAll(sess.sessionDir)
+	m.emit("closed", snap)
+	return true
+}
+
 func (m *Manager) handleLocalChange(ctx context.Context, sess *session, _ os.FileInfo) {
 	sess.opMu.Lock()
 	defer sess.opMu.Unlock()
+	m.handleLocalChangeLocked(ctx, sess, false)
+}
 
+func (m *Manager) handleLocalChangeLocked(ctx context.Context, sess *session, forceErrorOnReadFail bool) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -785,6 +1013,10 @@ func (m *Manager) handleLocalChange(ctx context.Context, sess *session, _ os.Fil
 			m.markError(sess.id, err)
 			return
 		}
+		if forceErrorOnReadFail {
+			m.markError(sess.id, fmt.Errorf("read local temp file: %w", err))
+			return
+		}
 		m.logger.Debug("external edit temp read failed", "id", sess.id, "err", err)
 		return
 	}
@@ -800,6 +1032,14 @@ func (m *Manager) handleLocalChange(ctx context.Context, sess *session, _ os.Fil
 	cur.lastLocalSize = latestStat.Size()
 	cur.localSize = int64(len(data))
 	if hash == cur.lastSyncedHash {
+		if cur.status == StatusPending {
+			cur.status = StatusWatching
+			cur.lastError = ""
+			snap := cur.snapshot()
+			m.mu.Unlock()
+			m.emit("updated", snap)
+			return
+		}
 		m.mu.Unlock()
 		return
 	}

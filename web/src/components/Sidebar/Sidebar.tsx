@@ -525,6 +525,21 @@ export function Sidebar({
                         <span className={`shrink-0 text-[11px] font-medium ${badgeColor}`}>
                           {statusLabel}
                         </span>
+                        {s.editor_closed ? (
+                          <span
+                            className="shrink-0 rounded bg-[var(--status-error)]/15 px-1 text-[10px] text-[var(--status-error)]"
+                            title="外部編輯器已關閉，暫存檔保留中，請上傳或放棄變更"
+                          >
+                            編輯器已關閉
+                          </span>
+                        ) : s.close_tracking === "manual" ? (
+                          <span
+                            className="shrink-0 text-[10px] text-[var(--text-muted)]"
+                            title="此編輯器以背景/現有視窗開啟，結束編輯後請手動點右側 × 清理"
+                          >
+                            手動清理
+                          </span>
+                        ) : null}
                       </div>
                       <div className="truncate text-[11px] text-[var(--text-muted)]">
                         {s.host_name}

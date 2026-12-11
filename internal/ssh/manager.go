@@ -169,6 +169,25 @@ type ConnectionManager struct {
 	credEpoch      map[string]uint64
 	closeEpoch     uint64
 	nextListenerID uint64
+	activeClosers  int
+	closersDone    chan struct{}
+}
+
+func (m *ConnectionManager) beginCloserLocked() {
+	if m.activeClosers == 0 {
+		m.closersDone = make(chan struct{})
+	}
+	m.activeClosers++
+}
+
+func (m *ConnectionManager) finishCloser() {
+	m.mu.Lock()
+	m.activeClosers--
+	if m.activeClosers == 0 && m.closersDone != nil {
+		close(m.closersDone)
+		m.closersDone = nil
+	}
+	m.mu.Unlock()
 }
 
 // NewConnectionManager constructs a ConnectionManager.
@@ -913,13 +932,22 @@ func (m *ConnectionManager) InvalidateHost(hostID string) {
 			}
 		}
 	}
+	hasWork := len(toClose) > 0 || len(parents) > 0
+	if hasWork {
+		m.beginCloserLocked()
+	}
 	m.mu.Unlock()
 
-	for _, pc := range toClose {
-		pc.closeResources()
-	}
-	for _, p := range parents {
-		m.releaseConn(p, 0)
+	if hasWork {
+		go func(conns []*pooledConn, rels []*pooledConn) {
+			defer m.finishCloser()
+			for _, pc := range conns {
+				pc.closeResources()
+			}
+			for _, p := range rels {
+				m.releaseConn(p, 0)
+			}
+		}(toClose, parents)
 	}
 }
 
@@ -957,13 +985,22 @@ func (m *ConnectionManager) InvalidateByCredential(credID string) {
 			}
 		}
 	}
+	hasWork := len(toClose) > 0 || len(parents) > 0
+	if hasWork {
+		m.beginCloserLocked()
+	}
 	m.mu.Unlock()
 
-	for _, pc := range toClose {
-		pc.closeResources()
-	}
-	for _, p := range parents {
-		m.releaseConn(p, 0)
+	if hasWork {
+		go func(conns []*pooledConn, rels []*pooledConn) {
+			defer m.finishCloser()
+			for _, pc := range conns {
+				pc.closeResources()
+			}
+			for _, p := range rels {
+				m.releaseConn(p, 0)
+			}
+		}(toClose, parents)
 	}
 }
 
@@ -998,6 +1035,18 @@ func (m *ConnectionManager) CloseAll() {
 
 	for _, pc := range entries {
 		pc.closeResources()
+	}
+
+	m.mu.Lock()
+	done := m.closersDone
+	m.mu.Unlock()
+	if done != nil {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 	}
 }
 

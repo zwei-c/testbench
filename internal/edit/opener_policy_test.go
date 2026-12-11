@@ -164,3 +164,35 @@ func toUpperASCII(s string) string {
 	}
 	return string(b)
 }
+
+func TestResolveEditorLaunchArgs(t *testing.T) {
+	t.Parallel()
+	const file = `C:\temp\conf.yaml`
+	cases := []struct {
+		exe      string
+		wantArgs []string
+		wantWait bool
+	}{
+		{`C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe`, []string{"--wait", file}, false},
+		{`C:\Program Files\Cursor\cursor.exe`, []string{"--wait", file}, false},
+		{`C:\Program Files\Sublime Text\subl.exe`, []string{"-w", file}, true},
+		{`C:\Program Files\Sublime Text\sublime_text.exe`, []string{"-w", file}, false},
+		{`C:\Vim\vim90\gvim.exe`, []string{"-f", file}, true},
+		{`C:\Program Files\Notepad++\notepad++.exe`, []string{file}, false},
+		{`C:\Windows\System32\notepad.exe`, []string{file}, false},
+	}
+	for _, tc := range cases {
+		args, waitGuaranteed := resolveEditorLaunchArgs(tc.exe, file)
+		if waitGuaranteed != tc.wantWait {
+			t.Fatalf("resolveEditorLaunchArgs(%q) waitGuaranteed = %v, want %v", tc.exe, waitGuaranteed, tc.wantWait)
+		}
+		if len(args) != len(tc.wantArgs) {
+			t.Fatalf("resolveEditorLaunchArgs(%q) args = %v, want %v", tc.exe, args, tc.wantArgs)
+		}
+		for i := range args {
+			if args[i] != tc.wantArgs[i] {
+				t.Fatalf("resolveEditorLaunchArgs(%q) args[%d] = %q, want %q", tc.exe, i, args[i], tc.wantArgs[i])
+			}
+		}
+	}
+}

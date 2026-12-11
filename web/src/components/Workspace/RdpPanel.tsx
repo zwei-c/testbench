@@ -350,6 +350,14 @@ export function RdpPanel({
               SSH 跳板 ({info.jump_count})
             </span>
           )}
+          {(host?.rdp_options?.keyboard_hook_mode ?? "remote") === "remote" && (
+            <span
+              title="點擊遠端桌面後，Alt+Tab 與 Win 鍵會直接送往遠端；按 Ctrl+Alt+Home（或 Ctrl+Alt+←/→）可立即跳出焦點回到 Testbench"
+              className="hidden shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[10px] text-[var(--text-muted)] xl:inline"
+            >
+              組合鍵→遠端 · Ctrl+Alt+Home 跳出
+            </span>
+          )}
           <span
             className={`shrink-0 rounded px-1.5 py-0 text-[11px] ${
               state === "active"

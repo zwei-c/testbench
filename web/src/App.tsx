@@ -27,6 +27,7 @@ import { usePopoutStore } from "./stores/popoutStore";
 import { useRdpStore } from "./stores/rdpStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import { useSftpStore } from "./stores/sftpStore";
+import { useTerminalStore } from "./stores/terminalStore";
 import { useUpdaterStore } from "./stores/updaterStore";
 import { terminalRegistry } from "./terminal/terminalRegistry";
 import {
@@ -35,6 +36,7 @@ import {
   matchesKeyCombo,
 } from "./utils/keybindings";
 import { getReconnectTarget } from "./utils/reconnectRegistry";
+import { resolveTargetGroupForNewPanel } from "./utils/dockLayout";
 
 export default function App() {
   const fetchAll = useInventoryStore((s) => s.fetchAll);
@@ -124,6 +126,7 @@ export default function App() {
     if (isDesktop()) {
       const stopRdp = useRdpStore.getState().connectEmbedEvents();
       const stopEdit = useEditStore.getState().connectEvents();
+      const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
       const stopPopout = !isPopoutWindow()
         ? usePopoutStore.getState().connectEvents({
             onDetachMainPanel: (panelId) => {
@@ -147,15 +150,18 @@ export default function App() {
         }
         stopRdp();
         stopEdit();
+        stopSftpDl();
         stopPopout();
         stopUpdater();
       };
     }
+    const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
     return () => {
       disposed = true;
       if (autoCheckTimer !== null) {
         window.clearTimeout(autoCheckTimer);
       }
+      stopSftpDl();
     };
   }, [fetchAll]);
 
@@ -191,6 +197,28 @@ export default function App() {
         Boolean(document.querySelector('[role="menu"]'));
       if (hasBlockingDialog) {
         return;
+      }
+
+      const activePanelId = dockApiRef.current?.activePanel?.id;
+      if (
+        !quickSwitcherOpenRef.current &&
+        activePanelId &&
+        useTerminalStore.getState().panels[activePanelId]?.passthrough
+      ) {
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          e.altKey &&
+          !e.shiftKey &&
+          e.key === "Home"
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          useTerminalStore.getState().updatePanel(activePanelId, { passthrough: false });
+          return;
+        }
+        if (document.activeElement?.closest(".xterm")) {
+          return;
+        }
       }
 
       const kb = useSettingsStore.getState().keybindings;
@@ -328,11 +356,15 @@ export default function App() {
       false
     );
 
+    const targetGroup = resolveTargetGroupForNewPanel(api);
     api.addPanel<TerminalPanelParams>({
       id: panelId,
       component: "terminal",
       tabComponent: "terminalTab",
       title: host.name,
+      ...(targetGroup
+        ? { position: { referenceGroup: targetGroup.id, direction: "within" } }
+        : {}),
       params: {
         panelId,
         hostId: host.id,
@@ -348,11 +380,15 @@ export default function App() {
       if (!api) return;
 
       const panelId = `rdp-${host.id}-${crypto.randomUUID().slice(0, 8)}`;
+      const targetGroup = resolveTargetGroupForNewPanel(api);
       api.addPanel<RdpPanelParams>({
         id: panelId,
         component: "rdp",
         tabComponent: "rdpTab",
         title: host.name,
+        ...(targetGroup
+          ? { position: { referenceGroup: targetGroup.id, direction: "within" } }
+          : {}),
         params: {
           panelId,
           hostId: host.id,
@@ -371,11 +407,15 @@ export default function App() {
       if (!api) return;
 
       const panelId = `vnc-${host.id}-${crypto.randomUUID().slice(0, 8)}`;
+      const targetGroup = resolveTargetGroupForNewPanel(api);
       api.addPanel<VncPanelParams>({
         id: panelId,
         component: "vnc",
         tabComponent: "vncTab",
         title: host.name,
+        ...(targetGroup
+          ? { position: { referenceGroup: targetGroup.id, direction: "within" } }
+          : {}),
         params: {
           panelId,
           hostId: host.id,
@@ -470,11 +510,6 @@ export default function App() {
             ref={dockWorkspaceRef}
             onReady={(api) => {
               dockApiRef.current = api;
-            }}
-            onNewHost={() => {
-              setEditingHost(null);
-              setDuplicateHost(null);
-              setHostModalOpen(true);
             }}
           />
         </main>

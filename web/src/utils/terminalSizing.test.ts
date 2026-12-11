@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MIN_AUTO_TERM_COLS,
+  MIN_AUTO_TERM_ROWS,
   MIN_FIXED_TERM_FONT_SIZE,
+  TERMINAL_FONT_SIZE_STEP,
   TERMINAL_SIZE_PRESETS,
+  computeAutoGridDimensions,
   computeFixedFontSize,
+  computeProportionalDisplayScale,
   isTerminalDeviceResponse,
   isTerminalSizeMode,
   parseFixedSizeMode,
@@ -310,4 +315,228 @@ test("isTerminalDeviceResponse detects terminal replies without matching normal 
   assert.equal(isTerminalDeviceResponse("\x03"), false);
   assert.equal(isTerminalDeviceResponse("\x0c"), false);
   assert.equal(isTerminalDeviceResponse("\x1b[<0;10;5M"), false);
+});
+
+test("computeFixedFontSize supports 0.5px step scaling for compact 3x3 panes", () => {
+  // 500x255 pane: 80 * 0.6 * 10 = 480 + 6 = 486 <= 500, 24 * 1.2 * 10 = 288 > 255 -> height caps font size
+  // At 8.5px: width = ceil(408) + 6 = 414 <= 500, height = ceil(24 * 1.2 * 8.5) = 245 <= 255
+  // At 9.0px: height = ceil(24 * 1.2 * 9) = 260 > 255
+  assert.equal(
+    computeFixedFontSize({
+      availableWidth: 500,
+      availableHeight: 255,
+      targetCols: MIN_AUTO_TERM_COLS,
+      targetRows: MIN_AUTO_TERM_ROWS,
+      cellWidthPerPx: 0.6,
+      cellHeightPerPx: 1.2,
+      scrollbarWidth: 6,
+      maxFontSize: 14,
+      minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+      step: TERMINAL_FONT_SIZE_STEP,
+    }),
+    8.5
+  );
+
+  // 409x217 pane: 80 * 0.6 * 8 = 384 + 6 = 390 <= 409, 24 * 1.2 * 7.5 = 216 <= 217
+  assert.equal(
+    computeFixedFontSize({
+      availableWidth: 409,
+      availableHeight: 217,
+      targetCols: MIN_AUTO_TERM_COLS,
+      targetRows: MIN_AUTO_TERM_ROWS,
+      cellWidthPerPx: 0.6,
+      cellHeightPerPx: 1.2,
+      scrollbarWidth: 6,
+      maxFontSize: 14,
+      minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+      step: TERMINAL_FONT_SIZE_STEP,
+    }),
+    7.5
+  );
+
+  // Tiny 220x110 pane falls back to MIN_FIXED_TERM_FONT_SIZE (6)
+  assert.equal(
+    computeFixedFontSize({
+      availableWidth: 220,
+      availableHeight: 110,
+      targetCols: MIN_AUTO_TERM_COLS,
+      targetRows: MIN_AUTO_TERM_ROWS,
+      cellWidthPerPx: 0.6,
+      cellHeightPerPx: 1.2,
+      scrollbarWidth: 6,
+      maxFontSize: 14,
+      minFontSize: MIN_FIXED_TERM_FONT_SIZE,
+      step: TERMINAL_FONT_SIZE_STEP,
+    }),
+    MIN_FIXED_TERM_FONT_SIZE
+  );
+});
+
+test("computeAutoGridDimensions enforces at least 80x24 while filling larger panes", () => {
+  // Large pane >= 80x24
+  assert.deepEqual(
+    computeAutoGridDimensions({
+      availableWidth: 1000,
+      availableHeight: 600,
+      cellWidth: 8,
+      cellHeight: 16,
+      scrollbarWidth: 6,
+    }),
+    {
+      fittedCols: 124,
+      fittedRows: 37,
+      cols: 124,
+      rows: 37,
+      meetsMinimum: true,
+    }
+  );
+
+  // Width-constrained (59x52): clamps cols to 80 while keeping fitted rows 52
+  assert.deepEqual(
+    computeAutoGridDimensions({
+      availableWidth: 480,
+      availableHeight: 832,
+      cellWidth: 8,
+      cellHeight: 16,
+      scrollbarWidth: 6,
+    }),
+    {
+      fittedCols: 59,
+      fittedRows: 52,
+      cols: 80,
+      rows: 52,
+      meetsMinimum: false,
+    }
+  );
+
+  // Height-constrained (189x15): keeps fitted cols 189 while clamping rows to 24
+  assert.deepEqual(
+    computeAutoGridDimensions({
+      availableWidth: 1520,
+      availableHeight: 240,
+      cellWidth: 8,
+      cellHeight: 16,
+      scrollbarWidth: 6,
+    }),
+    {
+      fittedCols: 189,
+      fittedRows: 15,
+      cols: 189,
+      rows: 24,
+      meetsMinimum: false,
+    }
+  );
+
+  // Both constrained (59x15): clamps to 80x24
+  assert.deepEqual(
+    computeAutoGridDimensions({
+      availableWidth: 480,
+      availableHeight: 240,
+      cellWidth: 8,
+      cellHeight: 16,
+      scrollbarWidth: 6,
+    }),
+    {
+      fittedCols: 59,
+      fittedRows: 15,
+      cols: 80,
+      rows: 24,
+      meetsMinimum: false,
+    }
+  );
+
+  // Invalid inputs fall back cleanly to minimum 80x24
+  assert.deepEqual(
+    computeAutoGridDimensions({
+      availableWidth: 0,
+      availableHeight: Number.NaN,
+      cellWidth: 8,
+      cellHeight: 16,
+    }),
+    {
+      fittedCols: 80,
+      fittedRows: 24,
+      cols: 80,
+      rows: 24,
+      meetsMinimum: true,
+    }
+  );
+});
+
+test("computeProportionalDisplayScale fits oversized canvases inside available pane bounds", () => {
+  // Fits without scaling
+  assert.deepEqual(
+    computeProportionalDisplayScale({
+      availableWidth: 500,
+      availableHeight: 300,
+      canvasCssWidth: 480,
+      canvasCssHeight: 280,
+      scrollbarWidth: 6,
+    }),
+    {
+      scale: 1,
+      stageWidth: 486,
+      stageHeight: 280,
+      scaled: false,
+    }
+  );
+
+  // Within <= 0.5px tolerance does not trigger scaling
+  assert.deepEqual(
+    computeProportionalDisplayScale({
+      availableWidth: 500,
+      availableHeight: 300,
+      canvasCssWidth: 494.4,
+      canvasCssHeight: 300.4,
+      scrollbarWidth: 6,
+    }),
+    {
+      scale: 1,
+      stageWidth: 501,
+      stageHeight: 301,
+      scaled: false,
+    }
+  );
+
+  // Width-constrained proportional scale
+  const widthConstrained = computeProportionalDisplayScale({
+    availableWidth: 250,
+    availableHeight: 300,
+    canvasCssWidth: 494,
+    canvasCssHeight: 240,
+    scrollbarWidth: 6,
+  });
+  assert.equal(widthConstrained.scaled, true);
+  assert.equal(widthConstrained.scale, 0.5);
+  assert.ok(widthConstrained.stageWidth * widthConstrained.scale <= 250);
+  assert.ok(widthConstrained.stageHeight * widthConstrained.scale <= 300);
+
+  // Height-constrained proportional scale
+  const heightConstrained = computeProportionalDisplayScale({
+    availableWidth: 600,
+    availableHeight: 150,
+    canvasCssWidth: 494,
+    canvasCssHeight: 240,
+    scrollbarWidth: 6,
+  });
+  assert.equal(heightConstrained.scaled, true);
+  assert.equal(heightConstrained.scale, 0.625);
+  assert.ok(heightConstrained.stageWidth * heightConstrained.scale <= 600);
+  assert.ok(heightConstrained.stageHeight * heightConstrained.scale <= 150);
+
+  // Invalid inputs return unscaled safely
+  assert.deepEqual(
+    computeProportionalDisplayScale({
+      availableWidth: 400,
+      availableHeight: 300,
+      canvasCssWidth: 0,
+      canvasCssHeight: Number.NaN,
+    }),
+    {
+      scale: 1,
+      stageWidth: 0,
+      stageHeight: 0,
+      scaled: false,
+    }
+  );
 });

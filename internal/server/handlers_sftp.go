@@ -7,7 +7,10 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	pkgSftp "github.com/pkg/sftp"
 
@@ -32,6 +35,16 @@ type sftpRenameRequest struct {
 type sftpChmodRequest struct {
 	Path string `json:"path"`
 	Mode string `json:"mode"`
+}
+
+type sftpPickSavePathRequest struct {
+	DefaultName string `json:"default_name"`
+	IsDir       bool   `json:"is_dir"`
+}
+
+type sftpStartDownloadRequest struct {
+	Path      string `json:"path"`
+	SaveToken string `json:"save_token"`
 }
 
 func (s *Server) handleSFTPList(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +327,185 @@ func (s *Server) handleSFTPDisconnect(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("id")
 	s.sftpMgr.Disconnect(hostID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSFTPPickSavePath(w http.ResponseWriter, r *http.Request) {
+	if !s.sftpDlMgr.HasSource() {
+		writeError(w, http.StatusServiceUnavailable, "sftp download manager unavailable")
+		return
+	}
+	picker := s.getSaveFilePicker()
+	if picker == nil {
+		writeError(w, http.StatusNotImplemented, "desktop save dialog unavailable")
+		return
+	}
+
+	var in sftpPickSavePathRequest
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	defaultName := sanitizeDownloadFilename(in.DefaultName, in.IsDir)
+
+	targetPath, canceled, err := picker(r.Context(), defaultName, in.IsDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if canceled || strings.TrimSpace(targetPath) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
+		return
+	}
+
+	token := s.sftpDlMgr.RegisterSaveTarget(targetPath, in.IsDir)
+	if token == "" {
+		writeError(w, http.StatusServiceUnavailable, errDownloadManagerClosed.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"canceled":   false,
+		"save_token": token,
+		"file_name":  filepath.Base(targetPath),
+	})
+}
+
+func (s *Server) handleSFTPDownloadList(w http.ResponseWriter, r *http.Request) {
+	if s.sftpDlMgr == nil {
+		writeJSON(w, http.StatusOK, []DownloadTaskInfo{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.sftpDlMgr.List())
+}
+
+func (s *Server) handleSFTPStartDownload(w http.ResponseWriter, r *http.Request) {
+	if !s.sftpDlMgr.HasSource() {
+		writeError(w, http.StatusServiceUnavailable, "sftp download manager unavailable")
+		return
+	}
+	hostID := r.PathValue("id")
+	var in sftpStartDownloadRequest
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(in.Path) == "" {
+		writeError(w, http.StatusBadRequest, "remote path is required")
+		return
+	}
+	targetPath, isDir, ok := s.sftpDlMgr.ConsumeSaveTarget(in.SaveToken)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid or expired save token")
+		return
+	}
+
+	task, err := s.sftpDlMgr.StartDownload(hostID, in.Path, targetPath, isDir)
+	if err != nil {
+		if errors.Is(err, errDownloadManagerClosed) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeSFTPError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, task)
+}
+
+func (s *Server) handleSFTPCancelDownload(w http.ResponseWriter, r *http.Request) {
+	if s.sftpDlMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "sftp download manager unavailable")
+		return
+	}
+	taskID := r.PathValue("taskId")
+	task, err := s.sftpDlMgr.Cancel(taskID)
+	if err != nil {
+		if errors.Is(err, errDownloadNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) handleSFTPRetryDownload(w http.ResponseWriter, r *http.Request) {
+	if !s.sftpDlMgr.HasSource() {
+		writeError(w, http.StatusServiceUnavailable, "sftp download manager unavailable")
+		return
+	}
+	taskID := r.PathValue("taskId")
+	task, err := s.sftpDlMgr.Retry(taskID)
+	if err != nil {
+		switch {
+		case errors.Is(err, errDownloadNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, errDownloadInvalidState):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, errDownloadManagerClosed):
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, task)
+}
+
+func (s *Server) handleSFTPClearDownloads(w http.ResponseWriter, _ *http.Request) {
+	if s.sftpDlMgr != nil {
+		s.sftpDlMgr.ClearCompleted()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func sanitizeDownloadFilename(raw string, isDir bool) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	base := path.Base(normalized)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		if isDir {
+			return "archive.zip"
+		}
+		return "download"
+	}
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		switch r {
+		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.TrimRight(b.String(), ". ")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		if isDir {
+			return "archive.zip"
+		}
+		return "download"
+	}
+	if isWindowsReservedDeviceName(cleaned) {
+		cleaned = "_" + cleaned
+	}
+	return cleaned
+}
+
+func isWindowsReservedDeviceName(name string) bool {
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(strings.TrimRight(stem, " ")) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 func writeSFTPError(w http.ResponseWriter, err error) {

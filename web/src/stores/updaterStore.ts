@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, ApiError } from "../api/client";
+import { eventHub } from "../api/eventHub";
 import type { UpdaterEvent, UpdaterStatus } from "../api/types";
 import { getRuntimeConfig } from "../runtime/desktop";
 
@@ -40,26 +41,14 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   },
 
   connectEvents: () => {
-    void get().fetchStatus();
-    const es = new EventSource(api.updater.eventsUrl());
-    es.onopen = () => {
-      void get().fetchStatus();
-    };
-    es.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data) as UpdaterEvent;
-        if (!parsed?.status) return;
-        set({
-          status: parsed.status,
-          checking: parsed.status.state === "checking",
-        });
-      } catch {
-        // Ignore malformed SSE frames.
-      }
-    };
-    return () => {
-      es.close();
-    };
+    return eventHub.subscribe("updater", (env) => {
+      const parsed = env.data as UpdaterEvent | { status?: UpdaterStatus };
+      if (!parsed?.status) return;
+      set({
+        status: parsed.status,
+        checking: parsed.status.state === "checking",
+      });
+    });
   },
 
   checkForUpdates: async (options) => {

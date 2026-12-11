@@ -166,9 +166,28 @@ type SFTPManager struct {
 	hostEpoch   map[string]uint64
 	allEpoch    uint64
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
+	activeClosers int
+	closersDone   chan struct{}
+}
+
+func (m *SFTPManager) beginCloserLocked() {
+	if m.activeClosers == 0 {
+		m.closersDone = make(chan struct{})
+	}
+	m.activeClosers++
+}
+
+func (m *SFTPManager) finishCloser() {
+	m.mu.Lock()
+	m.activeClosers--
+	if m.activeClosers == 0 && m.closersDone != nil {
+		close(m.closersDone)
+		m.closersDone = nil
+	}
+	m.mu.Unlock()
 }
 
 // NewSFTPManager creates an SFTPManager and starts its background idle reaper.
@@ -218,10 +237,18 @@ func (m *SFTPManager) reapIdle() {
 			toClose = append(toClose, entry)
 		}
 	}
+	if len(toClose) > 0 {
+		m.beginCloserLocked()
+	}
 	m.mu.Unlock()
 
-	for _, entry := range toClose {
-		entry.closeResources()
+	if len(toClose) > 0 {
+		go func(entries []*pooledSFTP) {
+			defer m.finishCloser()
+			for _, entry := range entries {
+				entry.closeResources()
+			}
+		}(toClose)
 	}
 }
 
@@ -245,6 +272,18 @@ func (m *SFTPManager) CloseAll() {
 
 	for _, entry := range entries {
 		entry.closeResources()
+	}
+
+	m.mu.Lock()
+	done := m.closersDone
+	m.mu.Unlock()
+	if done != nil {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 	}
 }
 
@@ -273,10 +312,18 @@ func (m *SFTPManager) InvalidateHost(hostID string) {
 			}
 		}
 	}
+	if len(toClose) > 0 {
+		m.beginCloserLocked()
+	}
 	m.mu.Unlock()
 
-	for _, entry := range toClose {
-		entry.closeResources()
+	if len(toClose) > 0 {
+		go func(entries []*pooledSFTP) {
+			defer m.finishCloser()
+			for _, entry := range entries {
+				entry.closeResources()
+			}
+		}(toClose)
 	}
 }
 
@@ -293,10 +340,18 @@ func (m *SFTPManager) InvalidateAll() {
 			toClose = append(toClose, entry)
 		}
 	}
+	if len(toClose) > 0 {
+		m.beginCloserLocked()
+	}
 	m.mu.Unlock()
 
-	for _, entry := range toClose {
-		entry.closeResources()
+	if len(toClose) > 0 {
+		go func(entries []*pooledSFTP) {
+			defer m.finishCloser()
+			for _, entry := range entries {
+				entry.closeResources()
+			}
+		}(toClose)
 	}
 }
 

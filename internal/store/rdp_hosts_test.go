@@ -293,7 +293,7 @@ func TestRDPHostValidationJumpConstraintsAndBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get imported rdpAuto: %v", err)
 	}
-	if gotAuto.Protocol != ProtocolRDP || gotAuto.RDPOptions == nil || gotAuto.RDPOptions.Domain != "LAB" || gotAuto.RDPOptions.AudioMode != RDPAudioRemote {
+	if gotAuto.Protocol != ProtocolRDP || gotAuto.RDPOptions == nil || gotAuto.RDPOptions.Domain != "LAB" || gotAuto.RDPOptions.AudioMode != RDPAudioRemote || gotAuto.RDPOptions.KeyboardHookMode != RDPKeyboardRemote {
 		t.Fatalf("imported rdpAuto mismatch: %+v", gotAuto)
 	}
 	gotManual, err := st2.GetHost(ctx, rdpManual.ID)

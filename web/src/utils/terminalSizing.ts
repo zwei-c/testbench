@@ -9,12 +9,16 @@ export interface TerminalSizePreset {
   rows: number | null;
 }
 
+export const MIN_AUTO_TERM_COLS = 80;
+export const MIN_AUTO_TERM_ROWS = 24;
+export const TERMINAL_FONT_SIZE_STEP = 0.5;
+
 export const TERMINAL_SIZE_PRESETS: readonly TerminalSizePreset[] = [
   {
     mode: "auto",
     label: "自動適應視窗",
     shortLabel: "自動",
-    description: "隨分割窗格自動調整欄列並同步遠端 PTY",
+    description: "隨窗格自動調整並同步遠端 PTY（小窗格自動等比例縮放，維持至少 80×24）",
     cols: null,
     rows: null,
   },
@@ -72,11 +76,12 @@ export interface ComputeFixedFontSizeParams {
   scrollbarWidth?: number;
   maxFontSize: number;
   minFontSize?: number;
+  step?: number;
 }
 
 /**
- * Finds the largest integer font size within [minFontSize, maxFontSize] so that
- * a fixed targetCols x targetRows grid fits inside the available pixel bounds.
+ * Finds the largest font size within [minFontSize, maxFontSize] (stepping by `step`)
+ * so that a fixed targetCols x targetRows grid fits inside the available pixel bounds.
  */
 export function computeFixedFontSize({
   availableWidth,
@@ -88,9 +93,21 @@ export function computeFixedFontSize({
   scrollbarWidth = 0,
   maxFontSize,
   minFontSize = 8,
+  step = 1,
 }: ComputeFixedFontSizeParams): number {
-  const safeMax = Number.isFinite(maxFontSize) && maxFontSize > 0 ? Math.round(maxFontSize) : 14;
-  const safeMin = Number.isFinite(minFontSize) && minFontSize > 0 ? Math.round(minFontSize) : 8;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 1;
+  const safeMax =
+    Number.isFinite(maxFontSize) && maxFontSize > 0
+      ? safeStep >= 1
+        ? Math.round(maxFontSize)
+        : maxFontSize
+      : 14;
+  const safeMin =
+    Number.isFinite(minFontSize) && minFontSize > 0
+      ? safeStep >= 1
+        ? Math.round(minFontSize)
+        : minFontSize
+      : 8;
   const minFs = Math.min(safeMin, safeMax);
 
   if (
@@ -112,7 +129,10 @@ export function computeFixedFontSize({
   }
 
   const effectiveScrollbar = Math.max(0, scrollbarWidth);
-  for (let fs = safeMax; fs >= minFs; fs--) {
+  const maxTicks = Math.floor(safeMax / safeStep);
+  const minTicks = Math.ceil(minFs / safeStep);
+  for (let tick = maxTicks; tick >= minTicks; tick--) {
+    const fs = Math.round(tick * safeStep * 1000) / 1000;
     const neededWidth = Math.ceil(targetCols * cellWidthPerPx * fs) + effectiveScrollbar;
     const neededHeight = Math.ceil(targetRows * cellHeightPerPx * fs);
     if (neededWidth <= availableWidth && neededHeight <= availableHeight) {
@@ -121,6 +141,139 @@ export function computeFixedFontSize({
   }
 
   return minFs;
+}
+
+export interface ComputeAutoGridDimensionsParams {
+  availableWidth: number;
+  availableHeight: number;
+  cellWidth: number;
+  cellHeight: number;
+  scrollbarWidth?: number;
+  minCols?: number;
+  minRows?: number;
+}
+
+export interface AutoGridDimensions {
+  fittedCols: number;
+  fittedRows: number;
+  cols: number;
+  rows: number;
+  meetsMinimum: boolean;
+}
+
+/**
+ * Computes auto-fit terminal grid dimensions while guaranteeing at least minCols x minRows
+ * (80x24 by default) are always allocated for SOL / console compatibility.
+ */
+export function computeAutoGridDimensions({
+  availableWidth,
+  availableHeight,
+  cellWidth,
+  cellHeight,
+  scrollbarWidth = 0,
+  minCols = MIN_AUTO_TERM_COLS,
+  minRows = MIN_AUTO_TERM_ROWS,
+}: ComputeAutoGridDimensionsParams): AutoGridDimensions {
+  const safeMinCols =
+    Number.isFinite(minCols) && minCols > 0 ? Math.floor(minCols) : MIN_AUTO_TERM_COLS;
+  const safeMinRows =
+    Number.isFinite(minRows) && minRows > 0 ? Math.floor(minRows) : MIN_AUTO_TERM_ROWS;
+
+  if (
+    !Number.isFinite(availableWidth) ||
+    !Number.isFinite(availableHeight) ||
+    !Number.isFinite(cellWidth) ||
+    !Number.isFinite(cellHeight) ||
+    !Number.isFinite(scrollbarWidth) ||
+    availableWidth <= 0 ||
+    availableHeight <= 0 ||
+    cellWidth <= 0 ||
+    cellHeight <= 0
+  ) {
+    return {
+      fittedCols: safeMinCols,
+      fittedRows: safeMinRows,
+      cols: safeMinCols,
+      rows: safeMinRows,
+      meetsMinimum: true,
+    };
+  }
+
+  const usableWidth = Math.max(0, availableWidth - Math.max(0, scrollbarWidth));
+  const fittedCols = Math.max(2, Math.floor(usableWidth / cellWidth));
+  const fittedRows = Math.max(1, Math.floor(availableHeight / cellHeight));
+  return {
+    fittedCols,
+    fittedRows,
+    cols: Math.max(safeMinCols, fittedCols),
+    rows: Math.max(safeMinRows, fittedRows),
+    meetsMinimum: fittedCols >= safeMinCols && fittedRows >= safeMinRows,
+  };
+}
+
+export interface ComputeProportionalDisplayScaleParams {
+  availableWidth: number;
+  availableHeight: number;
+  canvasCssWidth: number;
+  canvasCssHeight: number;
+  scrollbarWidth?: number;
+}
+
+export interface ProportionalDisplayScaleResult {
+  scale: number;
+  stageWidth: number;
+  stageHeight: number;
+  scaled: boolean;
+}
+
+/**
+ * Computes a uniform CSS transform scale when even the minimum font size produces a canvas
+ * larger than the available pane bounds, preventing clipping and outer scrollbars.
+ */
+export function computeProportionalDisplayScale({
+  availableWidth,
+  availableHeight,
+  canvasCssWidth,
+  canvasCssHeight,
+  scrollbarWidth = 0,
+}: ComputeProportionalDisplayScaleParams): ProportionalDisplayScaleResult {
+  const effectiveScrollbar = Number.isFinite(scrollbarWidth)
+    ? Math.max(0, scrollbarWidth)
+    : 0;
+  if (
+    !Number.isFinite(canvasCssWidth) ||
+    !Number.isFinite(canvasCssHeight) ||
+    canvasCssWidth <= 0 ||
+    canvasCssHeight <= 0
+  ) {
+    return { scale: 1, stageWidth: 0, stageHeight: 0, scaled: false };
+  }
+
+  const neededWidth = canvasCssWidth + effectiveScrollbar;
+  const neededHeight = canvasCssHeight;
+  if (
+    !Number.isFinite(availableWidth) ||
+    !Number.isFinite(availableHeight) ||
+    availableWidth <= 0 ||
+    availableHeight <= 0 ||
+    (neededWidth <= availableWidth + 0.5 && neededHeight <= availableHeight + 0.5)
+  ) {
+    return {
+      scale: 1,
+      stageWidth: Math.max(0, Math.ceil(neededWidth)),
+      stageHeight: Math.max(0, Math.ceil(neededHeight)),
+      scaled: false,
+    };
+  }
+
+  const rawScale = Math.min(availableWidth / neededWidth, availableHeight / neededHeight);
+  const scale = Math.max(0.1, Math.min(1, Math.floor(rawScale * 1000) / 1000));
+  return {
+    scale,
+    stageWidth: Math.ceil(neededWidth),
+    stageHeight: Math.ceil(neededHeight),
+    scaled: scale < 1,
+  };
 }
 
 export const MIN_FIXED_TERM_FONT_SIZE = 6;

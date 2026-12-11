@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"testbench/internal/edit"
 	"testbench/internal/popout"
@@ -51,6 +52,7 @@ type Server struct {
 	sshMgr      *ssh.ConnectionManager
 	sesMgr      *ssh.SessionManager
 	sftpMgr     *ssh.SFTPManager
+	sftpDlMgr   *SFTPDownloadManager
 	embedRdpMgr *rdp.EmbedManager
 	vncMgr      *vnc.Manager
 	editMgr     *edit.Manager
@@ -59,6 +61,9 @@ type Server struct {
 	logger      *slog.Logger
 	opts        Options
 	mux         *http.ServeMux
+
+	pickerMu       sync.RWMutex
+	saveFilePicker SaveFilePicker
 }
 
 // SecretCipher defines encryption and decryption operations needed by HTTP handlers.
@@ -98,6 +103,7 @@ func NewWithOptions(
 		sshMgr:      sshMgr,
 		sesMgr:      sesMgr,
 		sftpMgr:     sftpMgr,
+		sftpDlMgr:   NewSFTPDownloadManager(sftpMgr, logger),
 		embedRdpMgr: opts.EmbedRDPManager,
 		vncMgr:      opts.VNCManager,
 		editMgr:     opts.EditManager,
@@ -113,6 +119,46 @@ func NewWithOptions(
 
 func (s *Server) SetPopoutManager(mgr *popout.Manager) {
 	s.popoutMgr = mgr
+}
+
+// SetSaveFilePicker registers the native desktop save-path dialog callback.
+func (s *Server) SetSaveFilePicker(fn SaveFilePicker) {
+	s.pickerMu.Lock()
+	s.saveFilePicker = fn
+	s.pickerMu.Unlock()
+}
+
+func (s *Server) getSaveFilePicker() SaveFilePicker {
+	s.pickerMu.RLock()
+	fn := s.saveFilePicker
+	s.pickerMu.RUnlock()
+	return fn
+}
+
+// BeginClose cancels background tasks owned by Server without waiting for transport shutdown.
+func (s *Server) BeginClose() {
+	if s == nil {
+		return
+	}
+	if s.sftpDlMgr != nil {
+		s.sftpDlMgr.CancelAndMarkClosed()
+	}
+}
+
+// WaitClose waits for background Server workers to finish cleanup.
+func (s *Server) WaitClose() {
+	if s == nil {
+		return
+	}
+	if s.sftpDlMgr != nil {
+		s.sftpDlMgr.Wait()
+	}
+}
+
+// Close releases background resources owned by Server (such as active SFTP downloads).
+func (s *Server) Close() {
+	s.BeginClose()
+	s.WaitClose()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -180,7 +226,7 @@ func allowsQueryToken(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	if p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" || p == "/api/popout/events" || p == "/api/updater/events" {
+	if p == "/ws/events" || p == "/api/auth-challenges/stream" || p == "/api/rdp/embed/events" || p == "/api/edit/events" || p == "/api/popout/events" || p == "/api/updater/events" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/ws/sessions/"); ok {
@@ -199,6 +245,7 @@ func allowsQueryToken(r *http.Request) bool {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /ws/events", s.handleEventsWS)
 	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 
@@ -230,6 +277,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/list", s.handleSFTPList)
 	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download", s.handleSFTPDownload)
 	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download-zip", s.handleSFTPDownloadZip)
+	s.mux.HandleFunc("POST /api/sftp/pick-save-path", s.handleSFTPPickSavePath)
+	s.mux.HandleFunc("GET /api/sftp/downloads", s.handleSFTPDownloadList)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/downloads", s.handleSFTPStartDownload)
+	s.mux.HandleFunc("POST /api/sftp/downloads/{taskId}/cancel", s.handleSFTPCancelDownload)
+	s.mux.HandleFunc("POST /api/sftp/downloads/{taskId}/retry", s.handleSFTPRetryDownload)
+	s.mux.HandleFunc("POST /api/sftp/downloads/clear", s.handleSFTPClearDownloads)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/upload", s.handleSFTPUpload)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/mkdir", s.handleSFTPMkdir)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/touch", s.handleSFTPTouch)

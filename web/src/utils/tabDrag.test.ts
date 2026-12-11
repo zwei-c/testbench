@@ -38,6 +38,19 @@ test("serializeTabDragPayload and parseTabDragPayload round-trip valid SSH and x
     xrdpPayload
   );
 
+  const rdpNativePayload: TabDragPayload = {
+    kind: "rdp-native",
+    panelId: "rdp-2",
+    hostId: "h-3",
+    hostName: "win-01",
+    hostAddress: "10.0.0.30",
+    sourceWindow: "main",
+  };
+  assert.deepEqual(
+    parseTabDragPayload(serializeTabDragPayload(rdpNativePayload)),
+    rdpNativePayload
+  );
+
   const popoutPayload: TabDragPayload = {
     ...sshPayload,
     sourceWindow: "popout-win-1",

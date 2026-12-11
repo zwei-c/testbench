@@ -17,6 +17,8 @@ export interface TerminalPanelMeta {
   autoReconnectActive?: boolean;
   autoReconnectAttempt?: number;
   autoReconnectNextAt?: number | null;
+  passthrough?: boolean;
+  autoScaled?: boolean;
 }
 
 interface TerminalStoreState {

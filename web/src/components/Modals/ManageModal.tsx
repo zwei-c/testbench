@@ -31,6 +31,7 @@ import {
 } from "../../runtime/desktop";
 import { getAncestorFolderJumps, MAX_JUMPS } from "../../utils/jumpChain";
 import { ConfirmActionModal } from "./ConfirmActionModal";
+import { FolderTreeSelect } from "./FolderTreeSelect";
 import { JumpChainEditor } from "./JumpChainEditor";
 
 interface ManageModalProps {
@@ -167,10 +168,6 @@ export function ManageModal({
     initialFocusRef: closeBtnRef,
   });
 
-  const folderMap = useMemo(
-    () => new Map(folders.map((f) => [f.id, f])),
-    [folders]
-  );
   const folderNameMap = useMemo(
     () => new Map(folders.map((f) => [f.id, f.name])),
     [folders]
@@ -446,18 +443,6 @@ export function ManageModal({
     } catch {
       // Error state is already handled in executeImportBackup.
     }
-  }
-
-  function isFolderDescendantOrSelf(candidateId: string): boolean {
-    if (!editingFolder) return false;
-    let curr: string | null = candidateId;
-    const visited = new Set<string>();
-    while (curr && !visited.has(curr)) {
-      if (curr === editingFolder.id) return true;
-      visited.add(curr);
-      curr = folderMap.get(curr)?.parent_id ?? null;
-    }
-    return false;
   }
 
   const folderParentInherited = getAncestorFolderJumps(
@@ -953,22 +938,15 @@ export function ManageModal({
                       <label htmlFor={folderParentSelectId} className="mb-1 block text-xs text-[var(--text-secondary)]">
                         上層資料夾
                       </label>
-                      <select
+                      <FolderTreeSelect
                         id={folderParentSelectId}
-                        name="manage-folder-parent"
+                        folders={folders}
                         value={folderParentId}
-                        onChange={(e) => setFolderParentId(e.target.value)}
-                        className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
-                      >
-                        <option value="">（最上層）</option>
-                        {folders
-                          .filter((f) => !isFolderDescendantOrSelf(f.id))
-                          .map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
-                            </option>
-                          ))}
-                      </select>
+                        onChange={setFolderParentId}
+                        emptyLabel="（最上層）"
+                        excludeFolderId={editingFolder?.id ?? null}
+                        triggerClassName="flex w-full items-center justify-between gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-left text-sm text-[var(--text-primary)] focus-visible:border-[var(--accent)] focus-visible:ring-1 focus-visible:ring-[var(--accent)] focus-visible:outline-none"
+                      />
                     </div>
                     <div>
                       <label htmlFor={folderOrderId} className="mb-1 block text-xs text-[var(--text-secondary)]">
