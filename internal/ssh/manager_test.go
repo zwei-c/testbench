@@ -165,6 +165,9 @@ func TestPasswordPlusTOTPCombinedMethodsAndCascadingInvalidate(t *testing.T) {
 				if err != nil {
 					return
 				}
+				if dialCount != nil {
+					dialCount.Add(1)
+				}
 				srvWG.Add(1)
 				go func(nc net.Conn) {
 					defer srvWG.Done()
@@ -172,9 +175,6 @@ func TestPasswordPlusTOTPCombinedMethodsAndCascadingInvalidate(t *testing.T) {
 					sc, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 					if err != nil {
 						return
-					}
-					if dialCount != nil {
-						dialCount.Add(1)
 					}
 					defer sc.Close()
 					go func() {
@@ -626,6 +626,7 @@ func TestConnectionManagerEvictsAbruptlyClosedConnViaWait(t *testing.T) {
 			if err != nil {
 				return
 			}
+			dialCount.Add(1)
 			srvWG.Add(1)
 			go func(nc net.Conn) {
 				defer srvWG.Done()
@@ -634,7 +635,6 @@ func TestConnectionManagerEvictsAbruptlyClosedConnViaWait(t *testing.T) {
 				if err != nil {
 					return
 				}
-				dialCount.Add(1)
 				mu.Lock()
 				conns = append(conns, sc)
 				mu.Unlock()
@@ -754,6 +754,7 @@ func TestAcquireSFTPTargetXRDPAndInvalidateByCredential(t *testing.T) {
 				return
 			}
 			srvWG.Add(1)
+			dialCount.Add(1)
 			go func(nc net.Conn) {
 				defer srvWG.Done()
 				defer nc.Close()
@@ -761,7 +762,6 @@ func TestAcquireSFTPTargetXRDPAndInvalidateByCredential(t *testing.T) {
 				if err != nil {
 					return
 				}
-				dialCount.Add(1)
 				defer sc.Close()
 				go func() {
 					<-ctx.Done()
@@ -1185,4 +1185,3 @@ func TestTestConnectionXRDP(t *testing.T) {
 		t.Fatalf("expected Reachable=false with RDP error source, got %+v", res)
 	}
 }
-
