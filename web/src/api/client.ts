@@ -4,6 +4,9 @@ import type {
   BackupExportRequest,
   BackupImportRequest,
   BackupImportSummary,
+  BatchDownloadItem,
+  CommandSnippet,
+  CommandSnippetInput,
   CreateSessionResponse,
   CreateVNCSessionRequest,
   Credential,
@@ -19,13 +22,17 @@ import type {
   PopoutDropAtCursorResult,
   PopoutInfo,
   DownloadTask,
+  PickSaveDirResult,
   PickSavePathResult,
   PopoutOpenRequest,
+  RemoteTransferRequest,
+  RemoteTransferTask,
   SFTPEntry,
   SFTPListResponse,
   SFTPUploadResponse,
   SSHHost,
   SSHHostInput,
+  TransferPlan,
   UpdaterStatus,
   VNCSessionInfo,
 } from "./types";
@@ -314,6 +321,12 @@ export const api = {
         body: JSON.stringify({ default_name: defaultName, is_dir: isDir }),
         timeoutMs: 0,
       }),
+    pickSaveDir: (title = "選擇下載目標資料夾"): Promise<PickSaveDirResult> =>
+      request<PickSaveDirResult>("/api/sftp/pick-save-dir", {
+        method: "POST",
+        body: JSON.stringify({ title }),
+        timeoutMs: 0,
+      }),
     listDownloads: (): Promise<DownloadTask[]> =>
       request<DownloadTask[]>("/api/sftp/downloads"),
     startDownload: (
@@ -328,6 +341,20 @@ export const api = {
           body: JSON.stringify({ path: remotePath, save_token: saveToken }),
         }
       ),
+    startBatchDownload: async (
+      hostId: string,
+      saveDirToken: string,
+      items: BatchDownloadItem[]
+    ): Promise<DownloadTask[]> => {
+      const data = await request<{ tasks: DownloadTask[] }>(
+        `/api/hosts/${encodeURIComponent(hostId)}/sftp/downloads/batch`,
+        {
+          method: "POST",
+          body: JSON.stringify({ save_dir_token: saveDirToken, items }),
+        }
+      );
+      return data.tasks ?? [];
+    },
     cancelDownload: (taskId: string): Promise<DownloadTask> =>
       request<DownloadTask>(
         `/api/sftp/downloads/${encodeURIComponent(taskId)}/cancel`,
@@ -340,6 +367,30 @@ export const api = {
       ),
     clearDownloads: (): Promise<void> =>
       request<void>("/api/sftp/downloads/clear", { method: "POST" }),
+    planTransfer: (req: Partial<RemoteTransferRequest>): Promise<TransferPlan> =>
+      request<TransferPlan>("/api/sftp/transfers/plan", {
+        method: "POST",
+        body: JSON.stringify(req),
+      }),
+    listTransfers: (): Promise<RemoteTransferTask[]> =>
+      request<RemoteTransferTask[]>("/api/sftp/transfers"),
+    startTransfer: (req: RemoteTransferRequest): Promise<RemoteTransferTask> =>
+      request<RemoteTransferTask>("/api/sftp/transfers", {
+        method: "POST",
+        body: JSON.stringify(req),
+      }),
+    cancelTransfer: (taskId: string): Promise<RemoteTransferTask> =>
+      request<RemoteTransferTask>(
+        `/api/sftp/transfers/${encodeURIComponent(taskId)}/cancel`,
+        { method: "POST" }
+      ),
+    retryTransfer: (taskId: string): Promise<RemoteTransferTask> =>
+      request<RemoteTransferTask>(
+        `/api/sftp/transfers/${encodeURIComponent(taskId)}/retry`,
+        { method: "POST" }
+      ),
+    clearTransfers: (): Promise<void> =>
+      request<void>("/api/sftp/transfers/clear", { method: "POST" }),
     uploadFile: (
       hostId: string,
       dir: string,
@@ -631,6 +682,32 @@ export const api = {
       }),
     apply: (): Promise<UpdaterStatus> =>
       request<UpdaterStatus>("/api/updater/apply", {
+        method: "POST",
+      }),
+  },
+
+  // Custom Command Snippets
+  snippets: {
+    list: async (): Promise<CommandSnippet[]> => {
+      const data = await request<{ snippets: CommandSnippet[] }>("/api/snippets");
+      return data.snippets ?? [];
+    },
+    create: (input: CommandSnippetInput): Promise<CommandSnippet> =>
+      request<CommandSnippet>("/api/snippets", {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+    update: (id: string, input: CommandSnippetInput): Promise<CommandSnippet> =>
+      request<CommandSnippet>(`/api/snippets/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    delete: (id: string): Promise<void> =>
+      request<void>(`/api/snippets/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    markUsed: (id: string): Promise<CommandSnippet> =>
+      request<CommandSnippet>(`/api/snippets/${encodeURIComponent(id)}/use`, {
         method: "POST",
       }),
   },

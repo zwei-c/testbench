@@ -41,29 +41,49 @@ type Options struct {
 	PopoutManager *popout.Manager
 	// UpdaterManager optionally wires GitHub Releases auto-updater endpoints.
 	UpdaterManager *updater.Manager
+	// TransferManager optionally wires host-to-host SFTP transfer endpoints.
+	TransferManager *ssh.RemoteTransferManager
 	// StaticFS optionally serves embedded SPA static files for non-API/WS routes.
 	StaticFS fs.FS
 }
 
+// transferMaintenance is the maintenance surface used by host deletion and
+// backup import handlers. It is satisfied by *ssh.RemoteTransferManager and can
+// be replaced with a fake in tests.
+type transferMaintenance interface {
+	CancelHostAndWait(hostID string) error
+	UnblockHost(hostID string)
+	PauseAndCancelAll() (func(), error)
+	Reset()
+}
+
 // Server exposes the REST API, WebSocket terminal endpoints, and embedded SPA.
 type Server struct {
-	store       *store.Store
-	cipher      SecretCipher
-	sshMgr      *ssh.ConnectionManager
-	sesMgr      *ssh.SessionManager
-	sftpMgr     *ssh.SFTPManager
-	sftpDlMgr   *SFTPDownloadManager
-	embedRdpMgr *rdp.EmbedManager
-	vncMgr      *vnc.Manager
-	editMgr     *edit.Manager
-	popoutMgr   *popout.Manager
-	updaterMgr  *updater.Manager
-	logger      *slog.Logger
-	opts        Options
-	mux         *http.ServeMux
+	store               *store.Store
+	cipher              SecretCipher
+	sshMgr              *ssh.ConnectionManager
+	sesMgr              *ssh.SessionManager
+	sftpMgr             *ssh.SFTPManager
+	sftpDlMgr           *SFTPDownloadManager
+	transferMgr         *ssh.RemoteTransferManager
+	transferMaintenance transferMaintenance
+	embedRdpMgr         *rdp.EmbedManager
+	vncMgr              *vnc.Manager
+	editMgr             *edit.Manager
+	popoutMgr           *popout.Manager
+	updaterMgr          *updater.Manager
+	snippetHub          *snippetBroker
+	logger              *slog.Logger
+	opts                Options
+	mux                 *http.ServeMux
 
-	pickerMu       sync.RWMutex
-	saveFilePicker SaveFilePicker
+	pickerMu        sync.RWMutex
+	saveFilePicker  SaveFilePicker
+	directoryPicker DirectoryPicker
+
+	// batchDownloadMu serializes name reservation with active-download
+	// registration so concurrent batch requests cannot claim the same path.
+	batchDownloadMu sync.Mutex
 }
 
 // SecretCipher defines encryption and decryption operations needed by HTTP handlers.
@@ -97,21 +117,32 @@ func NewWithOptions(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	transferMgr := opts.TransferManager
+	if transferMgr == nil && st != nil && sshMgr != nil && sftpMgr != nil {
+		transferMgr = ssh.NewRemoteTransferManager(st, sshMgr, sftpMgr, logger)
+	}
+	var maintenance transferMaintenance
+	if transferMgr != nil {
+		maintenance = transferMgr
+	}
 	s := &Server{
-		store:       st,
-		cipher:      cipher,
-		sshMgr:      sshMgr,
-		sesMgr:      sesMgr,
-		sftpMgr:     sftpMgr,
-		sftpDlMgr:   NewSFTPDownloadManager(sftpMgr, logger),
-		embedRdpMgr: opts.EmbedRDPManager,
-		vncMgr:      opts.VNCManager,
-		editMgr:     opts.EditManager,
-		popoutMgr:   opts.PopoutManager,
-		updaterMgr:  opts.UpdaterManager,
-		logger:      logger,
-		opts:        opts,
-		mux:         http.NewServeMux(),
+		store:               st,
+		cipher:              cipher,
+		sshMgr:              sshMgr,
+		sesMgr:              sesMgr,
+		sftpMgr:             sftpMgr,
+		sftpDlMgr:           NewSFTPDownloadManager(sftpMgr, logger),
+		transferMgr:         transferMgr,
+		transferMaintenance: maintenance,
+		embedRdpMgr:         opts.EmbedRDPManager,
+		vncMgr:              opts.VNCManager,
+		editMgr:             opts.EditManager,
+		popoutMgr:           opts.PopoutManager,
+		updaterMgr:          opts.UpdaterManager,
+		snippetHub:          newSnippetBroker(),
+		logger:              logger,
+		opts:                opts,
+		mux:                 http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -135,6 +166,20 @@ func (s *Server) getSaveFilePicker() SaveFilePicker {
 	return fn
 }
 
+// SetDirectoryPicker registers the native desktop folder-selection dialog callback.
+func (s *Server) SetDirectoryPicker(fn DirectoryPicker) {
+	s.pickerMu.Lock()
+	s.directoryPicker = fn
+	s.pickerMu.Unlock()
+}
+
+func (s *Server) getDirectoryPicker() DirectoryPicker {
+	s.pickerMu.RLock()
+	fn := s.directoryPicker
+	s.pickerMu.RUnlock()
+	return fn
+}
+
 // BeginClose cancels background tasks owned by Server without waiting for transport shutdown.
 func (s *Server) BeginClose() {
 	if s == nil {
@@ -142,6 +187,9 @@ func (s *Server) BeginClose() {
 	}
 	if s.sftpDlMgr != nil {
 		s.sftpDlMgr.CancelAndMarkClosed()
+	}
+	if s.transferMgr != nil {
+		s.transferMgr.CancelAndMarkClosed()
 	}
 }
 
@@ -152,6 +200,9 @@ func (s *Server) WaitClose() {
 	}
 	if s.sftpDlMgr != nil {
 		s.sftpDlMgr.Wait()
+	}
+	if s.transferMgr != nil {
+		s.transferMgr.Wait()
 	}
 }
 
@@ -249,6 +300,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 
+	s.mux.HandleFunc("GET /api/snippets", s.handleListSnippets)
+	s.mux.HandleFunc("POST /api/snippets", s.handleCreateSnippet)
+	s.mux.HandleFunc("PUT /api/snippets/{id}", s.handleUpdateSnippet)
+	s.mux.HandleFunc("DELETE /api/snippets/{id}", s.handleDeleteSnippet)
+	s.mux.HandleFunc("POST /api/snippets/{id}/use", s.handleUseSnippet)
+
 	s.mux.HandleFunc("GET /api/folders", s.handleListFolders)
 	s.mux.HandleFunc("POST /api/folders", s.handleCreateFolder)
 	s.mux.HandleFunc("PUT /api/folders/{id}", s.handleUpdateFolder)
@@ -278,11 +335,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download", s.handleSFTPDownload)
 	s.mux.HandleFunc("GET /api/hosts/{id}/sftp/download-zip", s.handleSFTPDownloadZip)
 	s.mux.HandleFunc("POST /api/sftp/pick-save-path", s.handleSFTPPickSavePath)
+	s.mux.HandleFunc("POST /api/sftp/pick-save-dir", s.handleSFTPPickSaveDir)
 	s.mux.HandleFunc("GET /api/sftp/downloads", s.handleSFTPDownloadList)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/downloads", s.handleSFTPStartDownload)
+	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/downloads/batch", s.handleSFTPStartBatchDownload)
 	s.mux.HandleFunc("POST /api/sftp/downloads/{taskId}/cancel", s.handleSFTPCancelDownload)
 	s.mux.HandleFunc("POST /api/sftp/downloads/{taskId}/retry", s.handleSFTPRetryDownload)
 	s.mux.HandleFunc("POST /api/sftp/downloads/clear", s.handleSFTPClearDownloads)
+	s.mux.HandleFunc("POST /api/sftp/transfers/plan", s.handleSFTPPlanTransfer)
+	s.mux.HandleFunc("GET /api/sftp/transfers", s.handleSFTPTransferList)
+	s.mux.HandleFunc("POST /api/sftp/transfers", s.handleSFTPStartTransfer)
+	s.mux.HandleFunc("POST /api/sftp/transfers/{taskId}/cancel", s.handleSFTPCancelTransfer)
+	s.mux.HandleFunc("POST /api/sftp/transfers/{taskId}/retry", s.handleSFTPRetryTransfer)
+	s.mux.HandleFunc("POST /api/sftp/transfers/clear", s.handleSFTPClearTransfers)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/upload", s.handleSFTPUpload)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/mkdir", s.handleSFTPMkdir)
 	s.mux.HandleFunc("POST /api/hosts/{id}/sftp/touch", s.handleSFTPTouch)

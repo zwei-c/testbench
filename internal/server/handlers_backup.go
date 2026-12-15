@@ -22,12 +22,12 @@ const (
 	backupFormatName = "testbench-backup"
 	backupVersion    = 1
 
-	argonTime    uint32 = 3
-	argonMemory  uint32 = 64 * 1024
-	argonThreads uint8  = 4
-	argonKeyLen  uint32 = 32
-	backupSaltBytes     = 16
-	minBackupPassLen    = 6
+	argonTime        uint32 = 3
+	argonMemory      uint32 = 64 * 1024
+	argonThreads     uint8  = 4
+	argonKeyLen      uint32 = 32
+	backupSaltBytes         = 16
+	minBackupPassLen        = 6
 )
 
 type backupExportRequest struct {
@@ -64,6 +64,7 @@ type backupPlainPayload struct {
 	Folders     []store.Folder           `json:"folders"`
 	Credentials []backupCredentialRecord `json:"credentials"`
 	Hosts       []store.SSHHost          `json:"hosts"`
+	Snippets    []store.CommandSnippet   `json:"snippets,omitempty"`
 }
 
 type backupCredentialRecord struct {
@@ -97,6 +98,11 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 		Folders:     snap.Folders,
 		Credentials: make([]backupCredentialRecord, 0, len(snap.Credentials)),
 		Hosts:       snap.Hosts,
+	}
+	// Snippet commands/descriptions are executable content and may embed
+	// secrets, so they are only exported in encrypted secret backups.
+	if in.IncludeSecrets {
+		payload.Snippets = snap.Snippets
 	}
 
 	for _, cs := range snap.Credentials {
@@ -261,6 +267,11 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		Credentials:    make([]store.ImportCredentialItem, 0, len(payload.Credentials)),
 		Hosts:          payload.Hosts,
 	}
+	// Structural backups must never carry executable snippets or secret
+	// material, even if a crafted payload includes them.
+	if env.IncludeSecrets {
+		importData.Snippets = payload.Snippets
+	}
 
 	for _, c := range payload.Credentials {
 		item := store.ImportCredentialItem{
@@ -269,39 +280,57 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 			AuthType:    c.AuthType,
 			KeyFilePath: c.KeyFilePath,
 		}
-		if c.Secret != "" && (c.AuthType == store.AuthPassword || c.AuthType == store.AuthPrivateKey) {
-			enc, err := s.cipher.Encrypt([]byte(c.Secret))
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "re-encrypt secret failed")
-				return
+		if env.IncludeSecrets {
+			if c.Secret != "" && (c.AuthType == store.AuthPassword || c.AuthType == store.AuthPrivateKey) {
+				enc, err := s.cipher.Encrypt([]byte(c.Secret))
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "re-encrypt secret failed")
+					return
+				}
+				item.SecretEncrypted = enc
+				item.HasSecretMaterial = true
 			}
-			item.SecretEncrypted = enc
-			item.HasSecretMaterial = true
-		}
-		if c.Passphrase != "" && (c.AuthType == store.AuthPrivateKey || c.AuthType == store.AuthKeyFile) {
-			enc, err := s.cipher.Encrypt([]byte(c.Passphrase))
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "re-encrypt passphrase failed")
-				return
+			if c.Passphrase != "" && (c.AuthType == store.AuthPrivateKey || c.AuthType == store.AuthKeyFile) {
+				enc, err := s.cipher.Encrypt([]byte(c.Passphrase))
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "re-encrypt passphrase failed")
+					return
+				}
+				item.PassphraseEncrypted = enc
+				item.HasSecretMaterial = true
 			}
-			item.PassphraseEncrypted = enc
-			item.HasSecretMaterial = true
-		}
-		if trimmedTOTP := strings.TrimSpace(c.TOTPSecret); trimmedTOTP != "" {
-			normalized, err := crypto.NormalizeTOTPSecret(trimmedTOTP)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("憑證 %q 的 TOTP 金鑰格式無效: %v", c.Name, err))
-				return
+			if trimmedTOTP := strings.TrimSpace(c.TOTPSecret); trimmedTOTP != "" {
+				normalized, err := crypto.NormalizeTOTPSecret(trimmedTOTP)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("憑證 %q 的 TOTP 金鑰格式無效: %v", c.Name, err))
+					return
+				}
+				enc, err := s.cipher.Encrypt([]byte(normalized))
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "re-encrypt TOTP secret failed")
+					return
+				}
+				item.TOTPSecretEncrypted = enc
+				item.HasSecretMaterial = true
 			}
-			enc, err := s.cipher.Encrypt([]byte(normalized))
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "re-encrypt TOTP secret failed")
-				return
-			}
-			item.TOTPSecretEncrypted = enc
-			item.HasSecretMaterial = true
 		}
 		importData.Credentials = append(importData.Credentials, item)
+	}
+
+	// Replace/overwrite imports may delete or rewrite host connection settings.
+	// Atomically pause admission and cancel transfers so no new task can slip
+	// in between the wait and the store import. The resume closure releases
+	// exactly this maintenance scope, including on error paths.
+	if in.Mode == store.BackupModeReplace || in.Conflict == store.BackupConflictOverwrite {
+		if s.transferMaintenance != nil {
+			resume, err := s.transferMaintenance.PauseAndCancelAll()
+			if err != nil {
+				resume()
+				writeError(w, http.StatusServiceUnavailable, "等待遠端傳輸清理逾時，已取消匯入")
+				return
+			}
+			defer resume()
+		}
 	}
 
 	summary, err := s.store.ImportSnapshot(r.Context(), importData, in.Mode, in.Conflict)
@@ -330,6 +359,11 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		if s.sftpDlMgr != nil {
 			s.sftpDlMgr.Reset()
 		}
+		if s.transferMaintenance != nil {
+			// Clear task history only. The deferred resume owns admission and
+			// runs after the remaining subsystem teardown below.
+			s.transferMaintenance.Reset()
+		}
 		if s.sftpMgr != nil {
 			s.sftpMgr.InvalidateAll()
 		}
@@ -341,5 +375,6 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.broadcastSnippets(r.Context())
 	writeJSON(w, http.StatusOK, summary)
 }

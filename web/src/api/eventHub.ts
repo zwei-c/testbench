@@ -6,7 +6,8 @@ export type EventTopic =
   | "edit"
   | "popout"
   | "updater"
-  | "sftp";
+  | "sftp"
+  | "snippets";
 
 export interface EventEnvelope<T = unknown> {
   topic: EventTopic;

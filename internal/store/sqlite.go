@@ -613,8 +613,25 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS command_snippets (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    category     TEXT NOT NULL DEFAULT '',
+    command      TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    tags_json    TEXT NOT NULL DEFAULT '[]',
+    send_enter   INTEGER NOT NULL DEFAULT 1,
+    pinned       INTEGER NOT NULL DEFAULT 0,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    use_count    INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ssh_hosts_folder ON ssh_hosts(folder_id);
 CREATE INDEX IF NOT EXISTS idx_folder_jumps_jump ON folder_jumps(jump_host_id);
 CREATE INDEX IF NOT EXISTS idx_ssh_host_jumps_jump ON ssh_host_jumps(jump_host_id);
 CREATE INDEX IF NOT EXISTS idx_ssh_sessions_host ON ssh_sessions(host_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_command_snippets_cat ON command_snippets(category, pinned DESC, sort_order ASC);
 `

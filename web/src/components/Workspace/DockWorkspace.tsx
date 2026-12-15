@@ -20,6 +20,7 @@ import {
   type IDockviewPanelProps,
 } from "dockview-react";
 import {
+  ArrowLeftRight,
   Monitor,
   Radio,
   ScreenShare,
@@ -61,9 +62,14 @@ import {
   BroadcastTabMenu,
   type BroadcastTabMenuState,
 } from "./BroadcastTabMenu";
+import {
+  DualSftpPanel,
+  type DualSftpPanelParams,
+} from "./DualSftpPanel";
 import { PopoutTriggerMenu } from "./PopoutTriggerMenu";
 import { RdpPanel, type RdpPanelParams } from "./RdpPanel";
 import { TerminalKeysMenu } from "./TerminalKeysMenu";
+import { TerminalSnippetsMenu } from "./TerminalSnippetsMenu";
 import {
   TerminalPanel,
   type TerminalPanelParams,
@@ -444,16 +450,52 @@ function SafeVncPanel(props: IDockviewPanelProps<VncPanelParams>) {
   );
 }
 
+function DualSftpTab({ api }: IDockviewPanelHeaderProps<DualSftpPanelParams>) {
+  return (
+    <div className="group flex h-full max-w-[200px] items-center gap-1.5 pr-1 text-xs">
+      <ArrowLeftRight
+        aria-hidden="true"
+        className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+      />
+      <span className="truncate font-medium text-[var(--text-primary)]">
+        {api.title || "雙欄傳輸"}
+      </span>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          api.close();
+        }}
+        title="關閉分頁"
+        aria-label="關閉雙欄傳輸分頁"
+        className="ml-1 rounded p-0.5 text-[var(--text-muted)] opacity-60 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
+      >
+        <X aria-hidden="true" className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}
+
+function SafeDualSftpPanel(props: IDockviewPanelProps<DualSftpPanelParams>) {
+  return (
+    <ErrorBoundary compact title="雙欄 SFTP 傳輸面板發生錯誤">
+      <DualSftpPanel {...props} />
+    </ErrorBoundary>
+  );
+}
+
 const COMPONENTS = {
   terminal: SafeTerminalPanel,
   rdp: SafeRdpPanel,
   vnc: SafeVncPanel,
+  dualSftp: SafeDualSftpPanel,
 };
 
 const TAB_COMPONENTS = {
   terminalTab: TerminalTab,
   rdpTab: RdpTab,
   vncTab: VncTab,
+  dualSftpTab: DualSftpTab,
 };
 
 function MainGroupHeaderActions({
@@ -477,6 +519,7 @@ function MainGroupHeaderActions({
       rdp.setOcclusionReason(`termSizeMenu:${groupKey}`, false);
       rdp.setOcclusionReason(`popoutMenu:${groupKey}`, false);
       rdp.setOcclusionReason(`termKeysMenu:${groupKey}`, false);
+      rdp.setOcclusionReason(`termSnippetsMenu:${groupKey}`, false);
     };
   }, [groupKey]);
 
@@ -501,6 +544,15 @@ function MainGroupHeaderActions({
     [groupKey]
   );
 
+  const handleSnippetsMenuOpenChange = useCallback(
+    (open: boolean) => {
+      useRdpStore
+        .getState()
+        .setOcclusionReason(`termSnippetsMenu:${groupKey}`, open);
+    },
+    [groupKey]
+  );
+
   const sshPanelIds = useMemo(
     () =>
       panels
@@ -520,6 +572,10 @@ function MainGroupHeaderActions({
     <div className="flex h-full items-center gap-0.5 pr-1.5">
       {activeTerm && (
         <>
+          <TerminalSnippetsMenu
+            panelId={activeTerm.panelId}
+            onOpenChange={handleSnippetsMenuOpenChange}
+          />
           <TerminalKeysMenu
             panelId={activeTerm.panelId}
             onOpenChange={handleKeysMenuOpenChange}

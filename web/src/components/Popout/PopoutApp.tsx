@@ -18,6 +18,7 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useSftpStore } from "../../stores/sftpStore";
+import { useSnippetStore } from "../../stores/snippetStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
@@ -31,6 +32,8 @@ import {
   parseTabDragPayload,
 } from "../../utils/tabDrag";
 import { AuthChallengeModal } from "../Modals/AuthChallengeModal";
+import { SnippetEditorModal } from "../Modals/SnippetEditorModal";
+import { SnippetRunModal } from "../Modals/SnippetRunModal";
 import { EditSyncToast } from "../Sidebar/EditSyncToast";
 import { SftpPane } from "../Sidebar/SftpPane";
 import { BroadcastBanner } from "../Workspace/BroadcastBanner";
@@ -88,6 +91,7 @@ export function PopoutApp() {
   const surfaceId = kind === "ssh" ? `popout-${windowId}` : `popout-${panelId}`;
 
   const fetchAll = useInventoryStore((s) => s.fetchAll);
+  const snippetNotice = useSnippetStore((s) => s.notice);
 
   const [activeSshTab, setActiveSshTab] = useState<PopoutActiveTabInfo | null>(
     () =>
@@ -232,9 +236,15 @@ export function PopoutApp() {
     });
   }, [closing, handleNotice, windowId]);
 
+  useEffect(() => {
+    if (!snippetNotice) return;
+    handleNotice(snippetNotice.kind, snippetNotice.title, snippetNotice.detail);
+  }, [snippetNotice, handleNotice]);
+
   // Load inventory metadata, shared settings, and connect external-edit SSE events.
   useEffect(() => {
     void fetchAll();
+    void useSnippetStore.getState().fetchSnippets();
     void useSettingsStore.getState().loadSettings();
     const onFocus = () => {
       void useSettingsStore.getState().loadSettings();
@@ -242,13 +252,16 @@ export function PopoutApp() {
     window.addEventListener("focus", onFocus);
     if (!isDesktop()) {
       const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
+      const stopSnippets = useSnippetStore.getState().connectEvents();
       return () => {
         window.removeEventListener("focus", onFocus);
         stopSftpDl();
+        stopSnippets();
       };
     }
     const stopEditEvents = useEditStore.getState().connectEvents();
     const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
+    const stopSnippets = useSnippetStore.getState().connectEvents();
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const sessions = Object.values(useEditStore.getState().sessions);
       const hasUnsaved = sessions.some(
@@ -268,6 +281,7 @@ export function PopoutApp() {
       window.removeEventListener("focus", onFocus);
       stopEditEvents();
       stopSftpDl();
+      stopSnippets();
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   }, [fetchAll]);
@@ -885,6 +899,8 @@ export function PopoutApp() {
         isPopout
         rdpPanelId={kind === "xrdp" ? panelId : undefined}
       />
+      <SnippetEditorModal />
+      <SnippetRunModal />
       {isDesktop() && (
         <EditSyncToast
           sidebarCollapsed={sftpCollapsed}

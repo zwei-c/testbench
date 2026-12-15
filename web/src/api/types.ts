@@ -264,6 +264,7 @@ export interface UploadTask {
   id: string;
   hostId: string;
   dir: string;
+  relativeDir?: string;
   fileName: string;
   totalBytes: number;
   loadedBytes: number;
@@ -302,6 +303,116 @@ export interface PickSavePathResult {
   canceled: boolean;
   save_token?: string;
   file_name?: string;
+}
+
+export interface PickSaveDirResult {
+  canceled: boolean;
+  save_dir_token?: string;
+  dir_name?: string;
+}
+
+export interface BatchDownloadItem {
+  path: string;
+  name?: string;
+  is_dir: boolean;
+}
+
+export type TransferMode = "auto" | "direct" | "relay" | "stream";
+export type TransferConflict = "overwrite" | "skip" | "sync";
+export type TransferRouteKind =
+  | "same-host"
+  | "direct"
+  | "jump-pull"
+  | "jump-relay"
+  | "stream";
+export type TransferEngine = "rsync" | "tar" | "sftp-stream";
+export type RemoteTransferStatus =
+  | "queued"
+  | "probing"
+  | "running"
+  | "done"
+  | "canceled"
+  | "error";
+
+export interface TransferItem {
+  path: string;
+  name?: string;
+  is_dir: boolean;
+  size?: number;
+}
+
+export interface RemoteTransferRequest {
+  source_host_id: string;
+  dest_host_id: string;
+  items: TransferItem[];
+  dest_dir: string;
+  mode?: TransferMode;
+  relay_host_id?: string;
+  conflict?: TransferConflict;
+  compress?: boolean;
+}
+
+export interface TransferRouteStep {
+  kind: TransferRouteKind;
+  label: string;
+  description: string;
+  pivot_host_id?: string;
+  pivot_host_name?: string;
+  uses_local_bandwidth: boolean;
+}
+
+export interface TransferPlan {
+  source_host_id: string;
+  source_host_name: string;
+  dest_host_id: string;
+  dest_host_name: string;
+  mode: TransferMode;
+  relay_host_id?: string;
+  relay_host_name?: string;
+  common_jump_id?: string;
+  common_jump_name?: string;
+  source_chain: string[];
+  dest_chain: string[];
+  recommended: TransferRouteStep;
+  candidates: TransferRouteStep[];
+}
+
+export interface RemoteTransferTask {
+  id: string;
+  source_host_id: string;
+  source_host_name: string;
+  dest_host_id: string;
+  dest_host_name: string;
+  relay_host_id?: string;
+  relay_host_name?: string;
+  dest_dir: string;
+  items: TransferItem[];
+  item_count: number;
+  label: string;
+  mode: TransferMode;
+  conflict: TransferConflict;
+  compress: boolean;
+  route_kind: TransferRouteKind;
+  route_label: string;
+  engine?: TransferEngine;
+  status: RemoteTransferStatus;
+  stage?: string;
+  total_bytes: number;
+  transferred_bytes: number;
+  percent: number;
+  speed_bps: number;
+  files_total: number;
+  files_done: number;
+  current_file?: string;
+  fallback_reason?: string;
+  error?: string;
+  created_at: string;
+  completed_at?: string;
+}
+
+export interface RemoteTransferEvent {
+  type: "added" | "progress" | "updated" | "removed";
+  task: RemoteTransferTask;
 }
 
 export type EditSessionStatus =
@@ -391,6 +502,8 @@ export interface BackupImportSummary {
   credentials_skipped: number;
   hosts_imported: number;
   hosts_skipped: number;
+  snippets_imported?: number;
+  snippets_skipped?: number;
   missing_secret_credentials: string[];
 }
 
@@ -486,4 +599,31 @@ export interface UpdaterStatus {
 export interface UpdaterEvent {
   type: string;
   status: UpdaterStatus;
+}
+
+export interface CommandSnippet {
+  id: string;
+  name: string;
+  category: string;
+  command: string;
+  description: string;
+  tags: string[];
+  send_enter: boolean;
+  pinned: boolean;
+  sort_order: number;
+  use_count: number;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommandSnippetInput {
+  name: string;
+  category: string;
+  command: string;
+  description: string;
+  tags: string[];
+  send_enter: boolean;
+  pinned: boolean;
+  sort_order?: number;
 }

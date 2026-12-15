@@ -26,11 +26,12 @@ const (
 	BackupConflictOverwrite BackupConflict = "overwrite"
 )
 
-// StoreSnapshot holds an atomic snapshot of all folders, credentials (with encrypted blobs), and hosts.
+// StoreSnapshot holds an atomic snapshot of all folders, credentials (with encrypted blobs), hosts, and command snippets.
 type StoreSnapshot struct {
 	Folders     []Folder
 	Credentials []CredentialSecret
 	Hosts       []SSHHost
+	Snippets    []CommandSnippet
 }
 
 // ImportCredentialItem represents a credential record prepared for store import.
@@ -51,6 +52,7 @@ type ImportSnapshotData struct {
 	Folders        []Folder
 	Credentials    []ImportCredentialItem
 	Hosts          []SSHHost
+	Snippets       []CommandSnippet
 }
 
 // ImportSummary reports counts and follow-up notices from an import transaction.
@@ -61,6 +63,8 @@ type ImportSummary struct {
 	CredentialsSkipped       int      `json:"credentials_skipped"`
 	HostsImported            int      `json:"hosts_imported"`
 	HostsSkipped             int      `json:"hosts_skipped"`
+	SnippetsImported         int      `json:"snippets_imported"`
+	SnippetsSkipped          int      `json:"snippets_skipped"`
 	MissingSecretCredentials []string `json:"missing_secret_credentials"`
 }
 
@@ -111,6 +115,11 @@ func (s *Store) ExportSnapshot(ctx context.Context) (StoreSnapshot, error) {
 		return StoreSnapshot{}, err
 	}
 
+	snippets, err := listSnippetsQuery(ctx, tx)
+	if err != nil {
+		return StoreSnapshot{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return StoreSnapshot{}, err
 	}
@@ -119,6 +128,7 @@ func (s *Store) ExportSnapshot(ctx context.Context) (StoreSnapshot, error) {
 		Folders:     folders,
 		Credentials: creds,
 		Hosts:       hosts,
+		Snippets:    snippets,
 	}, nil
 }
 
@@ -140,6 +150,24 @@ func (s *Store) ImportSnapshot(
 	}
 	if conflict != BackupConflictSkip && conflict != BackupConflictOverwrite {
 		return ImportSummary{}, fmt.Errorf("%w: invalid conflict strategy %q", ErrInvalid, conflict)
+	}
+
+	// Structural imports must never persist secret material or executable
+	// snippets, even if a crafted payload carries them. Work on a copy so the
+	// caller's slice is not mutated.
+	if !data.IncludeSecrets {
+		data.Snippets = nil
+		if len(data.Credentials) > 0 {
+			creds := make([]ImportCredentialItem, len(data.Credentials))
+			copy(creds, data.Credentials)
+			for i := range creds {
+				creds[i].SecretEncrypted = nil
+				creds[i].PassphraseEncrypted = nil
+				creds[i].TOTPSecretEncrypted = nil
+				creds[i].HasSecretMaterial = false
+			}
+			data.Credentials = creds
+		}
 	}
 
 	orderedFolders, err := sortFoldersTopologically(data.Folders)
@@ -165,6 +193,7 @@ func (s *Store) ImportSnapshot(
 			`DELETE FROM ssh_hosts`,
 			`DELETE FROM folders`,
 			`DELETE FROM credentials`,
+			`DELETE FROM command_snippets`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return ImportSummary{}, fmt.Errorf("clear existing data: %w", err)
@@ -595,6 +624,80 @@ func (s *Store) ImportSnapshot(
 		}
 	}
 
+	// Pass 3: import command snippets (backward-compatible when old backups omit snippets).
+	existingSnippetsByID, existingSnippetsByKey, err := loadExistingSnippetsTx(ctx, tx)
+	if err != nil {
+		return ImportSummary{}, err
+	}
+	for _, sn := range data.Snippets {
+		sendEnter := sn.SendEnter
+		norm, err := normalizeSnippetInput(SnippetInput{
+			Name:        sn.Name,
+			Category:    sn.Category,
+			Command:     sn.Command,
+			Description: sn.Description,
+			Tags:        sn.Tags,
+			SendEnter:   &sendEnter,
+			Pinned:      sn.Pinned,
+			SortOrder:   sn.SortOrder,
+		})
+		if err != nil {
+			return ImportSummary{}, err
+		}
+		tagsJSON, err := encodeSnippetTagsJSON(norm.tags)
+		if err != nil {
+			return ImportSummary{}, err
+		}
+
+		matchedID := ""
+		if mode == BackupModeMerge {
+			if sn.ID != "" {
+				if _, ok := existingSnippetsByID[sn.ID]; ok {
+					matchedID = sn.ID
+				}
+			}
+			if matchedID == "" {
+				if id, ok := existingSnippetsByKey[snippetLookupKey(norm.category, norm.name)]; ok {
+					matchedID = id
+				}
+			}
+		}
+
+		if matchedID != "" {
+			if conflict == BackupConflictSkip {
+				summary.SnippetsSkipped++
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE command_snippets
+				SET name = ?, category = ?, command = ?, description = ?, tags_json = ?,
+				    send_enter = ?, pinned = ?, sort_order = ?, updated_at = ?
+				WHERE id = ?
+			`, norm.name, norm.category, norm.command, norm.description, tagsJSON,
+				boolToInt(norm.sendEnter), boolToInt(norm.pinned), norm.sortOrder, now, matchedID); err != nil {
+				return ImportSummary{}, classifySQLiteErr(err, ErrInvalid)
+			}
+			existingSnippetsByKey[snippetLookupKey(norm.category, norm.name)] = matchedID
+			summary.SnippetsImported++
+			continue
+		}
+
+		newID := chooseImportID(sn.ID, existingSnippetsByID)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO command_snippets (
+				id, name, category, command, description, tags_json,
+				send_enter, pinned, sort_order, use_count, last_used_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, newID, norm.name, norm.category, norm.command, norm.description, tagsJSON,
+			boolToInt(norm.sendEnter), boolToInt(norm.pinned), norm.sortOrder,
+			max(0, sn.UseCount), nullableString(sn.LastUsedAt), now, now); err != nil {
+			return ImportSummary{}, classifySQLiteErr(err, ErrInvalid)
+		}
+		existingSnippetsByID[newID] = struct{}{}
+		existingSnippetsByKey[snippetLookupKey(norm.category, norm.name)] = newID
+		summary.SnippetsImported++
+	}
+
 	if err := tx.Commit(); err != nil {
 		return ImportSummary{}, err
 	}
@@ -663,6 +766,30 @@ func folderLookupKey(parentID *string, name string) string {
 
 func hostLookupKey(protocol HostProtocol, name, address string, port int, username string) string {
 	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", defaultHostProtocol(protocol), name, address, port, username)
+}
+
+func snippetLookupKey(category, name string) string {
+	return strings.ToLower(strings.TrimSpace(category)) + "\x00" + strings.ToLower(strings.TrimSpace(name))
+}
+
+func loadExistingSnippetsTx(ctx context.Context, tx *sql.Tx) (map[string]struct{}, map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, category, name FROM command_snippets`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	byID := make(map[string]struct{})
+	byKey := make(map[string]string)
+	for rows.Next() {
+		var id, category, name string
+		if err := rows.Scan(&id, &category, &name); err != nil {
+			return nil, nil, err
+		}
+		byID[id] = struct{}{}
+		byKey[snippetLookupKey(category, name)] = id
+	}
+	return byID, byKey, rows.Err()
 }
 
 func loadExistingFoldersTx(ctx context.Context, tx *sql.Tx) (map[string]struct{}, map[string]string, error) {

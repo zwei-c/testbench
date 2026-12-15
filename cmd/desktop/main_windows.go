@@ -292,6 +292,43 @@ func main() {
 				if err != nil {
 					return "", false, err
 				}
+				// The native dialog is blocking and does not observe pickerCtx; re-check
+				// after it returns so a cancelled request (WebView reload/abort) cannot
+				// mint an orphan save token.
+				if err := pickerCtx.Err(); err != nil {
+					return "", false, err
+				}
+				if selected == "" {
+					return "", true, nil
+				}
+				return selected, false, nil
+			})
+			c.Server.SetDirectoryPicker(func(pickerCtx context.Context, title string) (string, bool, error) {
+				select {
+				case saveDialogSem <- struct{}{}:
+					defer func() { <-saveDialogSem }()
+				case <-pickerCtx.Done():
+					return "", false, pickerCtx.Err()
+				}
+				if err := pickerCtx.Err(); err != nil {
+					return "", false, err
+				}
+				wCtx, ok := desktopApp.context()
+				if !ok {
+					return "", false, errors.New("desktop runtime not ready")
+				}
+				selected, err := wailsrt.OpenDirectoryDialog(wCtx, wailsrt.OpenDialogOptions{
+					Title: title,
+				})
+				if err != nil {
+					return "", false, err
+				}
+				// The native dialog is blocking and does not observe pickerCtx; re-check
+				// after it returns so a cancelled request (WebView reload/abort) cannot
+				// mint an orphan save-dir token.
+				if err := pickerCtx.Err(); err != nil {
+					return "", false, err
+				}
 				if selected == "" {
 					return "", true, nil
 				}

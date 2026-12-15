@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Code2,
   FileEdit,
   FolderOpen,
   FolderPlus,
@@ -24,6 +25,7 @@ import { useUpdaterStore } from "../../stores/updaterStore";
 import { HostContextMenu } from "./HostContextMenu";
 import { HostTree } from "./HostTree";
 import { SftpPane } from "./SftpPane";
+import { SnippetsPane } from "./SnippetsPane";
 import { ConfirmActionModal } from "../Modals/ConfirmActionModal";
 
 export interface ToastNotice {
@@ -40,6 +42,7 @@ interface SidebarProps {
   onOpenRdpTab: (host: SSHHost, promptCredentials?: boolean) => void;
   onOpenVncTab: (host: SSHHost) => void;
   onOpenSftp: (host: SSHHost) => void;
+  onOpenDualSftp?: (hostId?: string) => void;
   onNewHost: () => void;
   onEditHost: (host: SSHHost) => void;
   onDuplicateHost: (host: SSHHost) => void;
@@ -57,6 +60,7 @@ export function Sidebar({
   onOpenRdpTab,
   onOpenVncTab,
   onOpenSftp,
+  onOpenDualSftp,
   onNewHost,
   onEditHost,
   onDuplicateHost,
@@ -265,6 +269,23 @@ export function Sidebar({
             />
           )}
         </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSidebarMode("snippets");
+            onToggleCollapse();
+          }}
+          title="常用指令"
+          aria-label="切換至常用指令"
+          className={`rounded p-1.5 ${
+            sidebarMode === "snippets"
+              ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+              : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <Code2 aria-hidden="true" className="h-4 w-4" />
+        </button>
       </aside>
     );
   }
@@ -295,28 +316,42 @@ export function Sidebar({
                 : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
-            <Server aria-hidden="true" className="h-3.5 w-3.5" />
-            <span>主機清單</span>
+            <Server aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">主機</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={sidebarMode === "sftp"}
             onClick={() => setSidebarMode("sftp")}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded py-1 font-medium transition-colors ${
+            className={`flex flex-1 items-center justify-center gap-1 rounded py-1 font-medium transition-colors ${
               sidebarMode === "sftp"
                 ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
-            <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
-            <span>SFTP</span>
+            <FolderOpen aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">SFTP</span>
             {activeHostId && (
               <span
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-[var(--status-active)]"
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-active)]"
               />
             )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarMode === "snippets"}
+            onClick={() => setSidebarMode("snippets")}
+            className={`flex flex-1 items-center justify-center gap-1 rounded py-1 font-medium transition-colors ${
+              sidebarMode === "snippets"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+            }`}
+          >
+            <Code2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">指令</span>
           </button>
         </div>
 
@@ -441,9 +476,12 @@ export function Sidebar({
           mode="sidebar"
           width={currentWidth}
           onOpenTerminal={onConnectHost}
+          onOpenDualSftp={onOpenDualSftp}
           onNotice={showToast}
         />
       )}
+
+      {sidebarMode === "snippets" && <SnippetsPane />}
 
       {/* Inline Toast for test/SFTP feedback */}
       {toast && (

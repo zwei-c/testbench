@@ -301,6 +301,23 @@ type SSHSessionRecord struct {
 	EndedAt      *string `json:"ended_at"`
 }
 
+// CommandSnippet represents a reusable user-defined command stored in command_snippets.
+type CommandSnippet struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Category    string   `json:"category"`
+	Command     string   `json:"command"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	SendEnter   bool     `json:"send_enter"`
+	Pinned      bool     `json:"pinned"`
+	SortOrder   int      `json:"sort_order"`
+	UseCount    int      `json:"use_count"`
+	LastUsedAt  *string  `json:"last_used_at"`
+	CreatedAt   string   `json:"created_at"`
+	UpdatedAt   string   `json:"updated_at"`
+}
+
 func classifySQLiteErr(err error, onFK error) error {
 	if err == nil {
 		return nil

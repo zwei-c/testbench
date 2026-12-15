@@ -10,6 +10,8 @@ import { HostModal } from "./components/Modals/HostModal";
 import { ManageModal } from "./components/Modals/ManageModal";
 import { QuickSwitcherModal } from "./components/Modals/QuickSwitcherModal";
 import { SettingsModal, type SettingsTab } from "./components/Modals/SettingsModal";
+import { SnippetEditorModal } from "./components/Modals/SnippetEditorModal";
+import { SnippetRunModal } from "./components/Modals/SnippetRunModal";
 import { EditSyncToast } from "./components/Sidebar/EditSyncToast";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import {
@@ -19,6 +21,7 @@ import {
 import type { TerminalPanelParams } from "./components/Workspace/TerminalPanel";
 import type { RdpPanelParams } from "./components/Workspace/RdpPanel";
 import type { VncPanelParams } from "./components/Workspace/VncPanel";
+import type { DualSftpPanelParams } from "./components/Workspace/DualSftpPanel";
 import { isDesktop, isPopoutWindow } from "./runtime/desktop";
 import { useBroadcastStore } from "./stores/broadcastStore";
 import { useEditStore } from "./stores/editStore";
@@ -27,6 +30,7 @@ import { usePopoutStore } from "./stores/popoutStore";
 import { useRdpStore } from "./stores/rdpStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import { useSftpStore } from "./stores/sftpStore";
+import { useSnippetStore } from "./stores/snippetStore";
 import { useTerminalStore } from "./stores/terminalStore";
 import { useUpdaterStore } from "./stores/updaterStore";
 import { terminalRegistry } from "./terminal/terminalRegistry";
@@ -65,6 +69,8 @@ export default function App() {
   const dismissAutoReturnedNotice = useRdpStore(
     (s) => s.dismissAutoReturnedNotice
   );
+  const snippetNotice = useSnippetStore((s) => s.notice);
+  const clearSnippetNotice = useSnippetStore((s) => s.clearNotice);
   const hasVisibleEmbedRdp = useRdpStore((s) =>
     Object.entries(s.embedPanels).some(
       ([id, p]) =>
@@ -101,6 +107,7 @@ export default function App() {
 
   useEffect(() => {
     void fetchAll();
+    void useSnippetStore.getState().fetchSnippets();
     let autoCheckTimer: number | null = null;
     let disposed = false;
 
@@ -127,6 +134,7 @@ export default function App() {
       const stopRdp = useRdpStore.getState().connectEmbedEvents();
       const stopEdit = useEditStore.getState().connectEvents();
       const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
+      const stopSnippets = useSnippetStore.getState().connectEvents();
       const stopPopout = !isPopoutWindow()
         ? usePopoutStore.getState().connectEvents({
             onDetachMainPanel: (panelId) => {
@@ -151,17 +159,20 @@ export default function App() {
         stopRdp();
         stopEdit();
         stopSftpDl();
+        stopSnippets();
         stopPopout();
         stopUpdater();
       };
     }
     const stopSftpDl = useSftpStore.getState().connectDownloadEvents();
+    const stopSnippets = useSnippetStore.getState().connectEvents();
     return () => {
       disposed = true;
       if (autoCheckTimer !== null) {
         window.clearTimeout(autoCheckTimer);
       }
       stopSftpDl();
+      stopSnippets();
     };
   }, [fetchAll]);
 
@@ -433,6 +444,31 @@ export default function App() {
     useSftpStore.getState().openStandalone(host.id);
   }, []);
 
+  const handleOpenDualSftp = useCallback((initialLeftHostId?: string) => {
+    const api = dockApiRef.current;
+    if (!api) return;
+    const existing = api.panels.find((p) => p.id.startsWith("dual-sftp-"));
+    if (existing && !initialLeftHostId) {
+      existing.api.setActive();
+      return;
+    }
+    const panelId = `dual-sftp-${crypto.randomUUID().slice(0, 8)}`;
+    const targetGroup = resolveTargetGroupForNewPanel(api);
+    api.addPanel<DualSftpPanelParams>({
+      id: panelId,
+      component: "dualSftp",
+      tabComponent: "dualSftpTab",
+      title: "雙欄傳輸",
+      ...(targetGroup
+        ? { position: { referenceGroup: targetGroup.id, direction: "within" } }
+        : {}),
+      params: {
+        panelId,
+        initialLeftHostId,
+      },
+    });
+  }, []);
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <a
@@ -450,6 +486,7 @@ export default function App() {
           }}
           onOpenAbout={() => setAboutOpen(true)}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+          onOpenDualSftp={() => handleOpenDualSftp()}
         />
       )}
 
@@ -461,6 +498,7 @@ export default function App() {
           onOpenRdpTab={handleOpenRdpTab}
           onOpenVncTab={handleOpenVncTab}
           onOpenSftp={handleOpenSftp}
+          onOpenDualSftp={handleOpenDualSftp}
           onNewHost={() => {
             setEditingHost(null);
             setDuplicateHost(null);
@@ -544,6 +582,8 @@ export default function App() {
       )}
 
       <AuthChallengeModal />
+      <SnippetEditorModal />
+      <SnippetRunModal />
 
       {quickSwitcherOpen && (
         <QuickSwitcherModal
@@ -596,6 +636,37 @@ export default function App() {
       )}
 
       {isDesktop() && <EditSyncToast sidebarCollapsed={sidebarCollapsed} />}
+
+      {snippetNotice && (
+        <div
+          role={snippetNotice.kind === "error" ? "alert" : "status"}
+          aria-live="polite"
+          className={`pointer-events-auto fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2 text-xs shadow-xl ring-1 ring-[var(--border-highlight)] backdrop-blur-sm ${
+            snippetNotice.kind === "error"
+              ? "border-[var(--status-error)]/60 bg-[var(--bg-surface)]/95 text-[var(--status-error)]"
+              : snippetNotice.kind === "success"
+                ? "border-[var(--status-active)]/50 bg-[var(--bg-surface)]/95 text-[var(--text-primary)]"
+                : "border-[var(--accent)]/50 bg-[var(--bg-surface)]/95 text-[var(--text-primary)]"
+          }`}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-medium">{snippetNotice.title}</div>
+            {snippetNotice.detail && (
+              <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                {snippetNotice.detail}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={clearSnippetNotice}
+            aria-label="關閉通知"
+            className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {autoReturnedNotice && (
         <div

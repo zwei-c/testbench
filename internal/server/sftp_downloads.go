@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -32,10 +33,14 @@ var (
 	errDownloadNotFound      = errors.New("download task not found")
 	errDownloadInvalidState  = errors.New("download task is still running")
 	errDownloadManagerClosed = errors.New("download manager is closed")
+	errDownloadTargetInUse   = errors.New("target path is already used by an active download")
 )
 
 // SaveFilePicker prompts the desktop user to choose a local destination path.
 type SaveFilePicker func(ctx context.Context, defaultName string, isDir bool) (targetPath string, canceled bool, err error)
+
+// DirectoryPicker prompts the desktop user to choose a local destination folder for batch downloads.
+type DirectoryPicker func(ctx context.Context, title string) (dirPath string, canceled bool, err error)
 
 type DownloadTaskStatus string
 
@@ -143,6 +148,7 @@ func (d *dirArchiveDownloadStream) Close(opErr error) error {
 type saveTokenEntry struct {
 	targetPath string
 	isDir      bool
+	isSaveDir  bool
 	createdAt  time.Time
 }
 
@@ -316,6 +322,43 @@ func (d *SFTPDownloadManager) RegisterSaveTarget(targetPath string, isDir bool) 
 	return token
 }
 
+// RegisterSaveDirTarget mints a short-lived, single-use token binding an OS-dialog-chosen folder.
+func (d *SFTPDownloadManager) RegisterSaveDirTarget(dirPath string) string {
+	token := randomHexID(16)
+	now := time.Now()
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return ""
+	}
+	for k, v := range d.tokens {
+		if now.Sub(v.createdAt) > saveTokenTTL {
+			delete(d.tokens, k)
+		}
+	}
+	for len(d.tokens) >= maxSaveTokens {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range d.tokens {
+			if oldestKey == "" || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(d.tokens, oldestKey)
+	}
+	d.tokens[token] = saveTokenEntry{
+		targetPath: dirPath,
+		isSaveDir:  true,
+		createdAt:  now,
+	}
+	d.mu.Unlock()
+	return token
+}
+
 // ConsumeSaveTarget atomically consumes a previously registered save target token.
 func (d *SFTPDownloadManager) ConsumeSaveTarget(token string) (targetPath string, isDir bool, ok bool) {
 	trimmed := strings.TrimSpace(token)
@@ -326,7 +369,7 @@ func (d *SFTPDownloadManager) ConsumeSaveTarget(token string) (targetPath string
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	entry, exists := d.tokens[trimmed]
-	if !exists {
+	if !exists || entry.isSaveDir {
 		return "", false, false
 	}
 	delete(d.tokens, trimmed)
@@ -334,6 +377,26 @@ func (d *SFTPDownloadManager) ConsumeSaveTarget(token string) (targetPath string
 		return "", false, false
 	}
 	return entry.targetPath, entry.isDir, true
+}
+
+// ConsumeSaveDirTarget atomically consumes a previously registered save-directory token.
+func (d *SFTPDownloadManager) ConsumeSaveDirTarget(token string) (dirPath string, ok bool) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return "", false
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, exists := d.tokens[trimmed]
+	if !exists || !entry.isSaveDir {
+		return "", false
+	}
+	delete(d.tokens, trimmed)
+	if now.Sub(entry.createdAt) > saveTokenTTL {
+		return "", false
+	}
+	return entry.targetPath, true
 }
 
 // List returns snapshots of all tracked download tasks ordered newest first.
@@ -355,6 +418,37 @@ func (d *SFTPDownloadManager) List() []DownloadTaskInfo {
 		out[i] = t.snapshot()
 	}
 	return out
+}
+
+func downloadTargetKey(targetPath string) string {
+	cleaned := filepath.Clean(targetPath)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// hasActiveTargetLocked reports whether another in-flight task already owns targetPath.
+func (d *SFTPDownloadManager) hasActiveTargetLocked(targetPath, excludeTaskID string) bool {
+	key := downloadTargetKey(targetPath)
+	for id, task := range d.tasks {
+		if id == excludeTaskID || task.status != DownloadStatusDownloading {
+			continue
+		}
+		if downloadTargetKey(task.targetPath) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTargetActive reports whether an in-flight download already owns targetPath.
+// Batch name reservation uses this together with on-disk checks so a second
+// batch cannot pick a name that is still being written.
+func (d *SFTPDownloadManager) IsTargetActive(targetPath string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hasActiveTargetLocked(targetPath, "")
 }
 
 // StartDownload enqueues a background SFTP file or directory ZIP download to targetPath.
@@ -385,6 +479,11 @@ func (d *SFTPDownloadManager) StartDownload(hostID, remotePath, targetPath strin
 		d.mu.Unlock()
 		cancel()
 		return DownloadTaskInfo{}, errDownloadManagerClosed
+	}
+	if d.hasActiveTargetLocked(targetPath, "") {
+		d.mu.Unlock()
+		cancel()
+		return DownloadTaskInfo{}, errDownloadTargetInUse
 	}
 	d.tasks[task.id] = task
 	d.pruneFinishedTasksLocked()
@@ -445,6 +544,11 @@ func (d *SFTPDownloadManager) Retry(taskID string) (DownloadTaskInfo, error) {
 		d.mu.Unlock()
 		cancel()
 		return DownloadTaskInfo{}, errDownloadInvalidState
+	}
+	if d.hasActiveTargetLocked(task.targetPath, task.id) {
+		d.mu.Unlock()
+		cancel()
+		return DownloadTaskInfo{}, errDownloadTargetInUse
 	}
 	task.canceled.Store(false)
 	task.transferred.Store(0)
@@ -645,8 +749,22 @@ func (d *SFTPDownloadManager) runTask(ctx context.Context, cancel context.Cancel
 	}
 	streamErr := stream.Stream(ctx, io.MultiWriter(prog, tmpFile))
 	closeStreamErr = streamErr
-	finalErr := finalizeDownloadTempFile(tmpFile, task.targetPath, streamErr)
+	finalErr := d.finalizeTaskDownload(task, tmpFile, streamErr)
 	d.finishTask(task, finalErr)
+}
+
+// finalizeTaskDownload refuses to replace a target owned by another active
+// task in this manager, then atomically moves the temp file into place.
+func (d *SFTPDownloadManager) finalizeTaskDownload(task *downloadTask, tmpFile *os.File, streamErr error) error {
+	d.mu.Lock()
+	conflict := d.hasActiveTargetLocked(task.targetPath, task.id)
+	d.mu.Unlock()
+	if conflict {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpFile.Name())
+		return errDownloadTargetInUse
+	}
+	return finalizeDownloadTempFile(tmpFile, task.targetPath, streamErr)
 }
 
 func (d *SFTPDownloadManager) finishTask(task *downloadTask, opErr error) {

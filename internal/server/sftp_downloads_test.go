@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -393,6 +394,64 @@ func TestSFTPDownloadProgressWriterAbortAndReset(t *testing.T) {
 	next, err := mgr.StartDownload("h2", "/ok.txt", filepath.Join(dir, "ok.txt"), false)
 	if err != nil || next.ID == "" {
 		t.Fatalf("StartDownload after Reset failed: %v", err)
+	}
+}
+
+type ctxBlockingDownloadStream struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *ctxBlockingDownloadStream) Size() int64 { return -1 }
+
+func (s *ctxBlockingDownloadStream) Stream(ctx context.Context, _ io.Writer) error {
+	s.once.Do(func() { close(s.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *ctxBlockingDownloadStream) Close(error) error { return nil }
+
+func TestSFTPDownloadManager_RejectsDuplicateActiveTarget(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewSFTPDownloadManager(nil, nil)
+	started := make(chan struct{})
+	mgr.source = fakeDownloadSource{
+		openFn: func(_ context.Context, _, _ string, _ bool) (downloadStream, error) {
+			return &ctxBlockingDownloadStream{started: started}, nil
+		},
+	}
+	defer mgr.CloseAll()
+
+	target := filepath.Join(dir, "same.bin")
+	task, err := mgr.StartDownload("h1", "/a.bin", target, false)
+	if err != nil {
+		t.Fatalf("first StartDownload: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("first download did not start")
+	}
+
+	if _, err := mgr.StartDownload("h2", "/b.bin", target, false); !errors.Is(err, errDownloadTargetInUse) {
+		t.Fatalf("second StartDownload err = %v, want errDownloadTargetInUse", err)
+	}
+
+	if _, err := mgr.Cancel(task.ID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		list := mgr.List()
+		if len(list) == 1 && list[0].Status == DownloadStatusCanceled {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("first download did not cancel: %+v", list)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

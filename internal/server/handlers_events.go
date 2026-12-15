@@ -15,6 +15,7 @@ import (
 	"testbench/internal/popout"
 	"testbench/internal/rdp"
 	"testbench/internal/ssh"
+	"testbench/internal/store"
 	"testbench/internal/updater"
 )
 
@@ -26,12 +27,13 @@ type eventEnvelope struct {
 
 func parseEventTopics(raw string) map[string]bool {
 	all := map[string]bool{
-		"auth":    true,
-		"rdp":     true,
-		"edit":    true,
-		"popout":  true,
-		"updater": true,
-		"sftp":    true,
+		"auth":     true,
+		"rdp":      true,
+		"edit":     true,
+		"popout":   true,
+		"updater":  true,
+		"sftp":     true,
+		"snippets": true,
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -153,14 +155,44 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 			}
 			return eventEnvelope{Topic: "updater", Type: "snapshot", Data: map[string]any{"status": s.updaterMgr.Status()}}, true
 		case "sftp":
-			if s.sftpDlMgr == nil {
+			if s.sftpDlMgr == nil && s.transferMgr == nil {
 				return eventEnvelope{}, false
 			}
-			list := s.sftpDlMgr.List()
-			if list == nil {
-				list = []DownloadTaskInfo{}
+			var dlList []DownloadTaskInfo
+			if s.sftpDlMgr != nil {
+				dlList = s.sftpDlMgr.List()
 			}
-			return eventEnvelope{Topic: "sftp", Type: "snapshot", Data: map[string]any{"downloads": list}}, true
+			if dlList == nil {
+				dlList = []DownloadTaskInfo{}
+			}
+			var xferList []ssh.TransferTaskInfo
+			if s.transferMgr != nil {
+				xferList = s.transferMgr.List()
+			}
+			if xferList == nil {
+				xferList = []ssh.TransferTaskInfo{}
+			}
+			return eventEnvelope{
+				Topic: "sftp",
+				Type:  "snapshot",
+				Data:  map[string]any{"downloads": dlList, "transfers": xferList},
+			}, true
+		case "snippets":
+			if s.store == nil {
+				return eventEnvelope{}, false
+			}
+			list, err := s.store.ListSnippets(wsCtx)
+			if err != nil {
+				return eventEnvelope{}, false
+			}
+			if list == nil {
+				list = []store.CommandSnippet{}
+			}
+			return eventEnvelope{
+				Topic: "snippets",
+				Type:  "snapshot",
+				Data:  map[string]any{"snippets": list},
+			}, true
 		default:
 			return eventEnvelope{}, false
 		}
@@ -307,10 +339,62 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	if topics["sftp"] && s.sftpDlMgr != nil {
-		ch, unsub := s.sftpDlMgr.Subscribe()
-		cleanups = append(cleanups, unsub)
+	if topics["sftp"] && (s.sftpDlMgr != nil || s.transferMgr != nil) {
 		if snap, ok := buildSnapshot("sftp"); ok {
+			snapshots = append(snapshots, snap)
+		}
+		if s.sftpDlMgr != nil {
+			ch, unsub := s.sftpDlMgr.Subscribe()
+			cleanups = append(cleanups, unsub)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-wsCtx.Done():
+						return
+					case ev, ok := <-ch:
+						if !ok {
+							return
+						}
+						enqueue(eventEnvelope{
+							Topic: "sftp",
+							Type:  "event",
+							Data:  ev,
+						})
+					}
+				}
+			}()
+		}
+		if s.transferMgr != nil {
+			ch, unsub := s.transferMgr.Subscribe()
+			cleanups = append(cleanups, unsub)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-wsCtx.Done():
+						return
+					case ev, ok := <-ch:
+						if !ok {
+							return
+						}
+						enqueue(eventEnvelope{
+							Topic: "sftp",
+							Type:  "transfer",
+							Data:  ev,
+						})
+					}
+				}
+			}()
+		}
+	}
+
+	if topics["snippets"] && s.store != nil && s.snippetHub != nil {
+		ch, unsub := s.snippetHub.Subscribe()
+		cleanups = append(cleanups, unsub)
+		if snap, ok := buildSnapshot("snippets"); ok {
 			snapshots = append(snapshots, snap)
 		}
 		wg.Add(1)
@@ -320,14 +404,17 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 				select {
 				case <-wsCtx.Done():
 					return
-				case ev, ok := <-ch:
+				case list, ok := <-ch:
 					if !ok {
 						return
 					}
+					if list == nil {
+						list = []store.CommandSnippet{}
+					}
 					enqueue(eventEnvelope{
-						Topic: "sftp",
-						Type:  "event",
-						Data:  ev,
+						Topic: "snippets",
+						Type:  "snapshot",
+						Data:  map[string]any{"snippets": list},
 					})
 				}
 			}
@@ -406,6 +493,9 @@ func isProgressEnvelope(ev eventEnvelope) bool {
 	case "sftp":
 		if dlEv, ok := ev.Data.(DownloadEvent); ok {
 			return dlEv.Type == "progress"
+		}
+		if xferEv, ok := ev.Data.(ssh.TransferEvent); ok {
+			return xferEv.Type == "progress"
 		}
 	case "updater":
 		if upEv, ok := ev.Data.(updater.Event); ok {

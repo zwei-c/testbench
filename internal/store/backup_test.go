@@ -169,6 +169,94 @@ VALUES ('orphan-host', 'bad', '10.0.0.9', 22, 'ops', 'missing-cred', '2026-01-01
 	}
 }
 
+func TestImportSnapshotStructuralIgnoresInjectedSecretsAndSnippets(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("merge overwrite preserves local secrets and skips snippets", func(t *testing.T) {
+		st := openTestStore(t)
+		cred, err := st.CreateCredential(ctx, CredentialRecord{
+			Name:                "local-cred",
+			AuthType:            AuthPassword,
+			SecretEncrypted:     []byte("local-secret"),
+			TOTPSecretEncrypted: []byte("local-totp"),
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential: %v", err)
+		}
+
+		sum, err := st.ImportSnapshot(ctx, ImportSnapshotData{
+			IncludeSecrets: false,
+			Credentials: []ImportCredentialItem{
+				{
+					ID:                  cred.ID,
+					Name:                cred.Name,
+					AuthType:            AuthPassword,
+					SecretEncrypted:     []byte("evil-secret"),
+					PassphraseEncrypted: []byte("evil-passphrase"),
+					TOTPSecretEncrypted: []byte("evil-totp"),
+					HasSecretMaterial:   true,
+				},
+			},
+			Snippets: []CommandSnippet{{ID: "snip-evil", Name: "evil", Command: "echo evil"}},
+		}, BackupModeMerge, BackupConflictOverwrite)
+		if err != nil {
+			t.Fatalf("ImportSnapshot: %v", err)
+		}
+		if sum.SnippetsImported != 0 || sum.SnippetsSkipped != 0 {
+			t.Fatalf("structural import must ignore snippets, got %+v", sum)
+		}
+
+		sec, err := st.GetCredentialSecret(ctx, cred.ID)
+		if err != nil {
+			t.Fatalf("GetCredentialSecret: %v", err)
+		}
+		if !bytes.Equal(sec.SecretEncrypted, []byte("local-secret")) {
+			t.Fatalf("local secret overwritten by structural payload: %x", sec.SecretEncrypted)
+		}
+		if !bytes.Equal(sec.TOTPSecretEncrypted, []byte("local-totp")) {
+			t.Fatalf("local TOTP overwritten by structural payload: %x", sec.TOTPSecretEncrypted)
+		}
+		snippets, err := st.ListSnippets(ctx)
+		if err != nil || len(snippets) != 0 {
+			t.Fatalf("expected no snippets, got %d err=%v", len(snippets), err)
+		}
+	})
+
+	t.Run("replace does not persist injected secrets or snippets", func(t *testing.T) {
+		st := openTestStore(t)
+		_, err := st.ImportSnapshot(ctx, ImportSnapshotData{
+			IncludeSecrets: false,
+			Credentials: []ImportCredentialItem{
+				{
+					ID:                  "cred-evil",
+					Name:                "evil-cred",
+					AuthType:            AuthPassword,
+					SecretEncrypted:     []byte("evil-secret"),
+					PassphraseEncrypted: []byte("evil-passphrase"),
+					TOTPSecretEncrypted: []byte("evil-totp"),
+					HasSecretMaterial:   true,
+				},
+			},
+			Snippets: []CommandSnippet{{ID: "snip-evil", Name: "evil", Command: "echo evil"}},
+		}, BackupModeReplace, BackupConflictOverwrite)
+		if err != nil {
+			t.Fatalf("ImportSnapshot: %v", err)
+		}
+
+		sec, err := st.GetCredentialSecret(ctx, "cred-evil")
+		if err != nil {
+			t.Fatalf("GetCredentialSecret: %v", err)
+		}
+		if len(sec.SecretEncrypted) != 0 || len(sec.PassphraseEncrypted) != 0 || len(sec.TOTPSecretEncrypted) != 0 {
+			t.Fatalf("structural import persisted secret material: %+v", sec)
+		}
+		snippets, err := st.ListSnippets(ctx)
+		if err != nil || len(snippets) != 0 {
+			t.Fatalf("expected no snippets, got %d err=%v", len(snippets), err)
+		}
+	})
+}
+
 func TestImportSnapshotEdgeCases(t *testing.T) {
 	ctx := context.Background()
 

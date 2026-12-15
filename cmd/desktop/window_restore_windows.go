@@ -293,7 +293,9 @@ func finalizeMainWindowRefresh(mainHwnd uintptr) {
 		}
 	}
 	_, _, _ = procPostMessageW.Call(mainHwnd, wmMove, 0, 0)
-	_, _, _ = procRedrawWindow.Call(mainHwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwFrame)
+	// Do not include RDW_ALLCHILDREN: invalidating the embedded WebView2 child
+	// forces a full repaint of the page and is visible as flicker on restore.
+	_, _, _ = procRedrawWindow.Call(mainHwnd, 0, 0, rdwInvalidate|rdwFrame)
 }
 
 func (s *restoreGuardLoopState) handleTimer() {

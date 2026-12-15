@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   ChevronDown,
   Copy,
   Download,
@@ -38,6 +39,7 @@ interface TitleBarProps {
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenAbout: () => void;
   onOpenQuickSwitcher: () => void;
+  onOpenDualSftp?: () => void;
 }
 
 export function TestbenchLogo({ className = "h-4 w-4" }: { className?: string }) {
@@ -79,6 +81,7 @@ export function TitleBar({
   onOpenSettings,
   onOpenAbout,
   onOpenQuickSwitcher,
+  onOpenDualSftp,
 }: TitleBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -360,6 +363,17 @@ export function TitleBar({
           </kbd>
         </button>
         <WorkspaceLayoutMenu />
+        {onOpenDualSftp && (
+          <button
+            type="button"
+            onClick={onOpenDualSftp}
+            title="開啟雙欄 SFTP 跨機傳輸分頁"
+            className="wails-no-drag flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--bg-canvas)] hover:text-[var(--text-primary)]"
+          >
+            <ArrowLeftRight aria-hidden="true" className="h-3 w-3 text-[var(--accent)]" />
+            <span>雙欄傳輸</span>
+          </button>
+        )}
         {showBroadcast && (
           <BroadcastControl
             variant="titlebar"

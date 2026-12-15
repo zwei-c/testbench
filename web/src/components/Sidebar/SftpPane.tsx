@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  CheckSquare,
+  Columns2,
   Copy,
   Download,
   Eye,
@@ -14,6 +13,7 @@ import {
   FilePlus,
   Folder as FolderIcon,
   FolderPlus,
+  FolderUp,
   Home,
   Link2,
   MoreHorizontal,
@@ -21,9 +21,10 @@ import {
   Pin,
   PinOff,
   RefreshCw,
-  RotateCcw,
   Search,
+  Send,
   Shield,
+  Square,
   Terminal,
   Trash2,
   Unplug,
@@ -31,7 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api/client";
-import type { SFTPEntry, SSHHost } from "../../api/types";
+import type { SFTPEntry, SSHHost, TransferItem } from "../../api/types";
 import { isDesktop } from "../../runtime/desktop";
 import { useEditStore } from "../../stores/editStore";
 import { useInventoryStore } from "../../stores/inventoryStore";
@@ -41,6 +42,10 @@ import { useTerminalStore } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
+  extractDroppedFiles,
+  extractFolderInputFiles,
+} from "../../utils/sftpDropHelpers";
+import {
   EMPTY_SFTP_ENTRIES,
   clampMenuPosition,
   hostSupportsSftp,
@@ -48,10 +53,21 @@ import {
   parentPosixPath,
   posixSingleQuote,
 } from "../../utils/sftpHelpers";
+import {
+  TESTBENCH_SFTP_DRAG_MIME,
+  computeNextSelection,
+  parseSftpDragPayload,
+  pruneSelection,
+  serializeSftpDragPayload,
+  toggleSelectionItem,
+} from "../../utils/sftpSelectionHelpers";
 import { ChmodModal } from "../Modals/ChmodModal";
+import { ConfirmActionModal } from "../Modals/ConfirmActionModal";
 import { ConfirmDeleteModal } from "../Modals/ConfirmDeleteModal";
 import { NameInputModal } from "../Modals/NameInputModal";
+import { RemoteTransferModal } from "../Modals/RemoteTransferModal";
 import { UploadConflictModal } from "../Modals/UploadConflictModal";
+import { TransferQueueBar } from "../Sftp/TransferQueueBar";
 
 export interface SftpPaneProps {
   hostId?: string;
@@ -61,6 +77,7 @@ export interface SftpPaneProps {
   mode: "sidebar" | "popout";
   width: number;
   onOpenTerminal?: (host: SSHHost) => void;
+  onOpenDualSftp?: (hostId?: string) => void;
   onNotice: (kind: "success" | "error" | "info", title: string, detail?: string) => void;
 }
 
@@ -91,252 +108,6 @@ function formatModTime(iso: string): string {
   return modTimeFormatter.format(d);
 }
 
-function formatSpeed(bps: number): string {
-  if (!Number.isFinite(bps) || bps <= 0) return "";
-  return `${formatBytes(bps)}/s`;
-}
-
-function TransferQueueBar() {
-  const uploads = useSftpStore((s) => s.uploads);
-  const downloads = useSftpStore((s) => s.downloads);
-  const cancelUpload = useSftpStore((s) => s.cancelUpload);
-  const retryUpload = useSftpStore((s) => s.retryUpload);
-  const cancelDownload = useSftpStore((s) => s.cancelDownload);
-  const retryDownload = useSftpStore((s) => s.retryDownload);
-  const clearCompletedTransfers = useSftpStore((s) => s.clearCompletedTransfers);
-  const [collapsed, setCollapsed] = useState(false);
-
-  const totalCount = uploads.length + downloads.length;
-  if (totalCount === 0) return null;
-
-  const activeUpCount = uploads.filter(
-    (u) => u.status === "queued" || u.status === "uploading" || u.status === "conflict"
-  ).length;
-  const activeDownCount = downloads.filter((d) => d.status === "downloading").length;
-  const activeCount = activeUpCount + activeDownCount;
-  const hasCompleted =
-    uploads.some(
-      (u) =>
-        u.status === "done" ||
-        u.status === "skipped" ||
-        u.status === "canceled" ||
-        u.status === "error"
-    ) || downloads.some((d) => d.status !== "downloading");
-
-  const summaryParts: string[] = [];
-  if (activeCount > 0) {
-    summaryParts.push(`${activeCount} 進行中`);
-  } else {
-    summaryParts.push(`${totalCount}`);
-  }
-  if (uploads.length > 0 && downloads.length > 0) {
-    summaryParts.push(`↑${uploads.length} ↓${downloads.length}`);
-  }
-
-  return (
-    <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70">
-      <div className="flex items-center justify-between px-2.5 py-1.5 text-[11px]">
-        <button
-          type="button"
-          onClick={() => setCollapsed((c) => !c)}
-          className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        >
-          {collapsed ? (
-            <ChevronUp className="h-3.5 w-3.5" />
-          ) : (
-            <ChevronDown className="h-3.5 w-3.5" />
-          )}
-          <span>傳輸佇列 ({summaryParts.join(" · ")})</span>
-        </button>
-        {hasCompleted && (
-          <button
-            type="button"
-            onClick={clearCompletedTransfers}
-            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            清除已完成
-          </button>
-        )}
-      </div>
-
-      {!collapsed && (
-        <div className="max-h-40 space-y-1.5 overflow-y-auto px-2.5 pb-2">
-          {downloads.map((task) => {
-            const isActive = task.status === "downloading";
-            const knownTotal = task.total_bytes > 0;
-            const pct = knownTotal
-              ? Math.min(100, Math.round((task.transferred_bytes / task.total_bytes) * 100))
-              : 0;
-            const speedText = formatSpeed(task.speed_bps);
-            return (
-              <div
-                key={task.id}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex min-w-0 items-center gap-1 font-medium text-[var(--text-primary)]" title={task.remote_path}>
-                    <ArrowDown aria-hidden="true" className="h-3 w-3 shrink-0 text-[var(--protocol-rdp)]" />
-                    <span className="truncate">{task.file_name}</span>
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {isActive && (
-                      <span className="font-mono-tech tabular-nums text-[var(--protocol-rdp)]">
-                        {knownTotal ? `${pct}%` : "下載中"}
-                      </span>
-                    )}
-                    {task.status === "done" && (
-                      <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-[var(--status-active)]" />
-                    )}
-                    {task.status === "canceled" && (
-                      <span className="text-[var(--text-muted)]">已取消</span>
-                    )}
-                    {(task.status === "error" || task.status === "canceled") && (
-                      <button
-                        type="button"
-                        onClick={() => retryDownload(task.id)}
-                        title="重試下載"
-                        aria-label={`重試下載 ${task.file_name}`}
-                        className="rounded p-0.5 text-[var(--accent)] hover:underline"
-                      >
-                        <RotateCcw aria-hidden="true" className="h-3 w-3" />
-                      </button>
-                    )}
-                    {isActive && (
-                      <button
-                        type="button"
-                        onClick={() => cancelDownload(task.id)}
-                        title="取消下載"
-                        aria-label={`取消下載 ${task.file_name}`}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X aria-hidden="true" className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {isActive && (
-                  <>
-                    <div className="mt-1 h-1 w-full overflow-hidden rounded bg-[var(--bg-elevated)]">
-                      {knownTotal ? (
-                        <div
-                          className="h-full w-full origin-left bg-[var(--protocol-rdp)] transition-transform duration-75"
-                          style={{
-                            transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
-                          }}
-                        />
-                      ) : (
-                        <div className="h-full w-2/3 animate-pulse rounded bg-[var(--protocol-rdp)]/80" />
-                      )}
-                    </div>
-                    <div className="font-mono-tech mt-0.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-[var(--text-muted)]">
-                      <span>
-                        {knownTotal
-                          ? `${formatBytes(task.transferred_bytes)} / ${formatBytes(task.total_bytes)}`
-                          : formatBytes(task.transferred_bytes)}
-                      </span>
-                      {speedText && <span>{speedText}</span>}
-                    </div>
-                  </>
-                )}
-
-                {task.status === "error" && task.error && (
-                  <div className="mt-0.5 truncate text-[11px] text-[var(--status-error)]" title={task.error}>
-                    {task.error}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-
-          {uploads.map((task) => {
-            const isActive = task.status === "queued" || task.status === "uploading";
-            return (
-              <div
-                key={task.id}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex min-w-0 items-center gap-1 font-medium text-[var(--text-primary)]" title={task.fileName}>
-                    <ArrowUp aria-hidden="true" className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                    <span className="truncate">{task.fileName}</span>
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {task.status === "uploading" && (
-                      <span className="font-mono-tech tabular-nums text-[var(--accent)]">
-                        {task.percent}%
-                      </span>
-                    )}
-                    {task.status === "queued" && (
-                      <span className="text-[var(--text-muted)]">排隊中</span>
-                    )}
-                    {task.status === "conflict" && (
-                      <span className="text-[var(--status-warn)]">等待確認</span>
-                    )}
-                    {task.status === "done" && (
-                      <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-[var(--status-active)]" />
-                    )}
-                    {task.status === "skipped" && (
-                      <span className="text-[var(--text-muted)]">已略過</span>
-                    )}
-                    {task.status === "canceled" && (
-                      <span className="text-[var(--text-muted)]">已取消</span>
-                    )}
-                    {task.status === "error" && (
-                      <button
-                        type="button"
-                        onClick={() => retryUpload(task.id)}
-                        title="重試上傳"
-                        aria-label={`重試上傳 ${task.fileName}`}
-                        className="rounded p-0.5 text-[var(--status-error)] hover:underline"
-                      >
-                        <RotateCcw aria-hidden="true" className="h-3 w-3" />
-                      </button>
-                    )}
-                    {isActive && (
-                      <button
-                        type="button"
-                        onClick={() => cancelUpload(task.id)}
-                        title="取消上傳"
-                        aria-label={`取消上傳 ${task.fileName}`}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X aria-hidden="true" className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {task.status === "uploading" && (
-                  <>
-                    <div className="mt-1 h-1 w-full overflow-hidden rounded bg-[var(--bg-elevated)]">
-                      <div
-                        className="h-full w-full origin-left bg-[var(--accent)] transition-transform duration-75"
-                        style={{
-                          transform: `scaleX(${Math.max(0, Math.min(1, task.percent / 100))})`,
-                        }}
-                      />
-                    </div>
-                    <div className="font-mono-tech mt-0.5 text-[11px] tabular-nums text-[var(--text-muted)]">
-                      {formatBytes(task.loadedBytes)} / {formatBytes(task.totalBytes)}
-                    </div>
-                  </>
-                )}
-
-                {task.status === "error" && task.error && (
-                  <div className="mt-0.5 truncate text-[11px] text-[var(--status-error)]" title={task.error}>
-                    {task.error}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function SftpPane({
   hostId,
   terminalPanelId,
@@ -345,6 +116,7 @@ export function SftpPane({
   mode,
   width,
   onOpenTerminal,
+  onOpenDualSftp,
   onNotice,
 }: SftpPaneProps) {
   const hosts = useInventoryStore((s) => s.hosts);
@@ -385,6 +157,7 @@ export function SftpPane({
   const setShowHidden = useSftpStore((s) => s.setShowHidden);
   const setSort = useSftpStore((s) => s.setSort);
   const enqueueUploads = useSftpStore((s) => s.enqueueUploads);
+  const enqueueUploadEntries = useSftpStore((s) => s.enqueueUploadEntries);
   const resolveConflict = useSftpStore((s) => s.resolveConflict);
   const disconnectHost = useSftpStore((s) => s.disconnectHost);
 
@@ -392,6 +165,9 @@ export function SftpPane({
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [dragOverlayMode, setDragOverlayMode] = useState<"upload" | "remote">("upload");
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [anchorPath, setAnchorPath] = useState<string | null>(null);
 
   const [ctxMenu, setCtxMenu] = useState<
     | {
@@ -424,9 +200,20 @@ export function SftpPane({
     hostId: string;
     entry: SFTPEntry;
   } | null>(null);
+  const [batchDeleteEntries, setBatchDeleteEntries] = useState<{
+    hostId: string;
+    entries: SFTPEntry[];
+  } | null>(null);
+  const [transferModal, setTransferModal] = useState<{
+    sourceHostId: string;
+    items: TransferItem[];
+    initialDestHostId?: string;
+    initialDestDir?: string;
+  } | null>(null);
 
   const paneRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const draggingOutRef = useRef(false);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
@@ -536,11 +323,33 @@ export function SftpPane({
   useEffect(() => {
     setFilterQuery("");
     setEditingPath(false);
+    setSelectedPaths(new Set());
+    setAnchorPath(null);
   }, [effectiveHostId, currentPath]);
+
+  const orderedVisiblePaths = useMemo(
+    () => visibleEntries.map((e) => e.path),
+    [visibleEntries]
+  );
+
+  useEffect(() => {
+    setSelectedPaths((prev) => pruneSelection(prev, orderedVisiblePaths));
+  }, [orderedVisiblePaths]);
+
+  const selectedEntries = useMemo(
+    () => visibleEntries.filter((e) => selectedPaths.has(e.path)),
+    [visibleEntries, selectedPaths]
+  );
 
   useEffect(() => {
     const anyOverlay = Boolean(
-      ctxMenu || nameModal || chmodEntry || deleteEntry || isMyConflict
+      ctxMenu ||
+        nameModal ||
+        chmodEntry ||
+        deleteEntry ||
+        batchDeleteEntries ||
+        transferModal ||
+        isMyConflict
     );
     if (mode === "sidebar") {
       useRdpStore.getState().setOcclusionReason("sftpOverlay", anyOverlay);
@@ -558,7 +367,17 @@ export function SftpPane({
           .setPanelOcclusionReason(rdpPanelId, "sftpOverlay", false);
       };
     }
-  }, [mode, rdpPanelId, ctxMenu, nameModal, chmodEntry, deleteEntry, isMyConflict]);
+  }, [
+    mode,
+    rdpPanelId,
+    ctxMenu,
+    nameModal,
+    chmodEntry,
+    deleteEntry,
+    batchDeleteEntries,
+    transferModal,
+    isMyConflict,
+  ]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -615,24 +434,45 @@ export function SftpPane({
     };
   }, [ctxMenu]);
 
-  // Ctrl+L when focus is inside SFTP pane switches to editable path input.
+  // Ctrl+L edits path; Ctrl+A selects all visible entries; Escape clears selection.
   useEffect(() => {
     const ownerDoc = paneRef.current?.ownerDocument ?? document;
     const ownerWin = ownerDoc.defaultView ?? window;
     function onKeyDown(e: KeyboardEvent) {
+      if (!paneRef.current || !paneRef.current.contains(ownerDoc.activeElement)) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
-        if (paneRef.current && paneRef.current.contains(ownerDoc.activeElement)) {
-          e.preventDefault();
-          if (effectiveHostId) {
-            setPathDraft(currentPath || "/");
-            setEditingPath(true);
-          }
+        e.preventDefault();
+        if (effectiveHostId) {
+          setPathDraft(currentPath || "/");
+          setEditingPath(true);
         }
+        return;
+      }
+      if (!inInput && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (orderedVisiblePaths.length > 0) {
+          e.preventDefault();
+          setSelectedPaths(new Set(orderedVisiblePaths));
+          setAnchorPath(orderedVisiblePaths[0]);
+        }
+        return;
+      }
+      if (!inInput && e.key === "Escape" && selectedPaths.size > 0) {
+        e.preventDefault();
+        setSelectedPaths(new Set());
+        setAnchorPath(null);
       }
     }
     ownerWin.addEventListener("keydown", onKeyDown);
     return () => ownerWin.removeEventListener("keydown", onKeyDown);
-  }, [effectiveHostId, currentPath]);
+  }, [effectiveHostId, currentPath, orderedVisiblePaths, selectedPaths.size]);
 
   const isWide = width >= 440;
 
@@ -737,6 +577,75 @@ export function SftpPane({
     }
   }
 
+  function toTransferItems(list: SFTPEntry[]): TransferItem[] {
+    return list.map((e) => ({
+      path: e.path,
+      name: e.name,
+      is_dir: e.is_dir || e.link_is_dir,
+      size: e.size,
+    }));
+  }
+
+  function handleOpenTransferModal(targetHostId: string, list: SFTPEntry[]) {
+    if (!targetHostId || list.length === 0) return;
+    setTransferModal({
+      sourceHostId: targetHostId,
+      items: toTransferItems(list),
+    });
+  }
+
+  async function handleBatchDownload(targetHostId: string, list: SFTPEntry[]) {
+    if (!targetHostId || list.length === 0) return;
+    if (list.length === 1) {
+      const only = list[0];
+      if (only.is_dir || only.link_is_dir) {
+        await handleDownloadZip(targetHostId, only.path, only.name);
+      } else {
+        await handleDownloadFile(targetHostId, only.path, only.name);
+      }
+      return;
+    }
+    try {
+      const res = await useSftpStore.getState().startBatchDownload(
+        targetHostId,
+        list.map((e) => ({
+          path: e.path,
+          name: e.name,
+          is_dir: e.is_dir || e.link_is_dir,
+        })),
+        paneRef.current?.ownerDocument ?? document
+      );
+      if (!res.canceled && res.count > 0) {
+        onNotice(
+          "info",
+          `已加入 ${res.count} 個批次下載項目`,
+          res.dirName ? `目標資料夾：${res.dirName}` : undefined
+        );
+      }
+    } catch (err) {
+      onNotice("error", "批次下載失敗", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function handleRowClick(e: React.MouseEvent, entry: SFTPEntry) {
+    const res = computeNextSelection(
+      orderedVisiblePaths,
+      selectedPaths,
+      anchorPath,
+      entry.path,
+      { ctrlOrMeta: e.ctrlKey || e.metaKey, shift: e.shiftKey }
+    );
+    setSelectedPaths(res.selected);
+    setAnchorPath(res.anchor);
+  }
+
+  function isSftpItemDrag(e: React.DragEvent): boolean {
+    return (
+      !draggingOutRef.current &&
+      Array.from(e.dataTransfer.types).includes(TESTBENCH_SFTP_DRAG_MIME)
+    );
+  }
+
   function isFileDrag(e: React.DragEvent): boolean {
     return (
       !draggingOutRef.current &&
@@ -759,8 +668,21 @@ export function SftpPane({
         ? relUrl
         : `${ownerWin.location.origin}${relUrl}`;
 
+    const dragEntries =
+      selectedPaths.has(entry.path) && selectedEntries.length > 0
+        ? selectedEntries
+        : [entry];
+
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData("DownloadURL", `${mime}:${safeName}:${absUrl}`);
+    e.dataTransfer.setData(
+      TESTBENCH_SFTP_DRAG_MIME,
+      serializeSftpDragPayload({
+        sourceHostId: effectiveHostId,
+        sourcePaneId: surfaceId,
+        items: toTransferItems(dragEntries),
+      })
+    );
   }
 
   function handleEntryDragEnd() {
@@ -768,22 +690,27 @@ export function SftpPane({
   }
 
   function handleDragEnter(e: React.DragEvent) {
-    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath) return;
+    const remoteDrag = isSftpItemDrag(e);
+    const localDrag = !remoteDrag && isFileDrag(e);
+    if (!remoteDrag && !localDrag) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current += 1;
+    setDragOverlayMode(remoteDrag ? "remote" : "upload");
     setDragOver(true);
   }
 
   function handleDragOver(e: React.DragEvent) {
-    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath) return;
+    if (!isSftpItemDrag(e) && !isFileDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
   }
 
   function handleDragLeave(e: React.DragEvent) {
-    if (!isFileDrag(e)) return;
+    if (!isSftpItemDrag(e) && !isFileDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
@@ -793,15 +720,35 @@ export function SftpPane({
   }
 
   function handleDrop(e: React.DragEvent) {
-    if (!effectiveHostId || !currentPath || !isFileDrag(e)) return;
+    if (!effectiveHostId || !currentPath) return;
+    const remoteDrag = isSftpItemDrag(e);
+    const localDrag = !remoteDrag && isFileDrag(e);
+    if (!remoteDrag && !localDrag) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
     setDragOver(false);
-    const files = Array.from(e.dataTransfer.files);
-    if (files.length > 0) {
-      enqueueUploads(effectiveHostId, currentPath, files, surfaceId);
+
+    if (remoteDrag) {
+      const payload = parseSftpDragPayload(
+        e.dataTransfer.getData(TESTBENCH_SFTP_DRAG_MIME)
+      );
+      if (payload && payload.sourcePaneId !== surfaceId) {
+        setTransferModal({
+          sourceHostId: payload.sourceHostId,
+          items: payload.items,
+          initialDestHostId: effectiveHostId,
+          initialDestDir: currentPath,
+        });
+      }
+      return;
     }
+
+    void extractDroppedFiles(e.dataTransfer).then((items) => {
+      if (items.length > 0) {
+        enqueueUploadEntries(effectiveHostId, currentPath, items, surfaceId);
+      }
+    });
   }
 
   return (
@@ -877,6 +824,18 @@ export function SftpPane({
                 className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <Terminal aria-hidden="true" className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {onOpenDualSftp && (
+              <button
+                type="button"
+                onClick={() => onOpenDualSftp(effectiveHostId ?? undefined)}
+                title="開啟雙欄 SFTP 跨機傳輸分頁"
+                aria-label="開啟雙欄 SFTP 跨機傳輸分頁"
+                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+              >
+                <Columns2 aria-hidden="true" className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
@@ -1048,11 +1007,22 @@ export function SftpPane({
             type="button"
             disabled={!effectiveHostId || !currentPath}
             onClick={() => fileInputRef.current?.click()}
-            title="上傳檔案至此目錄"
+            title="上傳檔案至此目錄（支援多選並發）"
             aria-label="上傳檔案至此目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
           >
             <Upload aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!effectiveHostId || !currentPath}
+            onClick={() => folderInputRef.current?.click()}
+            title="上傳整個資料夾至此目錄"
+            aria-label="上傳整個資料夾至此目錄"
+            className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            <FolderUp aria-hidden="true" className="h-3.5 w-3.5" />
           </button>
 
           <button
@@ -1117,7 +1087,97 @@ export function SftpPane({
             e.target.value = "";
           }}
         />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          webkitdirectory=""
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0 && effectiveHostId && currentPath) {
+              const items = extractFolderInputFiles(e.target.files);
+              if (items.length > 0) {
+                enqueueUploadEntries(effectiveHostId, currentPath, items, surfaceId);
+              }
+            }
+            e.target.value = "";
+          }}
+        />
       </div>
+
+      {/* Multi-Select Batch Action Bar */}
+      {effectiveHostId && selectedEntries.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--accent)]/30 bg-[var(--accent)]/10 px-2.5 py-1.5 text-[11px]">
+          <div className="flex items-center gap-1.5 font-medium text-[var(--accent)]">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedEntries.length === visibleEntries.length) {
+                  setSelectedPaths(new Set());
+                  setAnchorPath(null);
+                } else {
+                  setSelectedPaths(new Set(orderedVisiblePaths));
+                  setAnchorPath(orderedVisiblePaths[0] ?? null);
+                }
+              }}
+              title={
+                selectedEntries.length === visibleEntries.length
+                  ? "取消全選"
+                  : "全選目前目錄"
+              }
+              className="rounded p-0.5 hover:bg-[var(--accent)]/15"
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+            </button>
+            <span>已選 {selectedEntries.length} 項</span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => handleOpenTransferModal(effectiveHostId, selectedEntries)}
+              title="傳送已選項目到其他主機（支援內網直傳與跳板機）"
+              className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/50 bg-[var(--accent)]/20 px-2 py-0.5 font-medium text-[var(--text-primary)] hover:bg-[var(--accent)]/30"
+            >
+              <Send className="h-3 w-3 text-[var(--accent)]" />
+              傳送到主機
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBatchDownload(effectiveHostId, selectedEntries)}
+              title="批次下載已選項目"
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Download className="h-3 w-3" />
+              下載
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setBatchDeleteEntries({
+                  hostId: effectiveHostId,
+                  entries: selectedEntries,
+                })
+              }
+              title="刪除已選項目"
+              className="rounded border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 p-1 text-[var(--status-error)] hover:bg-[var(--status-error)]/20"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedPaths(new Set());
+                setAnchorPath(null);
+              }}
+              title="取消選取 (Esc)"
+              aria-label="取消選取"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Directory Listing */}
       <div
@@ -1233,6 +1293,7 @@ export function SftpPane({
               visibleEntries.map((entry) => {
                 const isDirLike = entry.is_dir || entry.link_is_dir;
                 const isEditing = activeEditPaths.has(entry.path);
+                const isSelected = selectedPaths.has(entry.path);
                 const icon = entry.is_symlink ? (
                   <Link2
                     aria-hidden="true"
@@ -1251,6 +1312,11 @@ export function SftpPane({
                   if (e.key === "Enter") {
                     e.preventDefault();
                     handleEntryDoubleClick(entry);
+                  } else if (e.key === " ") {
+                    e.preventDefault();
+                    const toggled = toggleSelectionItem(selectedPaths, entry.path);
+                    setSelectedPaths(toggled.selected);
+                    setAnchorPath(toggled.anchor);
                   } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
                     e.preventDefault();
                     if (!effectiveHostId) return;
@@ -1265,12 +1331,40 @@ export function SftpPane({
                   }
                 };
 
+                const selectCheckbox = (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const toggled = toggleSelectionItem(selectedPaths, entry.path);
+                      setSelectedPaths(toggled.selected);
+                      setAnchorPath(toggled.anchor);
+                    }}
+                    aria-label={isSelected ? `取消選取 ${entry.name}` : `選取 ${entry.name}`}
+                    className={`shrink-0 rounded p-0.5 transition-opacity ${
+                      isSelected
+                        ? "text-[var(--accent)] opacity-100"
+                        : selectedPaths.size > 0
+                          ? "text-[var(--text-muted)] opacity-75 hover:opacity-100"
+                          : "text-[var(--text-muted)] opacity-0 group-hover:opacity-75 hover:opacity-100"
+                    }`}
+                  >
+                    {isSelected ? (
+                      <CheckSquare aria-hidden="true" className="h-3.5 w-3.5" />
+                    ) : (
+                      <Square aria-hidden="true" className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                );
+
                 if (isWide) {
                   return (
                     <div
                       key={entry.path}
                       tabIndex={0}
                       draggable
+                      onClick={(e) => handleRowClick(e, entry)}
                       onDragStart={(e) => handleEntryDragStart(e, entry)}
                       onDragEnd={handleEntryDragEnd}
                       onDoubleClick={() => handleEntryDoubleClick(entry)}
@@ -1279,6 +1373,10 @@ export function SftpPane({
                         e.preventDefault();
                         e.stopPropagation();
                         if (!effectiveHostId) return;
+                        if (!selectedPaths.has(entry.path)) {
+                          setSelectedPaths(new Set([entry.path]));
+                          setAnchorPath(entry.path);
+                        }
                         setCtxMenu({
                           kind: "entry",
                           hostId: effectiveHostId,
@@ -1292,9 +1390,14 @@ export function SftpPane({
                           ? `${entry.path} -> ${entry.link_target}`
                           : entry.path
                       }
-                      className="sftp-row-cv group grid cursor-pointer grid-cols-[minmax(0,1fr)_68px_74px_108px_68px] items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--bg-hover)] select-none"
+                      className={`sftp-row-cv group grid cursor-pointer grid-cols-[minmax(0,1fr)_68px_74px_108px_68px] items-center gap-2 rounded px-2 py-1 text-xs select-none ${
+                        isSelected
+                          ? "bg-[var(--accent)]/15 ring-1 ring-inset ring-[var(--accent)]/40"
+                          : "hover:bg-[var(--bg-hover)]"
+                      }`}
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
+                        {selectCheckbox}
                         {icon}
                         <span className="truncate text-[var(--text-primary)]">
                           {entry.name}
@@ -1376,6 +1479,7 @@ export function SftpPane({
                     key={entry.path}
                     tabIndex={0}
                     draggable
+                    onClick={(e) => handleRowClick(e, entry)}
                     onDragStart={(e) => handleEntryDragStart(e, entry)}
                     onDragEnd={handleEntryDragEnd}
                     onDoubleClick={() => handleEntryDoubleClick(entry)}
@@ -1384,6 +1488,10 @@ export function SftpPane({
                       e.preventDefault();
                       e.stopPropagation();
                       if (!effectiveHostId) return;
+                      if (!selectedPaths.has(entry.path)) {
+                        setSelectedPaths(new Set([entry.path]));
+                        setAnchorPath(entry.path);
+                      }
                       setCtxMenu({
                         kind: "entry",
                         hostId: effectiveHostId,
@@ -1397,10 +1505,15 @@ export function SftpPane({
                         ? `${entry.path} -> ${entry.link_target}`
                         : entry.path
                     }
-                    className="sftp-row-cv-narrow group flex cursor-pointer items-center justify-between gap-1.5 rounded px-2 py-1.5 hover:bg-[var(--bg-hover)] select-none"
+                    className={`sftp-row-cv-narrow group flex cursor-pointer items-center justify-between gap-1.5 rounded px-2 py-1.5 select-none ${
+                      isSelected
+                        ? "bg-[var(--accent)]/15 ring-1 ring-inset ring-[var(--accent)]/40"
+                        : "hover:bg-[var(--bg-hover)]"
+                    }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
+                        {selectCheckbox}
                         {icon}
                         <span className="truncate text-xs font-medium text-[var(--text-primary)]">
                           {entry.name}
@@ -1489,12 +1602,18 @@ export function SftpPane({
       {/* Transfer Queue */}
       <TransferQueueBar />
 
-      {/* Drag & Drop Upload Overlay */}
+      {/* Drag & Drop Upload / Remote Transfer Overlay */}
       {dragOver && effectiveHostId && currentPath && (
         <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center rounded-md border-2 border-dashed border-[var(--accent)] bg-[var(--bg-canvas)]/90 p-4 text-center backdrop-blur-xs">
-          <Upload className="mb-2 h-6 w-6 text-[var(--accent)]" />
+          {dragOverlayMode === "remote" ? (
+            <ArrowLeftRight className="mb-2 h-6 w-6 text-[var(--accent)]" />
+          ) : (
+            <Upload className="mb-2 h-6 w-6 text-[var(--accent)]" />
+          )}
           <div className="text-xs font-medium text-[var(--text-primary)]">
-            放開以上傳至
+            {dragOverlayMode === "remote"
+              ? "放開以透過遠端傳輸至此目錄"
+              : "放開以上傳檔案或資料夾至"}
           </div>
           <div className="font-mono-tech mt-1 max-w-full truncate text-[11px] text-[var(--accent)]">
             {currentPath}
@@ -1551,8 +1670,67 @@ export function SftpPane({
                 新建資料夾
               </button>
             </>
+          ) : selectedPaths.has(ctxMenu.entry.path) && selectedEntries.length > 1 ? (
+            <>
+              <div className="px-3 py-1 text-[10px] font-medium text-[var(--text-muted)]">
+                已選取 {selectedEntries.length} 個項目
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleOpenTransferModal(ctxMenu.hostId, selectedEntries);
+                  setCtxMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+              >
+                <Send aria-hidden="true" className="h-3.5 w-3.5 text-[var(--accent)]" />
+                傳送 {selectedEntries.length} 個項目到其他主機…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void handleBatchDownload(ctxMenu.hostId, selectedEntries);
+                  setCtxMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+              >
+                <Download aria-hidden="true" className="h-3.5 w-3.5 text-[var(--accent)]" />
+                批次下載 {selectedEntries.length} 個項目…
+              </button>
+              <div role="separator" className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setBatchDeleteEntries({
+                    hostId: ctxMenu.hostId,
+                    entries: selectedEntries,
+                  });
+                  setCtxMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--status-error)] hover:bg-[var(--status-error)]/15 focus:bg-[var(--status-error)]/15"
+              >
+                <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                刪除 {selectedEntries.length} 個項目
+              </button>
+            </>
           ) : (
             <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleOpenTransferModal(ctxMenu.hostId, [ctxMenu.entry]);
+                  setCtxMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+              >
+                <Send aria-hidden="true" className="h-3.5 w-3.5 text-[var(--accent)]" />
+                傳送到其他主機…
+              </button>
+              <div role="separator" className="my-1 border-t border-[var(--border-subtle)]" />
               {ctxMenu.entry.is_dir || ctxMenu.entry.link_is_dir ? (
                 <>
                   <button
@@ -1749,6 +1927,53 @@ export function SftpPane({
           await api.sftp.remove(targetHostId, entry.path, recursive);
           onNotice("info", "已刪除遠端項目", entry.path);
           await useSftpStore.getState().refresh(targetHostId);
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(batchDeleteEntries)}
+        title="批次刪除遠端項目"
+        description={`確定要永久刪除已選取的 ${batchDeleteEntries?.entries.length ?? 0} 個遠端項目嗎？`}
+        targetLabel={
+          batchDeleteEntries
+            ? batchDeleteEntries.entries
+                .slice(0, 5)
+                .map((e) => e.name)
+                .join(", ") +
+              (batchDeleteEntries.entries.length > 5
+                ? ` 等 ${batchDeleteEntries.entries.length} 項`
+                : "")
+            : ""
+        }
+        warning="包含的資料夾將會遞迴刪除，此操作無法復原。"
+        confirmLabel="確定刪除"
+        confirmingLabel="刪除中…"
+        onClose={() => setBatchDeleteEntries(null)}
+        onConfirm={async () => {
+          if (!batchDeleteEntries) return;
+          const { hostId: targetHostId, entries: targets } = batchDeleteEntries;
+          for (const entry of targets) {
+            const recursive = entry.is_dir && !entry.is_symlink;
+            await api.sftp.remove(targetHostId, entry.path, recursive);
+          }
+          setSelectedPaths(new Set());
+          setAnchorPath(null);
+          onNotice("info", `已刪除 ${targets.length} 個遠端項目`);
+          await useSftpStore.getState().refresh(targetHostId);
+        }}
+      />
+
+      <RemoteTransferModal
+        open={Boolean(transferModal)}
+        sourceHostId={transferModal?.sourceHostId ?? ""}
+        items={transferModal?.items ?? []}
+        initialDestHostId={transferModal?.initialDestHostId}
+        initialDestDir={transferModal?.initialDestDir}
+        onClose={() => setTransferModal(null)}
+        onStarted={(label, routeLabel) => {
+          setSelectedPaths(new Set());
+          setAnchorPath(null);
+          onNotice("info", `已開始遠端傳輸：${label}`, routeLabel);
         }}
       />
     </div>

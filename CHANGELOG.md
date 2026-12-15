@@ -8,6 +8,21 @@
 
 ---
 
+## [0.3.5] - 2026-12-15
+
+### 新增
+- **常用指令快選（Command Snippets）**：新增 `snippets` SQLite 資料表、`/api/snippets` CRUD API 與 WebSocket 即時同步（`snippetBroker`）；終端分頁工具列新增常用指令快選選單（分類／標籤、搜尋、釘選、直接執行或僅填入終端），全域快速切換（`Ctrl+K`）可直接搜尋並執行常用指令，側邊欄新增常用指令管理面板（`SnippetsPane`）與編輯／執行對話框，支援範本變數與 `send_enter` 控制。
+- **雙欄 SFTP 與主機間遠端傳輸**：新增 `DualSftpPanel` 雙欄檔案工作區與 `RemoteTransferManager`（`/api/sftp/transfers` API），自動規劃同主機、直連、跳板拉取／中繼與串流路由，依用途選擇 `rsync`／`tar` 引擎，支援覆寫／略過／同步衝突策略、傳輸計畫預估與佇列進度／取消／重試（`RemoteTransferModal`、`TransferQueueBar`），並新增檔案選擇與拖放輔助（`sftpSelectionHelpers`、`sftpDropHelpers`）。
+- **批次背景下載與資料夾選擇器**：新增原生資料夾選擇對話框（`DirectoryPicker`）、`/api/sftp/pick-save-dir` 與批次背景下載 API，避免批次內及與作用中下載的同名檔案互相覆寫。
+- **備份支援常用指令**：含機密加密備份匯出／還原納入常用指令（結構備份不攜帶可執行內容）；覆蓋匯入、取代備份或刪除主機前會暫停並取消相關遠端傳輸，確保密碼清理完成。
+
+### 改善與修正
+- **SFTP 事件匯流排整合**：`/ws/events` 的 `sftp` 主題快照同時包含背景下載與遠端傳輸清單，新增 `snippets` 主題快照。
+- **還原與刪除主機一致性**：未選含機密模式匯入時忽略 payload 中的憑證機密；等待傳輸清理逾時改回 503 並維持主機可用狀態。
+- **文件與維護**：更新 `Makefile`、`internal/version/version.go`、`cmd/desktop/winres/winres.json`、`.github/workflows/build.yml`、`web/package.json`、`web/package-lock.json`、`README.md` 與 `CHANGELOG.md` 至 `0.3.5`。
+
+---
+
 ## [0.3.4] - 2026-12-11
 
 ### 新增

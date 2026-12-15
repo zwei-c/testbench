@@ -15,6 +15,7 @@ import {
 import { api } from "../../api/client";
 import { useDialogA11y } from "../../hooks/useDialogA11y";
 import { useInventoryStore } from "../../stores/inventoryStore";
+import { useSnippetStore } from "../../stores/snippetStore";
 import type {
   AuthType,
   BackupConflict,
@@ -411,7 +412,10 @@ export function ManageModal({
       });
       setImportSummary(sum);
       setImportPassphrase("");
-      await fetchAll();
+      await Promise.all([
+        fetchAll(),
+        useSnippetStore.getState().fetchSnippets(),
+      ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "匯入設定失敗");
       throw err;
@@ -1238,7 +1242,7 @@ export function ManageModal({
 
                     {importMode === "replace" && (
                       <div className="rounded border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--status-warn)]">
-                        警告：「清空後完整覆蓋」會先刪除所有現有主機、憑證與資料夾。
+                        警告：「清空後完整覆蓋」會先刪除所有現有主機、憑證、資料夾與常用指令。
                       </div>
                     )}
 
@@ -1258,6 +1262,13 @@ export function ManageModal({
                         <div className="tabular-nums">
                           主機：匯入 {importSummary.hosts_imported} / 略過 {importSummary.hosts_skipped}
                         </div>
+                        {(importSummary.snippets_imported !== undefined ||
+                          importSummary.snippets_skipped !== undefined) && (
+                          <div className="tabular-nums">
+                            常用指令：匯入 {importSummary.snippets_imported ?? 0} / 略過{" "}
+                            {importSummary.snippets_skipped ?? 0}
+                          </div>
+                        )}
                         {importSummary.missing_secret_credentials.length > 0 && (
                           <div className="pt-1 text-[var(--status-warn)]">
                             以下憑證為純結構匯入，請補填帳密／私鑰：

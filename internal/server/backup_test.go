@@ -214,6 +214,116 @@ func TestBackupExportAndImportCrossInstance(t *testing.T) {
 	}
 }
 
+func TestBackupStructuralImportIgnoresInjectedSecretsAndSnippets(t *testing.T) {
+	srv, st, _ := newBackupTestServer(t)
+	ctx := context.Background()
+
+	payload := backupPlainPayload{
+		Credentials: []backupCredentialRecord{
+			{
+				ID:         "cred-injected",
+				Name:       "injected-cred",
+				AuthType:   store.AuthPassword,
+				Secret:     "evil-secret",
+				Passphrase: "evil-passphrase",
+				TOTPSecret: "JBSWY3DPEHPK3PXP",
+			},
+		},
+		Snippets: []store.CommandSnippet{{ID: "snip-evil", Name: "evil", Command: "echo evil"}},
+	}
+	env := backupFileEnvelope{
+		Format:         backupFormatName,
+		Version:        backupVersion,
+		IncludeSecrets: false,
+		Data:           &payload,
+	}
+	raw, _ := json.Marshal(env)
+	body, _ := json.Marshal(backupImportRequest{
+		Backup:   raw,
+		Mode:     store.BackupModeReplace,
+		Conflict: store.BackupConflictOverwrite,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/backup/import", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("structural import status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var sum store.ImportSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if sum.SnippetsImported != 0 || sum.SnippetsSkipped != 0 {
+		t.Fatalf("structural import must ignore snippets, got %+v", sum)
+	}
+
+	creds, err := st.ListCredentials(ctx)
+	if err != nil || len(creds) != 1 {
+		t.Fatalf("expected one structural credential, got %+v err=%v", creds, err)
+	}
+	sec, err := st.GetCredentialSecret(ctx, creds[0].ID)
+	if err != nil {
+		t.Fatalf("GetCredentialSecret: %v", err)
+	}
+	if len(sec.SecretEncrypted) != 0 || len(sec.PassphraseEncrypted) != 0 || len(sec.TOTPSecretEncrypted) != 0 {
+		t.Fatalf("structural import persisted injected secret material: %+v", sec)
+	}
+	snippets, err := st.ListSnippets(ctx)
+	if err != nil || len(snippets) != 0 {
+		t.Fatalf("expected no snippets, got %d err=%v", len(snippets), err)
+	}
+}
+
+func TestBackupImportAbortsWhenTransferCleanupTimesOut(t *testing.T) {
+	srv, st, _ := newBackupTestServer(t)
+	ctx := context.Background()
+	if _, err := st.CreateCredential(ctx, store.CredentialRecord{
+		Name:            "keep-me",
+		AuthType:        store.AuthPassword,
+		SecretEncrypted: []byte("secret"),
+	}); err != nil {
+		t.Fatalf("CreateCredential: %v", err)
+	}
+
+	resumed := false
+	resetCalled := false
+	srv.transferMaintenance = &fakeTransferMaintenance{
+		pauseAndCancelAll: func() (func(), error) {
+			return func() { resumed = true }, ssh.ErrTransferCleanupTimeout
+		},
+		reset: func() { resetCalled = true },
+	}
+
+	env := backupFileEnvelope{
+		Format:         backupFormatName,
+		Version:        backupVersion,
+		IncludeSecrets: false,
+		Data:           &backupPlainPayload{},
+	}
+	raw, _ := json.Marshal(env)
+	body, _ := json.Marshal(backupImportRequest{
+		Backup:   raw,
+		Mode:     store.BackupModeReplace,
+		Conflict: store.BackupConflictOverwrite,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/backup/import", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("import status = %d, want 503, body=%s", rec.Code, rec.Body.String())
+	}
+	if !resumed {
+		t.Fatal("expected maintenance resume to run after aborted import")
+	}
+	if resetCalled {
+		t.Fatal("aborted import must not run success teardown")
+	}
+	creds, err := st.ListCredentials(ctx)
+	if err != nil || len(creds) != 1 || creds[0].Name != "keep-me" {
+		t.Fatalf("aborted import must leave store untouched, creds=%+v err=%v", creds, err)
+	}
+}
+
 func TestBackupExportRuneCountImportKDFBoundsAndLIFOTeardown(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))

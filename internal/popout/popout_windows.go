@@ -792,7 +792,9 @@ func popoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintpt
 				}
 				pw.chromium.Resize()
 				_ = pw.chromium.NotifyParentWindowPositionChanged()
-				_, _, _ = procRedrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwAllChildren|rdwFrame)
+				// Avoid RDW_ALLCHILDREN so the WebView2 child is not fully
+				// invalidated (which flashes the page when restoring).
+				_, _, _ = procRedrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwFrame)
 				return 0
 			}
 

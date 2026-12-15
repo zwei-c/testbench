@@ -39,6 +39,7 @@ import {
   shouldStepDownFixedFontSize,
   type TerminalSizeMode,
 } from "../utils/terminalSizing";
+import { normalizeSnippetCommand } from "../utils/snippetTemplate";
 
 async function readClipboardTextSafely(): Promise<string> {
   try {
@@ -58,6 +59,11 @@ interface ServerControlMsg {
   message?: string;
   reason?: string;
   retryable?: boolean;
+}
+
+interface SavedViewportScroll {
+  viewportY: number;
+  atBottom: boolean;
 }
 
 interface TerminalInstance {
@@ -106,6 +112,11 @@ const DEFAULT_TERM_FONT_SIZE = 14;
 const MIN_TERM_FONT_SIZE = 10;
 const MAX_TERM_FONT_SIZE = 28;
 const FONT_SIZE_KEY = "testbench.termFontSize";
+// Windows restore guard nudges the WebView by 1px and repaints shortly after a
+// minimize/restore; wait for that to settle before re-measuring terminals so the
+// page does not flicker through repeated full re-fits.
+const RESTORE_SETTLE_MS = 260;
+const USER_SCROLL_INTENT_WINDOW_MS = 250;
 const encoder = new TextEncoder();
 
 function loadFontSize(): number {
@@ -127,23 +138,56 @@ class TerminalRegistry {
   private fontSize = loadFontSize();
   private suppressBroadcast = false;
   private wasDocumentHidden = false;
-  private restoreRefreshRaf: number | null = null;
+  private windowInactive = false;
+  private savedViewportScrolls = new Map<string, SavedViewportScroll>();
+  private viewportScrollGuard = false;
+  private restoreSettleUntil = 0;
+  private restoreSettleTimer: number | null = null;
+  private lastUserScrollIntentAt = Number.NEGATIVE_INFINITY;
 
   constructor() {
     if (typeof window !== "undefined") {
       this.watchDevicePixelRatio();
+      window.addEventListener("blur", () => {
+        this.handleWindowInactive();
+      });
+      window.addEventListener("focus", () => {
+        this.handleWindowActive();
+      });
+      const markUserScrollIntent = () => {
+        this.lastUserScrollIntentAt = performance.now();
+      };
+      window.addEventListener("wheel", markUserScrollIntent, {
+        capture: true,
+        passive: true,
+      });
+      window.addEventListener("keydown", markUserScrollIntent, { capture: true });
+      window.addEventListener("pointerdown", markUserScrollIntent, {
+        capture: true,
+        passive: true,
+      });
+      window.addEventListener("touchstart", markUserScrollIntent, {
+        capture: true,
+        passive: true,
+      });
     }
     if (typeof document !== "undefined") {
       this.wasDocumentHidden = document.visibilityState === "hidden";
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") {
           this.wasDocumentHidden = true;
-          this.cancelRestoreRefresh();
+          this.windowInactive = true;
+          this.viewportScrollGuard = true;
+          this.captureViewportScrolls();
+          this.cancelRestoreSettle();
           return;
         }
         if (document.visibilityState === "visible" && this.wasDocumentHidden) {
           this.wasDocumentHidden = false;
-          this.scheduleRestoreRefresh();
+          this.windowInactive = false;
+          this.viewportScrollGuard = true;
+          this.restoreViewportScrolls();
+          this.beginRestoreSettle();
         }
       });
       if (document.fonts?.ready) {
@@ -151,6 +195,154 @@ class TerminalRegistry {
           this.refreshAllOpenedMetrics();
         });
       }
+    }
+  }
+
+  private handleWindowInactive() {
+    this.windowInactive = true;
+    if (!this.viewportScrollGuard) {
+      this.captureViewportScrolls();
+    }
+    this.viewportScrollGuard = true;
+    this.cancelRestoreSettle();
+  }
+
+  private handleWindowActive() {
+    if (!this.windowInactive) return;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+    this.windowInactive = false;
+    this.viewportScrollGuard = true;
+    this.restoreViewportScrolls();
+    this.beginRestoreSettle();
+  }
+
+  private captureViewportScrolls() {
+    for (const [id, inst] of this.instances) {
+      if (!inst.opened) continue;
+      const buf = inst.term.buffer?.active;
+      if (!buf) continue;
+      this.savedViewportScrolls.set(id, {
+        viewportY: buf.viewportY,
+        atBottom: buf.viewportY >= buf.baseY,
+      });
+    }
+  }
+
+  private restoreViewportScrolls() {
+    for (const [id, saved] of this.savedViewportScrolls) {
+      const inst = this.instances.get(id);
+      if (!inst || !inst.opened || !inst.root.isConnected) continue;
+      const core = (inst.term as unknown as {
+        _core?: {
+          _bufferService?: {
+            buffer?: {
+              ydisp?: number;
+              ybase?: number;
+              isUserScrolling?: boolean;
+            };
+          };
+        };
+      })._core;
+      const buffer = core?._bufferService?.buffer;
+      if (
+        !buffer ||
+        typeof buffer.ydisp !== "number" ||
+        typeof buffer.ybase !== "number"
+      ) {
+        continue;
+      }
+      const target = saved.atBottom
+        ? buffer.ybase
+        : Math.max(0, Math.min(saved.viewportY, buffer.ybase));
+      const ydispChanged = buffer.ydisp !== target;
+      if (ydispChanged) {
+        buffer.ydisp = target;
+      }
+      if (typeof buffer.isUserScrolling === "boolean") {
+        buffer.isUserScrolling = !saved.atBottom;
+      }
+      if (this.isInstanceVisible(inst)) {
+        this.syncViewportScroll(inst);
+        if (ydispChanged) {
+          inst.term.refresh(0, Math.max(0, inst.term.rows - 1));
+        }
+      }
+    }
+    this.savedViewportScrolls.clear();
+  }
+
+  private isRestoreSettling(): boolean {
+    return this.restoreSettleUntil > performance.now();
+  }
+
+  private cancelRestoreSettle() {
+    if (this.restoreSettleTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.restoreSettleTimer);
+      this.restoreSettleTimer = null;
+    }
+    this.restoreSettleUntil = 0;
+  }
+
+  private beginRestoreSettle() {
+    if (typeof window === "undefined") return;
+    this.cancelRestoreSettle();
+    this.restoreSettleUntil = performance.now() + RESTORE_SETTLE_MS;
+    this.restoreSettleTimer = window.setTimeout(() => {
+      this.restoreSettleTimer = null;
+      this.finishRestoreSettle();
+    }, RESTORE_SETTLE_MS);
+  }
+
+  private finishRestoreSettle() {
+    this.restoreSettleUntil = 0;
+    for (const [id, inst] of this.instances) {
+      if (!inst.opened || !this.isInstanceVisible(inst)) continue;
+      this.fitAndSync(id);
+      this.syncViewportScroll(inst);
+    }
+    this.viewportScrollGuard = false;
+  }
+
+  private handleCapturedViewportScroll(
+    inst: TerminalInstance,
+    ev: Event
+  ) {
+    if (!this.viewportScrollGuard) return;
+    const target = ev.target;
+    if (
+      !(target instanceof HTMLElement) ||
+      !target.classList.contains("xterm-viewport")
+    ) {
+      return;
+    }
+    if (
+      performance.now() - this.lastUserScrollIntentAt <
+      USER_SCROLL_INTENT_WINDOW_MS
+    ) {
+      return;
+    }
+    const core = (inst.term as unknown as {
+      _core?: {
+        viewport?: { _currentRowHeight?: number };
+      };
+    })._core;
+    const rowHeight = core?.viewport?._currentRowHeight ?? 0;
+    const buf = inst.term.buffer?.active;
+    if (!buf || !(rowHeight > 0)) return;
+    const expected = Math.round(buf.viewportY * rowHeight);
+    if (Math.abs(target.scrollTop - expected) <= 2) return;
+    // Windows/WebView2 can reset .xterm-viewport.scrollTop to 0 when the window
+    // is minimized or restored. xterm treats that DOM scroll event as user input
+    // and scrolls the buffer to the top, so block the stale event before it
+    // reaches xterm's viewport listener and let restoreViewportScrolls re-sync.
+    ev.stopPropagation();
+    if (document.visibilityState === "visible") {
+      target.scrollTop = expected;
     }
   }
 
@@ -303,24 +495,6 @@ class TerminalRegistry {
       availableWidth: Math.max(0, inst.root.clientWidth - padX),
       availableHeight: Math.max(0, inst.root.clientHeight - padY),
     };
-  }
-
-  private cancelRestoreRefresh() {
-    if (this.restoreRefreshRaf !== null && typeof window !== "undefined") {
-      window.cancelAnimationFrame(this.restoreRefreshRaf);
-      this.restoreRefreshRaf = null;
-    }
-  }
-
-  private scheduleRestoreRefresh() {
-    if (typeof window === "undefined") return;
-    this.cancelRestoreRefresh();
-    this.restoreRefreshRaf = window.requestAnimationFrame(() => {
-      this.restoreRefreshRaf = window.requestAnimationFrame(() => {
-        this.restoreRefreshRaf = null;
-        this.refreshAllOpenedMetrics(false);
-      });
-    });
   }
 
   private refreshAllOpenedMetrics(forcePtyResize = true) {
@@ -610,6 +784,20 @@ class TerminalRegistry {
       }
     });
 
+    // Capture-phase listener on the mount root intercepts stale viewport scroll
+    // events (e.g. WebView2 resetting scrollTop to 0 after minimize/restore)
+    // before xterm's own viewport scroll handler can interpret them as user input.
+    root.addEventListener(
+      "scroll",
+      (ev) => {
+        const cur = this.instances.get(panelId);
+        if (cur) {
+          this.handleCapturedViewportScroll(cur, ev);
+        }
+      },
+      true
+    );
+
     root.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -733,6 +921,40 @@ class TerminalRegistry {
 
   sendInputWithBroadcast(panelId: string, text: string) {
     this.dispatchUserInput(panelId, text);
+  }
+
+  hasActiveConnection(panelId: string): boolean {
+    const inst = this.instances.get(panelId);
+    return Boolean(inst && inst.ws && inst.ws.readyState === WebSocket.OPEN);
+  }
+
+  /**
+   * Sends a custom command snippet to the target terminal (respecting broadcast mode).
+   * - When `execute` is true, dispatches raw line-normalized text ending with `\r` so single-line
+   *   and multi-line commands run reliably even when bracketed paste mode is enabled.
+   * - When `execute` is false, uses xterm's `paste()` so bracketed-paste-aware shells insert the
+   *   command into the prompt without executing it immediately.
+   */
+  sendSnippetCommand(
+    panelId: string,
+    command: string,
+    execute: boolean
+  ): { sent: boolean; targetCount: number; reason?: "empty" | "no_target" } {
+    const normalized = normalizeSnippetCommand(command);
+    if (!normalized) {
+      return { sent: false, targetCount: 0, reason: "empty" };
+    }
+    const targets = this.resolveTargets(panelId);
+    if (targets.length === 0) {
+      return { sent: false, targetCount: 0, reason: "no_target" };
+    }
+    if (execute) {
+      this.dispatchUserInput(panelId, normalized.replace(/\n/g, "\r") + "\r");
+    } else {
+      this.pasteToTargets(panelId, normalized);
+    }
+    this.focus(panelId);
+    return { sent: true, targetCount: targets.length };
   }
 
   togglePassthrough(panelId: string, shouldFocus = true): boolean {
@@ -1495,6 +1717,11 @@ class TerminalRegistry {
   fitAndSync(panelId: string, force = false) {
     const inst = this.instances.get(panelId);
     if (!inst) return;
+    if (!force && this.isRestoreSettling()) {
+      // Coalesce fits triggered by the restore guard's temporary 1px WebView
+      // resize; finishRestoreSettle performs a single fit at the final size.
+      return;
+    }
     if (!inst.root.isConnected || inst.root.clientWidth <= 0 || inst.root.clientHeight <= 0) {
       return;
     }

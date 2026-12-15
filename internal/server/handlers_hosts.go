@@ -94,9 +94,29 @@ func equalOptString(a, b *string) bool {
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Stop transfers and wait for their ephemeral-key cleanup before the host
+	// configuration disappears from the store.
+	if s.transferMaintenance != nil {
+		if err := s.transferMaintenance.CancelHostAndWait(id); err != nil {
+			// Deletion was aborted before touching the store, so the host must
+			// remain usable for transfers.
+			s.transferMaintenance.UnblockHost(id)
+			writeError(w, http.StatusServiceUnavailable, "等待遠端傳輸清理逾時，已取消刪除主機")
+			return
+		}
+	}
 	if err := s.store.DeleteHost(r.Context(), id); err != nil {
+		// Deletion did not happen, so the host must remain usable for transfers.
+		if s.transferMaintenance != nil {
+			s.transferMaintenance.UnblockHost(id)
+		}
 		writeStoreError(w, err)
 		return
+	}
+	// The host is gone. Clear the deletion block so a later backup restore may
+	// legitimately reuse the same host ID.
+	if s.transferMaintenance != nil {
+		s.transferMaintenance.UnblockHost(id)
 	}
 	if s.popoutMgr != nil {
 		s.popoutMgr.CloseHost(id)
@@ -112,6 +132,9 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.sftpDlMgr != nil {
 		s.sftpDlMgr.CancelHost(id)
+	}
+	if s.transferMgr != nil {
+		s.transferMgr.CancelHost(id)
 	}
 	if s.sftpMgr != nil {
 		s.sftpMgr.InvalidateHost(id)

@@ -41,6 +41,7 @@ import {
 } from "../Workspace/BroadcastTabMenu";
 import { TerminalKeysMenu } from "../Workspace/TerminalKeysMenu";
 import { TerminalSizeMenu } from "../Workspace/TerminalSizeMenu";
+import { TerminalSnippetsMenu } from "../Workspace/TerminalSnippetsMenu";
 import {
   PopoutTerminalPanel,
   type PopoutTerminalPanelParams,
@@ -219,6 +220,7 @@ function PopoutGroupHeaderActions({
     <div className="flex h-full items-center gap-0.5 pr-1.5">
       {activePanel && (
         <>
+          <TerminalSnippetsMenu panelId={activePanel.id} />
           <TerminalKeysMenu panelId={activePanel.id} />
           <TerminalSizeMenu panelId={activePanel.id} variant="topbar" />
           <button

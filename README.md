@@ -12,12 +12,14 @@
 - **SSH 終端與分屏工作區**
   - 基於 `xterm.js`（終端搜尋、字體縮放、等比縮放與功能鍵選單）與 `Dockview` 多分頁與 3×3 格狀分屏佈局，支援多分頁原生獨立視窗（`PopoutApp`，可綁定獨立 SFTP 側邊欄）與主視窗／獨立視窗間雙向拖曳分頁。
   - 支援 **同步輸入（Broadcast Input）**：提供 A–D 群組與全視窗廣播、僅同步可見分頁篩選與快速切換。
+  - 支援 **常用指令快選（Command Snippets）**：可分類／標籤管理常用 SSH 指令與範本，於終端分頁選單或 `Ctrl+K` 快速搜尋、直接執行或僅填入終端。
   - 支援自動適應視窗（保底 `80×24`）與固定欄列模式（SOL `80×24` / `80×25` / `100×31`、`132×43`，依主機記住設定）、終端功能鍵（`F1`–`F12`、特殊控制鍵）與鍵盤穿透模式（`Ctrl+Alt+Home` 退出），及一鍵重新同步遠端 PTY 畫面尺寸。
   - 支援斷線 60 秒內 RingBuffer 自動接回，並預設啟用 SSH 與 Linux VNC 斷線自動重連（指數退避直到手動停止）。
 - **側邊欄 SFTP 檔案管理與外部編輯同步**
   - 連上 SSH、Linux VNC 或已設定獨立 SSH／SFTP 後端的 RDP（xRDP）分頁後自動同步開啟並跟隨目前作用中主機（支援釘選切換）。
   - 支援檔案／資料夾拖曳上傳（衝突處理與進度佇列）、桌面原生另存背景下載（單檔與目錄串流 ZIP，支援即時進度／取消／重試）、新建資料夾／空檔、重命名、`chmod` 權限修改、目錄搜尋篩選。
   - 支援 **Windows 外部編輯器安全同步**（預設 Confirm 確認上傳，含遠端雜湊衝突偵測、編輯器關閉／檔案鎖追蹤自動清理與選用自動同步）。
+  - 支援 **雙欄 SFTP 與主機間遠端傳輸**：可於雙欄窗格瀏覽兩台主機並發起遠端傳輸，自動規劃直連／跳板中繼／串流路由與 `rsync`／`tar` 引擎，提供傳輸計畫預估、佇列進度與衝突策略。
 - **純內嵌 Windows RDP（`mstscax.dll`）**
   - 以 Windows 原生 ActiveX 內嵌於 Dockview 分頁或彈出為 Win32 + `go-webview2` 原生獨立視窗，支援動態解析度調整（Dynamic Resize）、鍵盤攔截模式設定（`remote` / `local` / `fullscreen`）與 `Ctrl+Alt+Home` 焦點釋放，純記憶體 `IMsTscNonScriptable` 傳遞密碼（不寫入 `.rdp` 暫存檔、不碰觸 Credential Manager）。
   - 支援為 xRDP 等目標設定獨立 SSH／SFTP 後端（`SupportsSFTP`）以連動側邊欄與 Popout 視窗的 SFTP 檔案管理；經跳板機連線時嚴格綁定 `127.0.0.1` 隨機埠轉發，相容企業防火牆環境。
@@ -101,7 +103,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.4`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.5`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

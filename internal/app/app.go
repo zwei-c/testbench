@@ -38,6 +38,7 @@ type Core struct {
 	SSHMgr      *ssh.ConnectionManager
 	SesMgr      *ssh.SessionManager
 	SFTPMgr     *ssh.SFTPManager
+	TransferMgr *ssh.RemoteTransferManager
 	EditMgr     *edit.Manager
 	EmbedRDPMgr *rdp.EmbedManager
 	VNCMgr      *vnc.Manager
@@ -76,6 +77,7 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	sshMgr := ssh.NewConnectionManager(st, cipher, logger)
 	sesMgr := ssh.NewSessionManager(st, sshMgr, cfg.DetachTTL, logger)
 	sftpMgr := ssh.NewSFTPManager(sshMgr, cfg.SFTPIdleTTL, logger)
+	transferMgr := ssh.NewRemoteTransferManager(st, sshMgr, sftpMgr, logger)
 	editMgr := edit.NewManager(st, sftpMgr, tempDir, logger)
 	embedRdpMgr := rdp.NewEmbedManager(st, cipher, sshMgr, logger)
 	vncMgr := vnc.NewManager(st, cipher, sshMgr, logger)
@@ -98,6 +100,9 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	if srvOpts.UpdaterManager == nil {
 		srvOpts.UpdaterManager = updaterMgr
 	}
+	if srvOpts.TransferManager == nil {
+		srvOpts.TransferManager = transferMgr
+	}
 	srv := server.NewWithOptions(st, cipher, sshMgr, sesMgr, sftpMgr, logger, srvOpts)
 
 	return &Core{
@@ -106,6 +111,7 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 		SSHMgr:      sshMgr,
 		SesMgr:      sesMgr,
 		SFTPMgr:     sftpMgr,
+		TransferMgr: transferMgr,
 		EditMgr:     editMgr,
 		EmbedRDPMgr: embedRdpMgr,
 		VNCMgr:      vncMgr,
@@ -135,6 +141,9 @@ func (c *Core) Close() {
 		}
 		if c.Server != nil {
 			c.Server.BeginClose()
+		}
+		if c.TransferMgr != nil {
+			c.TransferMgr.CloseAll()
 		}
 		if c.SFTPMgr != nil {
 			c.SFTPMgr.CloseAll()

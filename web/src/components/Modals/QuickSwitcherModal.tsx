@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { DockviewApi } from "dockview-react";
 import {
+  Code2,
   Download,
   FileEdit,
   FolderOpen,
@@ -14,11 +15,12 @@ import {
   Settings2,
   Terminal,
 } from "lucide-react";
-import type { HostProtocol, SSHHost } from "../../api/types";
+import type { CommandSnippet, HostProtocol, SSHHost } from "../../api/types";
 import { useDialogA11y } from "../../hooks/useDialogA11y";
 import { useInventoryStore } from "../../stores/inventoryStore";
 import { useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { useSnippetStore } from "../../stores/snippetStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { useVncStore } from "../../stores/vncStore";
 import { formatKeyCombo } from "../../utils/keybindings";
@@ -60,11 +62,19 @@ type SwitcherItem =
       searchText: string;
     }
   | {
+      kind: "snippet";
+      id: string;
+      snippet: CommandSnippet;
+      title: string;
+      subtitle: string;
+      searchText: string;
+    }
+  | {
       kind: "action";
       id: string;
       title: string;
       subtitle: string;
-      icon: "host" | "folder" | "manage" | "sidebar" | "editor" | "settings" | "updates";
+      icon: "host" | "folder" | "manage" | "sidebar" | "editor" | "settings" | "updates" | "snippet";
       searchText: string;
       run: () => void;
     };
@@ -89,6 +99,9 @@ export function QuickSwitcherModal({
 
   const hosts = useInventoryStore((s) => s.hosts);
   const folders = useInventoryStore((s) => s.folders);
+  const snippets = useSnippetStore((s) => s.snippets);
+  const triggerSnippet = useSnippetStore((s) => s.triggerSnippet);
+  const openCreateSnippetEditor = useSnippetStore((s) => s.openCreateEditor);
   const termPanels = useTerminalStore((s) => s.panels);
   const embedRdpPanels = useRdpStore((s) => s.embedPanels);
   const vncPanels = useVncStore((s) => s.panels);
@@ -210,8 +223,34 @@ export function QuickSwitcherModal({
       }
     }
 
+    // 2.5. Custom Command Snippets
+    for (const sn of snippets) {
+      const tags = (sn.tags ?? []).join(" ");
+      const searchText = `${sn.name} ${sn.category} ${sn.command} ${sn.description} ${tags} snippet command 指令 命令`.toLowerCase();
+      if (!q || searchText.includes(q)) {
+        const catPrefix = sn.category ? `[${sn.category}] ` : "";
+        list.push({
+          kind: "snippet",
+          id: `snippet:${sn.id}`,
+          snippet: sn,
+          title: sn.name,
+          subtitle: `${catPrefix}${sn.command.replace(/\n+/g, " ↵ ")}`,
+          searchText,
+        });
+      }
+    }
+
     // 3. Common Actions
     const actions: SwitcherItem[] = [
+      {
+        kind: "action",
+        id: "act:new-snippet",
+        title: "新增常用指令",
+        subtitle: "儲存常用 SSH 指令或變數模板以快速執行",
+        icon: "snippet",
+        searchText: "new snippet command add 新增常用指令 命令 模板",
+        run: () => openCreateSnippetEditor(),
+      },
       {
         kind: "action",
         id: "act:new-host",
@@ -280,9 +319,11 @@ export function QuickSwitcherModal({
     embedRdpPanels,
     vncPanels,
     hosts,
+    snippets,
     folderNameById,
     hostById,
     keybindings.toggleSidebar,
+    openCreateSnippetEditor,
     onNewHost,
     onNewFolder,
     onOpenManage,
@@ -316,6 +357,12 @@ export function QuickSwitcherModal({
         return;
       }
       onConnectHost(item.host);
+      return;
+    }
+    if (item.kind === "snippet") {
+      void triggerSnippet(item.snippet, {
+        execute: secondary ? false : undefined,
+      });
       return;
     }
     item.run();
@@ -375,7 +422,7 @@ export function QuickSwitcherModal({
                 if (target) executeItem(target, e.shiftKey);
               }
             }}
-            placeholder="搜尋主機、已開分頁或動作…"
+            placeholder="搜尋主機、常用指令、已開分頁或動作…"
             className="w-full rounded bg-transparent px-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
@@ -422,6 +469,10 @@ export function QuickSwitcherModal({
                       ) : (
                         <Terminal aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                       )
+                    ) : item.kind === "snippet" ? (
+                      <Code2 aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--status-active)]" />
+                    ) : item.icon === "snippet" ? (
+                      <Code2 aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                     ) : item.icon === "host" ? (
                       <Plus aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                     ) : item.icon === "folder" ? (
@@ -452,6 +503,11 @@ export function QuickSwitcherModal({
                         分頁
                       </span>
                     )}
+                    {item.kind === "snippet" && (
+                      <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                        {active ? "Enter 執行 · Shift+Enter 填入" : "指令"}
+                      </span>
+                    )}
                     {item.kind === "host" &&
                       hostSupportsSftp(item.host) &&
                       active && (
@@ -468,7 +524,7 @@ export function QuickSwitcherModal({
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
-          <span>↑↓ 選擇 · Enter 執行 · Shift+Enter 開啟 SFTP</span>
+          <span>↑↓ 選擇 · Enter 執行 · Shift+Enter SFTP / 僅填入</span>
           <span className="font-mono-tech">{formatKeyCombo(keybindings.quickSwitcher)}</span>
         </div>
       </div>

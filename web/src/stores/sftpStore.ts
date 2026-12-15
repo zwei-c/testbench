@@ -1,7 +1,17 @@
 import { create } from "zustand";
 import { ApiError, UploadAbortedError, api } from "../api/client";
 import { eventHub } from "../api/eventHub";
-import type { DownloadEvent, DownloadTask, SFTPEntry, UploadTask } from "../api/types";
+import type {
+  BatchDownloadItem,
+  DownloadEvent,
+  DownloadTask,
+  RemoteTransferEvent,
+  RemoteTransferRequest,
+  RemoteTransferTask,
+  SFTPEntry,
+  UploadTask,
+} from "../api/types";
+import type { UploadFileWithRelDir } from "../utils/sftpDropHelpers";
 import { isDesktop } from "../runtime/desktop";
 import {
   EMPTY_SFTP_ENTRIES,
@@ -23,7 +33,7 @@ import {
 import { capUploadHistory } from "../utils/uploadQueueHelpers";
 import { useInventoryStore } from "./inventoryStore";
 
-export type SidebarMode = "hosts" | "sftp";
+export type SidebarMode = "hosts" | "sftp" | "snippets";
 export type SFTPSortBy = "name" | "size" | "mod_time";
 export type ConflictChoice = "overwrite" | "overwrite_all" | "skip";
 export type { SftpHostView, SftpViewsByHost };
@@ -34,6 +44,38 @@ const DEFAULT_SIDEBAR_WIDTH = 340;
 
 const SIDEBAR_WIDTH_KEY = "testbench.sidebarWidth.v1";
 const SHOW_HIDDEN_KEY = "testbench.sftpShowHidden.v1";
+const LAST_TRANSFER_TARGET_KEY = "testbench.sftpLastTransferTarget.v1";
+const UPLOAD_CONCURRENCY = 4;
+
+export interface LastTransferTarget {
+  destHostId: string;
+  destDir: string;
+}
+
+function loadLastTransferTarget(): LastTransferTarget | null {
+  try {
+    const raw = localStorage.getItem(LAST_TRANSFER_TARGET_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastTransferTarget>;
+    if (typeof parsed?.destHostId === "string" && parsed.destHostId) {
+      return {
+        destHostId: parsed.destHostId,
+        destDir: typeof parsed.destDir === "string" ? parsed.destDir : "",
+      };
+    }
+  } catch {
+    // Ignore localStorage errors.
+  }
+  return null;
+}
+
+function saveLastTransferTarget(target: LastTransferTarget) {
+  try {
+    localStorage.setItem(LAST_TRANSFER_TARGET_KEY, JSON.stringify(target));
+  } catch {
+    // Ignore localStorage errors.
+  }
+}
 
 function clampWidth(w: number): number {
   const maxAllowed =
@@ -95,6 +137,9 @@ interface SFTPStoreState {
 
   uploads: UploadTask[];
   downloads: DownloadTask[];
+  transfers: RemoteTransferTask[];
+  lastTransferTarget: LastTransferTarget | null;
+  lastCompletedTransfer: { hostId: string; destDir: string; at: number } | null;
   conflictPrompt: ConflictPromptState | null;
   mountedSurfaces: Set<string>;
 
@@ -115,6 +160,12 @@ interface SFTPStoreState {
   setSort: (by: SFTPSortBy) => void;
 
   enqueueUploads: (hostId: string, dir: string, files: File[], surfaceId?: string) => void;
+  enqueueUploadEntries: (
+    hostId: string,
+    dir: string,
+    items: UploadFileWithRelDir[],
+    surfaceId?: string
+  ) => void;
   cancelUpload: (taskId: string) => void;
   retryUpload: (taskId: string) => void;
   clearCompletedUploads: () => void;
@@ -126,8 +177,16 @@ interface SFTPStoreState {
     isDir: boolean,
     ownerDoc?: Document
   ) => Promise<{ canceled: boolean; started: boolean; fileName: string }>;
+  startBatchDownload: (
+    hostId: string,
+    items: BatchDownloadItem[],
+    ownerDoc?: Document
+  ) => Promise<{ canceled: boolean; count: number; dirName?: string }>;
   cancelDownload: (taskId: string) => void;
   retryDownload: (taskId: string) => void;
+  startRemoteTransfer: (req: RemoteTransferRequest) => Promise<RemoteTransferTask>;
+  cancelRemoteTransfer: (taskId: string) => void;
+  retryRemoteTransfer: (taskId: string) => void;
   clearCompletedTransfers: () => void;
   resolveConflict: (choice: ConflictChoice) => void;
   registerSurface: (surfaceId: string) => void;
@@ -137,11 +196,45 @@ interface SFTPStoreState {
 }
 
 const listRequestSeqByHost = new Map<string, number>();
-let queueRunning = false;
+let activeUploadWorkers = 0;
 const pendingFiles = new Map<string, File>();
 const taskSurfaceIds = new Map<string, string>();
 const activeAborts = new Map<string, () => void>();
+const canceledUploadIds = new Set<string>();
 const browserDownloadAborts = new Map<string, AbortController>();
+const overwriteAllBatchKeys = new Set<string>();
+const ensuredRemoteDirs = new Map<string, Promise<void>>();
+const uploadDirsToRefresh = new Map<string, { hostId: string; dir: string }>();
+// Conflict prompts are serialized through conflictPromptChain. Track tasks that
+// still have a queued/running chain callback and their worker-facing resolvers
+// so cancellation can settle a waiting worker immediately without allowing the
+// later chain callback to create a ghost prompt.
+const conflictChainPendingIds = new Set<string>();
+const pendingConflictResolvers = new Map<string, (choice: ConflictChoice) => void>();
+const inFlightUploadIds = new Set<string>();
+let conflictPromptChain: Promise<void> = Promise.resolve();
+
+function joinPosixSubdir(baseDir: string, relDir?: string): string {
+  const cleanBase = baseDir === "/" ? "/" : baseDir.replace(/\/+$/, "");
+  const cleanRel = (relDir ?? "").replace(/^\/+|\/+$/g, "");
+  if (!cleanRel) return cleanBase || "/";
+  return cleanBase === "/" ? `/${cleanRel}` : `${cleanBase}/${cleanRel}`;
+}
+
+function upsertRemoteTransferTask(
+  list: RemoteTransferTask[],
+  next: RemoteTransferTask
+): RemoteTransferTask[] {
+  const idx = list.findIndex((t) => t.id === next.id);
+  if (idx === -1) return [next, ...list];
+  const copy = [...list];
+  copy[idx] = next;
+  return copy;
+}
+
+function isRemoteTransferActive(status: RemoteTransferTask["status"]): boolean {
+  return status === "queued" || status === "probing" || status === "running";
+}
 
 function upsertDownloadTask(list: DownloadTask[], next: DownloadTask): DownloadTask[] {
   const idx = list.findIndex((d) => d.id === next.id);
@@ -213,6 +306,9 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
 
   uploads: [],
   downloads: [],
+  transfers: [],
+  lastTransferTarget: loadLastTransferTarget(),
+  lastCompletedTransfer: null,
   conflictPrompt: null,
   mountedSurfaces: new Set<string>(),
 
@@ -441,16 +537,27 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     })),
 
   enqueueUploads: (hostId, dir, files, surfaceId = "sidebar") => {
-    if (!files.length || !dir) return;
-    const newTasks: UploadTask[] = files.map((file) => {
+    get().enqueueUploadEntries(
+      hostId,
+      dir,
+      files.map((file) => ({ file, relativeDir: "" })),
+      surfaceId
+    );
+  },
+
+  enqueueUploadEntries: (hostId, dir, items, surfaceId = "sidebar") => {
+    if (!items.length || !dir) return;
+    const newTasks: UploadTask[] = items.map(({ file, relativeDir }) => {
       const id = `up-${crypto.randomUUID().slice(0, 8)}`;
       pendingFiles.set(id, file);
       taskSurfaceIds.set(id, surfaceId);
+      const displayName = relativeDir ? `${relativeDir}/${file.name}` : file.name;
       return {
         id,
         hostId,
         dir,
-        fileName: file.name,
+        relativeDir: relativeDir || undefined,
+        fileName: displayName,
         totalBytes: file.size,
         loadedBytes: 0,
         percent: 0,
@@ -463,13 +570,26 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       for (const id of droppedIds) {
         pendingFiles.delete(id);
         taskSurfaceIds.delete(id);
+        if (!conflictChainPendingIds.has(id) && !inFlightUploadIds.has(id)) {
+          canceledUploadIds.delete(id);
+        }
       }
       return { uploads: kept };
     });
-    void runUploadQueue();
+    scheduleUploadWorkers();
   },
 
   cancelUpload: (taskId) => {
+    // Only track ids that can still observe the marker. Unknown ids would
+    // otherwise leave a permanent entry in canceledUploadIds.
+    const taskExists = get().uploads.some((u) => u.id === taskId);
+    if (
+      taskExists ||
+      conflictChainPendingIds.has(taskId) ||
+      inFlightUploadIds.has(taskId)
+    ) {
+      canceledUploadIds.add(taskId);
+    }
     const abortFn = activeAborts.get(taskId);
     if (abortFn) {
       abortFn();
@@ -477,18 +597,41 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
     }
     pendingFiles.delete(taskId);
     taskSurfaceIds.delete(taskId);
-    set((s) => ({
-      uploads: s.uploads.map((u) =>
-        u.id === taskId && (u.status === "queued" || u.status === "uploading")
-          ? { ...u, status: "canceled" }
-          : u
-      ),
-    }));
+
+    let promptToDismiss: ConflictPromptState | null = null;
+    set((s) => {
+      if (s.conflictPrompt?.taskId === taskId) {
+        promptToDismiss = s.conflictPrompt;
+      }
+      return {
+        conflictPrompt:
+          s.conflictPrompt?.taskId === taskId ? null : s.conflictPrompt,
+        uploads: s.uploads.map((u) =>
+          u.id === taskId &&
+          (u.status === "queued" ||
+            u.status === "uploading" ||
+            u.status === "conflict")
+            ? { ...u, status: "canceled" }
+            : u
+        ),
+      };
+    });
+    if (promptToDismiss) {
+      (promptToDismiss as ConflictPromptState).resolve("skip");
+    }
+    // The task may still be waiting for its turn in conflictPromptChain. Its
+    // worker is awaiting this resolver, so settle it now instead of leaving it
+    // blocked behind an earlier prompt.
+    const pendingResolve = pendingConflictResolvers.get(taskId);
+    if (pendingResolve) {
+      pendingResolve("skip");
+    }
   },
 
   retryUpload: (taskId) => {
     const file = pendingFiles.get(taskId);
     if (!file) return;
+    canceledUploadIds.delete(taskId);
     set((s) => ({
       uploads: s.uploads.map((u) =>
         u.id === taskId
@@ -496,7 +639,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
           : u
       ),
     }));
-    void runUploadQueue();
+    scheduleUploadWorkers();
   },
 
   clearCompletedUploads: () =>
@@ -512,6 +655,12 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
         } else {
           pendingFiles.delete(u.id);
           taskSurfaceIds.delete(u.id);
+          // A canceled task may still be queued in conflictPromptChain. Keep
+          // its marker until the chain callback has run, otherwise the callback
+          // would no longer know it was canceled and would show a ghost prompt.
+          if (!conflictChainPendingIds.has(u.id) && !inFlightUploadIds.has(u.id)) {
+            canceledUploadIds.delete(u.id);
+          }
         }
       }
       return { uploads: kept };
@@ -520,13 +669,58 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   connectDownloadEvents: () =>
     eventHub.subscribe("sftp", (env) => {
       if (env.type === "snapshot") {
-        const parsed = env.data as { downloads?: DownloadTask[] };
-        if (Array.isArray(parsed?.downloads)) {
-          const remoteDownloads = parsed.downloads;
-          set((s) => {
+        const parsed = env.data as {
+          downloads?: DownloadTask[];
+          transfers?: RemoteTransferTask[];
+        };
+        set((s) => {
+          const next: Partial<SFTPStoreState> = {};
+          if (Array.isArray(parsed?.downloads)) {
             const localWeb = s.downloads.filter((d) => d.id.startsWith("dl-web-"));
-            return { downloads: [...localWeb, ...remoteDownloads] };
-          });
+            next.downloads = [...localWeb, ...parsed.downloads];
+          }
+          if (Array.isArray(parsed?.transfers)) {
+            next.transfers = parsed.transfers;
+          }
+          return next;
+        });
+        return;
+      }
+      if (env.type === "transfer") {
+        const parsed = env.data as RemoteTransferEvent;
+        if (!parsed?.task?.id) return;
+        if (parsed.type === "removed") {
+          set((s) => ({
+            transfers: s.transfers.filter((t) => t.id !== parsed.task.id),
+          }));
+          return;
+        }
+        const prev = get().transfers.find((t) => t.id === parsed.task.id);
+        const justFinished =
+          parsed.task.status === "done" && prev?.status !== "done";
+        set((s) => ({
+          transfers: upsertRemoteTransferTask(s.transfers, parsed.task),
+          ...(justFinished
+            ? {
+                lastCompletedTransfer: {
+                  hostId: parsed.task.dest_host_id,
+                  destDir: parsed.task.dest_dir,
+                  at: Date.now(),
+                },
+              }
+            : {}),
+        }));
+        if (justFinished) {
+          const cur = get();
+          if (
+            shouldRefreshDirOnUploadFinish(
+              cur.viewsByHost,
+              parsed.task.dest_host_id,
+              parsed.task.dest_dir
+            )
+          ) {
+            void cur.fetchDir(parsed.task.dest_host_id, parsed.task.dest_dir);
+          }
         }
         return;
       }
@@ -754,12 +948,99 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
       .catch(() => {});
   },
 
+  startBatchDownload: async (hostId, items, ownerDoc = document) => {
+    if (!items.length) {
+      return { canceled: true, count: 0 };
+    }
+    if (isDesktop()) {
+      try {
+        const picked = await api.sftp.pickSaveDir(`選擇 ${items.length} 個項目的下載資料夾`);
+        if (picked.canceled || !picked.save_dir_token) {
+          return { canceled: true, count: 0 };
+        }
+        const tasks = await api.sftp.startBatchDownload(
+          hostId,
+          picked.save_dir_token,
+          items
+        );
+        set((s) => {
+          let next = s.downloads;
+          for (const task of tasks) {
+            if (!next.some((d) => d.id === task.id)) {
+              next = [task, ...next];
+            }
+          }
+          return { downloads: next };
+        });
+        return { canceled: false, count: tasks.length, dirName: picked.dir_name };
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 501)) {
+          throw err;
+        }
+      }
+    }
+    // Browser mode fallback: trigger concurrent downloads for each selected item.
+    let started = 0;
+    for (const item of items) {
+      const defaultName = item.name || item.path.split("/").pop() || "download";
+      const res = await get().startDownload(
+        hostId,
+        item.path,
+        item.is_dir ? `${defaultName}.zip` : defaultName,
+        item.is_dir,
+        ownerDoc
+      );
+      if (res.started) started++;
+    }
+    return { canceled: started === 0, count: started };
+  },
+
+  startRemoteTransfer: async (req) => {
+    const task = await api.sftp.startTransfer(req);
+    const target: LastTransferTarget = {
+      destHostId: req.dest_host_id,
+      destDir: req.dest_dir,
+    };
+    saveLastTransferTarget(target);
+    set((s) => ({
+      lastTransferTarget: target,
+      transfers: s.transfers.some((t) => t.id === task.id)
+        ? s.transfers
+        : [task, ...s.transfers],
+    }));
+    return task;
+  },
+
+  cancelRemoteTransfer: (taskId) => {
+    void api.sftp
+      .cancelTransfer(taskId)
+      .then((updated) => {
+        set((s) => ({
+          transfers: upsertRemoteTransferTask(s.transfers, updated),
+        }));
+      })
+      .catch(() => {});
+  },
+
+  retryRemoteTransfer: (taskId) => {
+    void api.sftp
+      .retryTransfer(taskId)
+      .then((updated) => {
+        set((s) => ({
+          transfers: upsertRemoteTransferTask(s.transfers, updated),
+        }));
+      })
+      .catch(() => {});
+  },
+
   clearCompletedTransfers: () => {
     get().clearCompletedUploads();
     set((s) => ({
       downloads: s.downloads.filter((d) => d.status === "downloading"),
+      transfers: s.transfers.filter((t) => isRemoteTransferActive(t.status)),
     }));
     void api.sftp.clearDownloads().catch(() => {});
+    void api.sftp.clearTransfers().catch(() => {});
   },
 
   resolveConflict: (choice) => {
@@ -835,152 +1116,337 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
 
 function updateTask(taskId: string, patch: Partial<UploadTask>) {
   useSftpStore.setState((s) => ({
-    uploads: s.uploads.map((u) => (u.id === taskId ? { ...u, ...patch } : u)),
+    uploads: s.uploads.map((u) => {
+      if (u.id !== taskId) return u;
+      // Never resurrect a canceled task, even if its cancellation marker has
+      // already been cleaned up.
+      if (u.status === "canceled" && patch.status !== "canceled") return u;
+      if (canceledUploadIds.has(taskId) && patch.status !== "canceled") {
+        return { ...u, status: "canceled" };
+      }
+      return { ...u, ...patch };
+    }),
   }));
 }
 
-async function runUploadQueue() {
-  if (queueRunning) return;
-  queueRunning = true;
-  const overwriteAllBatchKeys = new Set<string>();
-  const dirsToRefresh = new Map<string, { hostId: string; dir: string }>();
-
-  try {
-    for (;;) {
-      const state = useSftpStore.getState();
-      // Process oldest queued task first (uploads are prepended newest-first).
-      const queuedList = state.uploads.filter((u) => u.status === "queued");
-      const next = queuedList[queuedList.length - 1];
-      if (!next) {
-        break;
+function ensureRemoteDirectory(hostId: string, remoteDir: string): Promise<void> {
+  const key = `${hostId}::${remoteDir}`;
+  const existing = ensuredRemoteDirs.get(key);
+  if (existing) return existing;
+  const p = api.sftp
+    .mkdir(hostId, remoteDir, true)
+    .then(() => undefined)
+    .catch((err) => {
+      // 409 means the directory already exists.
+      if (err instanceof ApiError && err.status === 409) {
+        return;
       }
+      ensuredRemoteDirs.delete(key);
+      throw err;
+    });
+  ensuredRemoteDirs.set(key, p);
+  return p;
+}
 
-      const file = pendingFiles.get(next.id);
-      if (!file) {
-        taskSurfaceIds.delete(next.id);
-        updateTask(next.id, { status: "error", error: "找不到本地檔案參考" });
-        continue;
-      }
-
-      const batchKey = `${next.hostId}::${next.dir}`;
-      let useOverwrite = overwriteAllBatchKeys.has(batchKey);
-      let finished = false;
-
-      while (!finished) {
-        updateTask(next.id, {
+function claimNextQueuedUpload(): UploadTask | null {
+  let claimed: UploadTask | null = null;
+  useSftpStore.setState((s) => {
+    for (let i = s.uploads.length - 1; i >= 0; i--) {
+      if (s.uploads[i].status === "queued") {
+        const target = s.uploads[i];
+        claimed = target;
+        inFlightUploadIds.add(target.id);
+        const copy = [...s.uploads];
+        copy[i] = {
+          ...target,
           status: "uploading",
           loadedBytes: 0,
           percent: 0,
           error: undefined,
-        });
-
-        let lastPercent = -1;
-        let lastTime = 0;
-
-        const req = api.sftp.uploadFile(
-          next.hostId,
-          next.dir,
-          file,
-          useOverwrite,
-          (loaded, total) => {
-            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 100;
-            const now = Date.now();
-            if (pct !== lastPercent || now - lastTime >= 80 || pct === 100) {
-              lastPercent = pct;
-              lastTime = now;
-              updateTask(next.id, {
-                loadedBytes: loaded,
-                totalBytes: total || file.size,
-                percent: pct,
-              });
-            }
-          }
-        );
-
-        activeAborts.set(next.id, req.abort);
-        try {
-          await req.promise;
-          activeAborts.delete(next.id);
-          pendingFiles.delete(next.id);
-          taskSurfaceIds.delete(next.id);
-          updateTask(next.id, {
-            status: "done",
-            loadedBytes: file.size,
-            percent: 100,
-          });
-          dirsToRefresh.set(`${next.hostId}::${next.dir}`, {
-            hostId: next.hostId,
-            dir: next.dir,
-          });
-          finished = true;
-        } catch (err) {
-          activeAborts.delete(next.id);
-
-          if (err instanceof UploadAbortedError) {
-            pendingFiles.delete(next.id);
-            taskSurfaceIds.delete(next.id);
-            updateTask(next.id, { status: "canceled" });
-            finished = true;
-            continue;
-          }
-
-          if (err instanceof ApiError && err.status === 409 && !useOverwrite) {
-            updateTask(next.id, { status: "conflict" });
-            const curState = useSftpStore.getState();
-            const remaining = curState.uploads.filter((u) => u.status === "queued").length;
-            const requestedSurfaceId = taskSurfaceIds.get(next.id) ?? "sidebar";
-            const targetSurfaceId = resolveConflictTargetSurface(
-              requestedSurfaceId,
-              curState.mountedSurfaces
-            );
-
-            const choice: ConflictChoice = targetSurfaceId
-              ? await new Promise<ConflictChoice>((resolve) => {
-                  useSftpStore.setState({
-                    conflictPrompt: {
-                      taskId: next.id,
-                      fileName: next.fileName,
-                      dir: next.dir,
-                      remainingCount: remaining,
-                      surfaceId: targetSurfaceId,
-                      resolve,
-                    },
-                  });
-                })
-              : "skip";
-
-            if (choice === "overwrite_all") {
-              overwriteAllBatchKeys.add(batchKey);
-              useOverwrite = true;
-              continue;
-            }
-            if (choice === "overwrite") {
-              useOverwrite = true;
-              continue;
-            }
-
-            pendingFiles.delete(next.id);
-            taskSurfaceIds.delete(next.id);
-            updateTask(next.id, { status: "skipped" });
-            finished = true;
-            continue;
-          }
-
-          updateTask(next.id, {
-            status: "error",
-            error: err instanceof Error ? err.message : "上傳失敗",
-          });
-          finished = true;
-        }
+        };
+        return { uploads: copy };
       }
     }
-  } finally {
-    queueRunning = false;
-    const cur = useSftpStore.getState();
-    for (const target of dirsToRefresh.values()) {
-      if (shouldRefreshDirOnUploadFinish(cur.viewsByHost, target.hostId, target.dir)) {
-        void cur.fetchDir(target.hostId, target.dir);
+    return s;
+  });
+  return claimed;
+}
+
+function promptUploadConflictSerialized(
+  task: UploadTask,
+  batchKey: string
+): Promise<ConflictChoice> {
+  let resolveOuter!: (choice: ConflictChoice) => void;
+  const resultPromise = new Promise<ConflictChoice>((resolve) => {
+    resolveOuter = resolve;
+  });
+
+  // Register a resolver for the whole lifetime of this chain entry so
+  // cancelUpload can settle the worker immediately even while the task is
+  // still waiting behind another conflict prompt.
+  conflictChainPendingIds.add(task.id);
+  pendingConflictResolvers.set(task.id, (choice) => resolveOuter(choice));
+
+  const run = conflictPromptChain.then(async () => {
+    try {
+      if (canceledUploadIds.has(task.id)) {
+        resolveOuter("skip");
+        return;
       }
+      if (overwriteAllBatchKeys.has(batchKey)) {
+        resolveOuter("overwrite_all");
+        return;
+      }
+      updateTask(task.id, { status: "conflict" });
+      const curState = useSftpStore.getState();
+      const remaining = curState.uploads.filter(
+        (u) => u.status === "queued" || u.status === "conflict"
+      ).length;
+      const requestedSurfaceId = taskSurfaceIds.get(task.id) ?? "sidebar";
+      const targetSurfaceId = resolveConflictTargetSurface(
+        requestedSurfaceId,
+        curState.mountedSurfaces
+      );
+      const choice: ConflictChoice = targetSurfaceId
+        ? await new Promise<ConflictChoice>((resolve) => {
+            useSftpStore.setState({
+              conflictPrompt: {
+                taskId: task.id,
+                fileName: task.fileName,
+                dir: task.dir,
+                remainingCount: Math.max(0, remaining - 1),
+                surfaceId: targetSurfaceId,
+                resolve,
+              },
+            });
+          })
+        : "skip";
+      resolveOuter(choice);
+    } catch {
+      // Never leave the worker awaiting a prompt that can no longer appear.
+      resolveOuter("skip");
+    } finally {
+      conflictChainPendingIds.delete(task.id);
+      pendingConflictResolvers.delete(task.id);
+      // The worker may already have consumed the cancellation while this
+      // chain entry was still queued. Only drop the marker once both sides
+      // are done with it.
+      if (!inFlightUploadIds.has(task.id)) {
+        canceledUploadIds.delete(task.id);
+      }
+    }
+  });
+
+  // Keep the serialization chain usable even if a callback fails.
+  conflictPromptChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+
+  return resultPromise;
+}
+
+function scheduleUploadWorkers() {
+  while (activeUploadWorkers < UPLOAD_CONCURRENCY) {
+    const next = claimNextQueuedUpload();
+    if (!next) break;
+    activeUploadWorkers += 1;
+    void runUploadWorker(next);
+  }
+}
+
+async function runUploadWorker(initialTask: UploadTask) {
+  let current: UploadTask | null = initialTask;
+  try {
+    while (current) {
+      const finishedTaskId = current.id;
+      try {
+        await processSingleUploadTask(current);
+      } finally {
+        inFlightUploadIds.delete(finishedTaskId);
+        if (
+          canceledUploadIds.has(finishedTaskId) &&
+          !conflictChainPendingIds.has(finishedTaskId)
+        ) {
+          canceledUploadIds.delete(finishedTaskId);
+        }
+      }
+      current = claimNextQueuedUpload();
+    }
+  } finally {
+    activeUploadWorkers -= 1;
+    if (activeUploadWorkers === 0) {
+      overwriteAllBatchKeys.clear();
+      ensuredRemoteDirs.clear();
+      const cur = useSftpStore.getState();
+      const targets = Array.from(uploadDirsToRefresh.values());
+      uploadDirsToRefresh.clear();
+      for (const target of targets) {
+        if (shouldRefreshDirOnUploadFinish(cur.viewsByHost, target.hostId, target.dir)) {
+          void cur.fetchDir(target.hostId, target.dir);
+        }
+      }
+      // In case a new upload was queued right as the last worker exited.
+      if (cur.uploads.some((u) => u.status === "queued")) {
+        scheduleUploadWorkers();
+      }
+    }
+  }
+}
+
+async function processSingleUploadTask(task: UploadTask) {
+  if (canceledUploadIds.has(task.id)) {
+    pendingFiles.delete(task.id);
+    taskSurfaceIds.delete(task.id);
+    updateTask(task.id, { status: "canceled" });
+    return;
+  }
+
+  const file = pendingFiles.get(task.id);
+  if (!file) {
+    taskSurfaceIds.delete(task.id);
+    if (canceledUploadIds.has(task.id)) {
+      updateTask(task.id, { status: "canceled" });
+    } else {
+      updateTask(task.id, { status: "error", error: "找不到本地檔案參考" });
+    }
+    return;
+  }
+
+  const targetDir = joinPosixSubdir(task.dir, task.relativeDir);
+  const batchKey = `${task.hostId}::${task.dir}`;
+
+  if (task.relativeDir) {
+    try {
+      await ensureRemoteDirectory(task.hostId, targetDir);
+    } catch (err) {
+      if (canceledUploadIds.has(task.id)) {
+        updateTask(task.id, { status: "canceled" });
+        return;
+      }
+      updateTask(task.id, {
+        status: "error",
+        error: err instanceof Error ? `建立子目錄失敗：${err.message}` : "建立子目錄失敗",
+      });
+      return;
+    }
+    if (canceledUploadIds.has(task.id)) {
+      pendingFiles.delete(task.id);
+      taskSurfaceIds.delete(task.id);
+      updateTask(task.id, { status: "canceled" });
+      return;
+    }
+  }
+
+  let useOverwrite = overwriteAllBatchKeys.has(batchKey);
+  let finished = false;
+
+  while (!finished) {
+    if (canceledUploadIds.has(task.id)) {
+      pendingFiles.delete(task.id);
+      taskSurfaceIds.delete(task.id);
+      updateTask(task.id, { status: "canceled" });
+      return;
+    }
+
+    updateTask(task.id, {
+      status: "uploading",
+      loadedBytes: 0,
+      percent: 0,
+      error: undefined,
+    });
+
+    let lastPercent = -1;
+    let lastTime = 0;
+
+    const req = api.sftp.uploadFile(
+      task.hostId,
+      targetDir,
+      file,
+      useOverwrite,
+      (loaded, total) => {
+        if (canceledUploadIds.has(task.id)) return;
+        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 100;
+        const now = Date.now();
+        if (pct !== lastPercent || now - lastTime >= 80 || pct === 100) {
+          lastPercent = pct;
+          lastTime = now;
+          updateTask(task.id, {
+            loadedBytes: loaded,
+            totalBytes: total || file.size,
+            percent: pct,
+          });
+        }
+      }
+    );
+
+    activeAborts.set(task.id, req.abort);
+    if (canceledUploadIds.has(task.id)) {
+      req.abort();
+    }
+    try {
+      await req.promise;
+      activeAborts.delete(task.id);
+      pendingFiles.delete(task.id);
+      taskSurfaceIds.delete(task.id);
+      if (canceledUploadIds.has(task.id)) {
+        updateTask(task.id, { status: "canceled" });
+        finished = true;
+        continue;
+      }
+      updateTask(task.id, {
+        status: "done",
+        loadedBytes: file.size,
+        percent: 100,
+      });
+      uploadDirsToRefresh.set(`${task.hostId}::${task.dir}`, {
+        hostId: task.hostId,
+        dir: task.dir,
+      });
+      finished = true;
+    } catch (err) {
+      activeAborts.delete(task.id);
+
+      if (err instanceof UploadAbortedError || canceledUploadIds.has(task.id)) {
+        pendingFiles.delete(task.id);
+        taskSurfaceIds.delete(task.id);
+        updateTask(task.id, { status: "canceled" });
+        finished = true;
+        continue;
+      }
+
+      if (err instanceof ApiError && err.status === 409 && !useOverwrite) {
+        const choice = await promptUploadConflictSerialized(task, batchKey);
+        if (canceledUploadIds.has(task.id)) {
+          pendingFiles.delete(task.id);
+          taskSurfaceIds.delete(task.id);
+          updateTask(task.id, { status: "canceled" });
+          finished = true;
+          continue;
+        }
+
+        if (choice === "overwrite_all") {
+          overwriteAllBatchKeys.add(batchKey);
+          useOverwrite = true;
+          continue;
+        }
+        if (choice === "overwrite") {
+          useOverwrite = true;
+          continue;
+        }
+
+        pendingFiles.delete(task.id);
+        taskSurfaceIds.delete(task.id);
+        updateTask(task.id, { status: "skipped" });
+        finished = true;
+        continue;
+      }
+
+      updateTask(task.id, {
+        status: "error",
+        error: err instanceof Error ? err.message : "上傳失敗",
+      });
+      finished = true;
     }
   }
 }
