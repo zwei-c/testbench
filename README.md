@@ -103,7 +103,7 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.5`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.3.6`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

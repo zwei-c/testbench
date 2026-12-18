@@ -8,6 +8,15 @@
 
 ---
 
+## [0.3.6] - 2026-12-18
+
+### 改善與修正
+- **修正 RDP 連線卡在「連線中…」**：`EmbedManager.Open` 不再於 `OpenView` 完成後廣播過期的 `connecting` 狀態或回傳舊狀態；當 `OnConnected`／`OnLoginComplete` 提早觸發時，HTTP 回應與事件匯流排皆會反映最新 session 狀態，並確保狀態事件依序送出。
+- **RDP 狀態事件排序**：`Open`、`OnEvent`、視窗模式切換與關閉流程統一在狀態鎖內廣播事件，避免並發事件覆蓋最新狀態；新增對應回歸測試。
+- **文件與維護**：更新 `Makefile`、`internal/version/version.go`、`cmd/desktop/winres/winres.json`、`.github/workflows/build.yml`、`web/package.json`、`web/package-lock.json`、`README.md` 與 `CHANGELOG.md` 至 `0.3.6`。
+
+---
+
 ## [0.3.5] - 2026-12-15
 
 ### 新增

@@ -409,14 +409,25 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		return EmbedSessionInfo{}, context.Canceled
 	}
 
+	// Publish the latest session state (not the earlier "connecting" snapshot):
+	// OnConnected/OnLoginComplete may already have fired while OpenView was
+	// running. Broadcasting a stale "connecting" here would overwrite the
+	// active state in the frontend with no later event to recover from.
+	m.mu.Lock()
+	if cur, ok := m.sessions[req.PanelID]; ok && cur == sess {
+		info = sess.info
+		m.broadcastLocked(EmbedStatusEvent{
+			PanelID:        info.PanelID,
+			HostID:         info.HostID,
+			State:          info.State,
+			WindowMode:     info.WindowMode,
+			Error:          info.Error,
+			DisconnectCode: info.DisconnectCode,
+		})
+	}
+	m.mu.Unlock()
 	pmu.Unlock()
 
-	m.broadcast(EmbedStatusEvent{
-		PanelID:    info.PanelID,
-		HostID:     info.HostID,
-		State:      info.State,
-		WindowMode: info.WindowMode,
-	})
 	return info, nil
 }
 
@@ -536,9 +547,9 @@ func (m *EmbedManager) SetWindowMode(panelID string, mode WindowMode, seq uint64
 		Error:          info.Error,
 		DisconnectCode: info.DisconnectCode,
 	}
+	m.broadcastLocked(ev)
 	m.mu.Unlock()
 
-	m.broadcast(ev)
 	return info, nil
 }
 
@@ -599,9 +610,9 @@ func (m *EmbedManager) SetWindowModeWithHWND(panelID string, mode WindowMode, ta
 		Error:          info.Error,
 		DisconnectCode: info.DisconnectCode,
 	}
+	m.broadcastLocked(ev)
 	m.mu.Unlock()
 
-	m.broadcast(ev)
 	return nil
 }
 
@@ -668,6 +679,14 @@ func (m *EmbedManager) closeInternal(panelID string, broadcastDisconnect bool) e
 		sess.forwarder = nil
 		sess.jumpHandle = nil
 	}
+	if ok && broadcastDisconnect {
+		m.broadcastLocked(EmbedStatusEvent{
+			PanelID:    panelID,
+			HostID:     hostID,
+			State:      "disconnected",
+			WindowMode: WindowModeEmbedded,
+		})
+	}
 	m.mu.Unlock()
 
 	if m.backend != nil && m.backend.Supported() {
@@ -681,14 +700,6 @@ func (m *EmbedManager) closeInternal(panelID string, broadcastDisconnect bool) e
 	}
 	if !ok {
 		return store.ErrNotFound
-	}
-	if broadcastDisconnect {
-		m.broadcast(EmbedStatusEvent{
-			PanelID:    panelID,
-			HostID:     hostID,
-			State:      "disconnected",
-			WindowMode: WindowModeEmbedded,
-		})
 	}
 	return nil
 }
@@ -731,6 +742,14 @@ func (m *EmbedManager) CloseAll() {
 		s.jumpHandle = nil
 	}
 	clear(m.sessions)
+	for _, item := range list {
+		m.broadcastLocked(EmbedStatusEvent{
+			PanelID:    item.panelID,
+			HostID:     item.hostID,
+			State:      "disconnected",
+			WindowMode: WindowModeEmbedded,
+		})
+	}
 	m.mu.Unlock()
 
 	if m.backend != nil && m.backend.Supported() {
@@ -743,12 +762,6 @@ func (m *EmbedManager) CloseAll() {
 		if item.jh != nil {
 			item.jh.Release()
 		}
-		m.broadcast(EmbedStatusEvent{
-			PanelID:    item.panelID,
-			HostID:     item.hostID,
-			State:      "disconnected",
-			WindowMode: WindowModeEmbedded,
-		})
 	}
 }
 
@@ -825,6 +838,9 @@ func (m *EmbedManager) handleSessionEvent(sess *embedSession, state, errMsg stri
 			shouldPub = true
 		}
 	}
+	if shouldPub {
+		m.broadcastLocked(ev)
+	}
 	m.mu.Unlock()
 
 	if fwd != nil {
@@ -832,9 +848,6 @@ func (m *EmbedManager) handleSessionEvent(sess *embedSession, state, errMsg stri
 	}
 	if jh != nil {
 		jh.Release()
-	}
-	if shouldPub {
-		m.broadcast(ev)
 	}
 	return shouldPub
 }
@@ -863,16 +876,22 @@ func (m *EmbedManager) handleWindowModeChange(sess *embedSession, mode WindowMod
 			shouldPub = true
 		}
 	}
-	m.mu.Unlock()
-
 	if shouldPub {
-		m.broadcast(ev)
+		m.broadcastLocked(ev)
 	}
+	m.mu.Unlock()
 }
 
 func (m *EmbedManager) broadcast(ev EmbedStatusEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.broadcastLocked(ev)
+}
+
+// broadcastLocked delivers ev to subscribers while m.mu is held. Keeping the
+// send under the same lock as the state mutation preserves event order across
+// concurrent Open/OnEvent callbacks.
+func (m *EmbedManager) broadcastLocked(ev EmbedStatusEvent) {
 	for _, ch := range m.subs {
 		select {
 		case ch <- ev:

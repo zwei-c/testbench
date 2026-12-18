@@ -1237,3 +1237,57 @@ func TestEmbedManagerWebPopoutSeqAndSurfaceIsolation(t *testing.T) {
 		t.Fatalf("expected resumed main bounds applied, got %+v", gotBounds)
 	}
 }
+
+func TestEmbedManagerOpenReturnsLatestStateWhenConnectedFiresDuringOpen(t *testing.T) {
+	ctx := context.Background()
+	st, cipher, sshMgr, rdpHost, _ := setupEmbedTestEnv(t)
+	_ = cipher
+
+	backend := newFakeEmbedBackend()
+	backend.onOpenView = func(params EmbedViewParams) error {
+		// Simulate OnLoginComplete firing before OpenView returns.
+		params.OnEvent("active", "", 0)
+		return nil
+	}
+
+	mgr := NewEmbedManagerWithBackend(st, cipher, sshMgr, slog.New(slog.DiscardHandler), backend)
+	t.Cleanup(mgr.CloseAll)
+
+	evCh, unsub := mgr.Subscribe()
+	defer unsub()
+
+	info, err := mgr.Open(ctx, EmbedOpenRequest{
+		PanelID: "rdp-fast-connect",
+		HostID:  rdpHost.ID,
+		Bounds: EmbedBounds{
+			X: 0, Y: 0, Width: 800, Height: 600,
+			ViewportWidth: 1200, ViewportHeight: 800, Visible: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EmbedManager.Open failed: %v", err)
+	}
+	if info.State != "active" {
+		t.Fatalf("expected Open to return latest state active, got %q", info.State)
+	}
+
+	// No stale "connecting" event may be published after the active transition.
+	timeout := time.After(200 * time.Millisecond)
+	sawActive := false
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.State == "connecting" && sawActive {
+				t.Fatalf("received stale connecting event after active: %+v", ev)
+			}
+			if ev.State == "active" {
+				sawActive = true
+			}
+		case <-timeout:
+			if !sawActive {
+				t.Fatal("expected at least one active status event")
+			}
+			return
+		}
+	}
+}
