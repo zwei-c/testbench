@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -33,7 +33,7 @@ jobs:
           cache: true
 
       - name: Install frontend dependencies
-        working-directory: web
+        working-directory: frontend
         run: npm ci
 
       - name: Run frontend tests & build assets
@@ -49,21 +49,38 @@ jobs:
           make vet
           make vet-windows
 
+      - name: Verify generated Wails bindings are current
+        run: |
+          make bindings
+          git diff --exit-code -- frontend/bindings
+
+      - name: Clean Cut regression guard
+        run: |
+          ! grep -rIn --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
+            --exclude-dir=bindings --exclude-dir=.spike --exclude-dir=.agents --exclude-dir=.github \
+            --exclude='*.md' --exclude='*.test.ts' --exclude='go.sum' \
+            -E 'wails/v2|go-webview2|X-Testbench-Token|window\.go|wailsrt\.|__TESTBENCH|RuntimeInjectConfig|wailsWindow|findMainWindowHWND|internal/server|internal/updater|cmd/desktop|fetch\(|new WebSocket|EventSource\(|"/api/|"/ws/' .
+
       - name: Resolve build version
         id: ver
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=0.3.6" >> "$GITHUB_OUTPUT"
+            echo "version=0.4.0" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Windows desktop executable
+      - name: Stamp Windows resource version
+        run: python3 scripts/stamp-windows-version.py "${{ steps.ver.outputs.version }}"
+
+      - name: Build Windows desktop executable (Wails v3)
         run: make build-windows-bin VERSION=${{ steps.ver.outputs.version }}
 
-      - name: Generate SHA256 checksums
+      - name: Name release asset and generate SHA256 checksums
         working-directory: bin
-        run: sha256sum testbench.exe > SHA256SUMS.txt
+        run: |
+          cp testbench.exe testbench-windows-amd64.exe
+          sha256sum testbench-windows-amd64.exe > SHA256SUMS.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -71,7 +88,7 @@ jobs:
           name: testbench-${{ github.ref_name }}
           retention-days: 7
           path: |
-            bin/testbench.exe
+            bin/testbench-windows-amd64.exe
             bin/SHA256SUMS.txt
 
   release:
@@ -92,5 +109,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/testbench.exe
+            dist/testbench-windows-amd64.exe
             dist/SHA256SUMS.txt

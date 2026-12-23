@@ -96,7 +96,7 @@ type SessionInfo struct {
 	CloseTracking string `json:"close_tracking,omitempty"`
 }
 
-// Event is pushed over SSE whenever an external edit session changes state.
+// Event is pushed as a Wails event whenever an external edit session changes state.
 type Event struct {
 	Type    string      `json:"type"`
 	Session SessionInfo `json:"session"`

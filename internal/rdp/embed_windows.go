@@ -95,10 +95,10 @@ const (
 	oleiVerbInPlaceActivate = -5
 	oleCloseNoSave          = 1
 
-	eventSystemMinimizeStart   = 0x0016
-	eventSystemMinimizeEnd     = 0x0017
-	eventObjectLocationChange  = 0x800B
-	winEventOutOfContext       = 0x0000
+	eventSystemMinimizeStart  = 0x0016
+	eventSystemMinimizeEnd    = 0x0017
+	eventObjectLocationChange = 0x800B
+	winEventOutOfContext      = 0x0000
 
 	dispEUnknownName = 0x80020006
 
@@ -118,11 +118,11 @@ var (
 	procCoTaskMemAlloc  = ole32DLL.NewProc("CoTaskMemAlloc")
 	procCoTaskMemFree   = ole32DLL.NewProc("CoTaskMemFree")
 
-	procRegisterClassExW        = user32.NewProc("RegisterClassExW")
-	procUnregisterClassW        = user32.NewProc("UnregisterClassW")
-	procCreateWindowExW         = user32.NewProc("CreateWindowExW")
-	procDestroyWindow           = user32.NewProc("DestroyWindow")
-	procShowWindow              = user32.NewProc("ShowWindow")
+	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW      = user32.NewProc("UnregisterClassW")
+	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
+	procDestroyWindow         = user32.NewProc("DestroyWindow")
+	procShowWindow            = user32.NewProc("ShowWindow")
 	procSetWindowPos          = user32.NewProc("SetWindowPos")
 	procGetWindowLongPtrW     = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW     = user32.NewProc("SetWindowLongPtrW")
@@ -131,48 +131,46 @@ var (
 	procAdjustWindowRectEx    = user32.NewProc("AdjustWindowRectEx")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
 	procRedrawWindow          = user32.NewProc("RedrawWindow")
-	procGetClientRect           = user32.NewProc("GetClientRect")
-	procClientToScreen          = user32.NewProc("ClientToScreen")
-	procGetMessageW             = user32.NewProc("GetMessageW")
-	procPeekMessageW            = user32.NewProc("PeekMessageW")
-	procTranslateMessage        = user32.NewProc("TranslateMessage")
-	procDispatchMessageW        = user32.NewProc("DispatchMessageW")
-	procPostMessageW            = user32.NewProc("PostMessageW")
-	procPostThreadMessageW      = user32.NewProc("PostThreadMessageW")
-	procPostQuitMessage         = user32.NewProc("PostQuitMessage")
-	procDefWindowProcW          = user32.NewProc("DefWindowProcW")
-	procEnumWindows             = user32.NewProc("EnumWindows")
-	procGetWindowThreadProcID   = user32.NewProc("GetWindowThreadProcessId")
-	procIsWindowVisible         = user32.NewProc("IsWindowVisible")
-	procGetWindow               = user32.NewProc("GetWindow")
-	procGetWindowTextW          = user32.NewProc("GetWindowTextW")
-	procIsIconic                = user32.NewProc("IsIconic")
-	procSetWinEventHook         = user32.NewProc("SetWinEventHook")
-	procUnhookWinEvent          = user32.NewProc("UnhookWinEvent")
-	procSetWindowsHookExW       = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx     = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx          = user32.NewProc("CallNextHookEx")
-	procGetForegroundWindow     = user32.NewProc("GetForegroundWindow")
-	procIsChild                 = user32.NewProc("IsChild")
-	procGetAsyncKeyState        = user32.NewProc("GetAsyncKeyState")
-	procCreateSolidBrush        = gdi32.NewProc("CreateSolidBrush")
-	procDeleteObject            = gdi32.NewProc("DeleteObject")
-	procGetCurrentProcessId     = k32.NewProc("GetCurrentProcessId")
-	procGetModuleHandleW        = k32.NewProc("GetModuleHandleW")
+	procGetClientRect         = user32.NewProc("GetClientRect")
+	procClientToScreen        = user32.NewProc("ClientToScreen")
+	procGetMessageW           = user32.NewProc("GetMessageW")
+	procPeekMessageW          = user32.NewProc("PeekMessageW")
+	procTranslateMessage      = user32.NewProc("TranslateMessage")
+	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
+	procPostMessageW          = user32.NewProc("PostMessageW")
+	procPostThreadMessageW    = user32.NewProc("PostThreadMessageW")
+	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
+	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
+	procGetWindowThreadProcID = user32.NewProc("GetWindowThreadProcessId")
+	procIsWindowVisible       = user32.NewProc("IsWindowVisible")
+	procGetWindow             = user32.NewProc("GetWindow")
+	procIsIconic              = user32.NewProc("IsIconic")
+	procSetWinEventHook       = user32.NewProc("SetWinEventHook")
+	procUnhookWinEvent        = user32.NewProc("UnhookWinEvent")
+	procSetWindowsHookExW     = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx   = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx        = user32.NewProc("CallNextHookEx")
+	procGetForegroundWindow   = user32.NewProc("GetForegroundWindow")
+	procIsChild               = user32.NewProc("IsChild")
+	procGetAsyncKeyState      = user32.NewProc("GetAsyncKeyState")
+	procCreateSolidBrush      = gdi32.NewProc("CreateSolidBrush")
+	procDeleteObject          = gdi32.NewProc("DeleteObject")
+	procGetCurrentProcessId   = k32.NewProc("GetCurrentProcessId")
+	procGetModuleHandleW      = k32.NewProc("GetModuleHandleW")
 )
 
 var (
-	iidIOleObject         = ole.NewGUID("{00000112-0000-0000-C000-000000000046}")
-	iidIOleInPlaceObject  = ole.NewGUID("{00000113-0000-0000-C000-000000000046}")
-	iidIOleWindow         = ole.NewGUID("{00000114-0000-0000-C000-000000000046}")
-	iidIOleInPlaceUIWin   = ole.NewGUID("{00000115-0000-0000-C000-000000000046}")
-	iidIOleInPlaceFrame   = ole.NewGUID("{00000116-0000-0000-C000-000000000046}")
-	iidIOleClientSite     = ole.NewGUID("{00000118-0000-0000-C000-000000000046}")
-	iidIOleInPlaceSite    = ole.NewGUID("{00000119-0000-0000-C000-000000000046}")
+	iidIOleObject             = ole.NewGUID("{00000112-0000-0000-C000-000000000046}")
+	iidIOleInPlaceObject      = ole.NewGUID("{00000113-0000-0000-C000-000000000046}")
+	iidIOleWindow             = ole.NewGUID("{00000114-0000-0000-C000-000000000046}")
+	iidIOleInPlaceUIWin       = ole.NewGUID("{00000115-0000-0000-C000-000000000046}")
+	iidIOleInPlaceFrame       = ole.NewGUID("{00000116-0000-0000-C000-000000000046}")
+	iidIOleClientSite         = ole.NewGUID("{00000118-0000-0000-C000-000000000046}")
+	iidIOleInPlaceSite        = ole.NewGUID("{00000119-0000-0000-C000-000000000046}")
 	iidIMsTscAxEvents         = ole.NewGUID("{336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6}")
 	iidIMsTscNonScript        = ole.NewGUID("{C1E6743A-41C1-4A74-832A-0DD06C1C7A0E}")
 	iidIMsRdpExtendedSettings = ole.NewGUID("{302D8188-0052-4807-806A-362B628F9AC5}")
-	rdpClientCLSIDs       = []*ole.GUID{
+	rdpClientCLSIDs           = []*ole.GUID{
 		ole.NewGUID("{1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8}"), // MsRdpClient11NotSafeForScripting
 		ole.NewGUID("{A0C63C30-F08D-4AB4-907C-34905D770C7D}"), // MsRdpClient10NotSafeForScripting
 		ole.NewGUID("{8B918B82-7985-4C24-89DF-C33AD2BBFBCD}"), // MsRdpClient9NotSafeForScripting
@@ -276,7 +274,6 @@ var (
 	comInitOnce         sync.Once
 	comWndProc          uintptr
 	comWinEventProc     uintptr
-	comEnumWinProc      uintptr
 	comKeyboardHookProc uintptr
 	comClientSiteVtbl   [9]uintptr
 	comInPlaceSiteVtbl  [15]uintptr
@@ -285,20 +282,14 @@ var (
 
 	staLock      sync.Mutex
 	staViews     = make(map[uintptr]*embeddedView)
-	staHwndViews = make(map[uintptr]*embeddedView)       // keyed by hostHwnd
+	staHwndViews = make(map[uintptr]*embeddedView)        // keyed by hostHwnd
 	staBackends  = make(map[uintptr]*windowsEmbedBackend) // keyed by mainHwnd
-
-	enumWinMu        sync.Mutex
-	enumWinTargetPID uint32
-	enumWinPreferred uintptr
-	enumWinFallback  uintptr
 )
 
 func initStaticCOMTables() {
 	comInitOnce.Do(func() {
 		comWndProc = windows.NewCallback(hostWndProc)
 		comWinEventProc = windows.NewCallback(mainWinEventHookProc)
-		comEnumWinProc = windows.NewCallback(enumMainWindowProc)
 		comKeyboardHookProc = windows.NewCallback(kbdLowLevelHookProc)
 
 		comClientSiteVtbl = [9]uintptr{
@@ -374,15 +365,15 @@ type embeddedView struct {
 	ptrInPlaceFrame uintptr
 	ptrEventSink    uintptr
 
-	refCount      atomic.Int32
-	hostHwnd      uintptr
-	popoutHwnd    uintptr
-	unk           *ole.IUnknown
-	disp          *ole.IDispatch
-	oleObj        *ole.IUnknown
-	inPlaceObj    *ole.IUnknown
-	connPoint     *ole.IConnectionPoint
-	adviseCookie  uint32
+	refCount     atomic.Int32
+	hostHwnd     uintptr
+	popoutHwnd   uintptr
+	unk          *ole.IUnknown
+	disp         *ole.IDispatch
+	oleObj       *ole.IUnknown
+	inPlaceObj   *ole.IUnknown
+	connPoint    *ole.IConnectionPoint
+	adviseCookie uint32
 
 	bounds         EmbedBounds
 	embeddedBounds EmbedBounds
@@ -390,17 +381,17 @@ type embeddedView struct {
 	lastDeskH      int32
 	connectedAt    time.Time
 	windowMode     WindowMode
-	panelOccluded bool
-	state         string
-	readyToShow   bool
-	ownerAttached bool
-	shown         bool
-	resizeTimer   *time.Timer
-	activeTimer   *time.Timer
-	closeTimer    *time.Timer
-	finishTimer   *time.Timer
-	closing       atomic.Bool
-	destroyed     atomic.Bool
+	panelOccluded  bool
+	state          string
+	readyToShow    bool
+	ownerAttached  bool
+	shown          bool
+	resizeTimer    *time.Timer
+	activeTimer    *time.Timer
+	closeTimer     *time.Timer
+	finishTimer    *time.Timer
+	closing        atomic.Bool
+	destroyed      atomic.Bool
 }
 
 func (v *embeddedView) releaseRef() int32 {
@@ -514,6 +505,16 @@ func (b *windowsEmbedBackend) Supported() bool {
 	return true
 }
 
+// SetMainWindowHWND gives the backend the explicit Wails main window handle
+// and starts the STA hook loop for it.
+func (b *windowsEmbedBackend) SetMainWindowHWND(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	b.mainHwnd.Store(hwnd)
+	b.ensureHookLoop()
+}
+
 func (b *windowsEmbedBackend) ensureHookLoop() {
 	initStaticCOMTables()
 
@@ -526,7 +527,7 @@ func (b *windowsEmbedBackend) ensureHookLoop() {
 		}
 		return
 	}
-	mainHwnd := findMainWindowHWND()
+	mainHwnd := b.mainHwnd.Load()
 	if mainHwnd == 0 {
 		b.hookMu.Unlock()
 		return
@@ -844,12 +845,7 @@ func (b *windowsEmbedBackend) OpenView(params EmbedViewParams) error {
 	}
 	b.ensureHookLoop()
 	if b.mainHwnd.Load() == 0 {
-		if hwnd := findMainWindowHWND(); hwnd != 0 {
-			b.mainHwnd.Store(hwnd)
-		}
-	}
-	if b.mainHwnd.Load() == 0 {
-		return fmt.Errorf("cannot locate Testbench main window handle")
+		return fmt.Errorf("Testbench main window handle has not been provided yet")
 	}
 
 	b.mu.Lock()
@@ -1110,15 +1106,15 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	}
 
 	v := &embeddedView{
-		backend:    b,
-		worker:     w,
-		params:     params,
-		comBlock:   comBlock,
+		backend:        b,
+		worker:         w,
+		params:         params,
+		comBlock:       comBlock,
 		hostHwnd:       hostHwnd,
 		bounds:         params.Bounds,
 		embeddedBounds: params.Bounds,
 		windowMode:     WindowModeEmbedded,
-		state:      "connecting",
+		state:          "connecting",
 	}
 	v.refCount.Store(1)
 	w.view = v
@@ -1995,59 +1991,6 @@ func logWin32CallbackPanic(name string, r any) {
 	slog.Default().Error("embedded rdp Win32/COM callback panic", "callback", name, "panic", r, "stack", string(debug.Stack()))
 }
 
-func enumMainWindowProc(hwnd uintptr, _ uintptr) (ret uintptr) {
-	defer func() {
-		if r := recover(); r != nil {
-			ret = 1
-			logWin32CallbackPanic("enumMainWindowProc", r)
-		}
-	}()
-	var pid uint32
-	_, _, _ = procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid != enumWinTargetPID {
-		return 1
-	}
-	vis, _, _ := procIsWindowVisible.Call(hwnd)
-	if vis == 0 {
-		return 1
-	}
-	owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
-	if owner != 0 {
-		return 1
-	}
-	clsBuf := make([]uint16, 128)
-	cn, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
-	if cn > 0 && windows.UTF16ToString(clsBuf[:cn]) == embeddedRDPHostClass {
-		return 1
-	}
-	buf := make([]uint16, 128)
-	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	title := windows.UTF16ToString(buf[:n])
-	if title == "Testbench" {
-		enumWinPreferred = hwnd
-		return 0
-	}
-	if enumWinFallback == 0 {
-		enumWinFallback = hwnd
-	}
-	return 1
-}
-
-func findMainWindowHWND() uintptr {
-	initStaticCOMTables()
-	enumWinMu.Lock()
-	defer enumWinMu.Unlock()
-
-	enumWinTargetPID = getCurrentPID()
-	enumWinPreferred = 0
-	enumWinFallback = 0
-	_, _, _ = procEnumWindows.Call(comEnumWinProc, 0)
-	if enumWinPreferred != 0 {
-		return enumWinPreferred
-	}
-	return enumWinFallback
-}
-
 func lookupView(this uintptr) *embeddedView {
 	staLock.Lock()
 	v := staViews[this]
@@ -2648,12 +2591,12 @@ func describeRDPDisconnect(disp *ole.IDispatch, code int) string {
 	return fmt.Sprintf("遠端桌面連線已中斷 (code %d)", code)
 }
 
-func retSOK1(_ uintptr) uintptr                            { return uintptr(ole.S_OK) }
-func retSOK2(_, _ uintptr) uintptr                         { return uintptr(ole.S_OK) }
-func retSOK3(_, _, _ uintptr) uintptr                      { return uintptr(ole.S_OK) }
-func retSOK4(_, _, _, _ uintptr) uintptr                   { return uintptr(ole.S_OK) }
-func retSFalse3(_, _, _ uintptr) uintptr                   { return 1 }
-func retENotImpl1(_ uintptr) uintptr                       { return uintptr(ole.E_NOTIMPL) }
-func retENotImpl2(_, _ uintptr) uintptr                    { return uintptr(ole.E_NOTIMPL) }
-func retENotImpl3(_, _, _ uintptr) uintptr                 { return uintptr(ole.E_NOTIMPL) }
-func retENotImpl4(_, _, _, _ uintptr) uintptr              { return uintptr(ole.E_NOTIMPL) }
+func retSOK1(_ uintptr) uintptr               { return uintptr(ole.S_OK) }
+func retSOK2(_, _ uintptr) uintptr            { return uintptr(ole.S_OK) }
+func retSOK3(_, _, _ uintptr) uintptr         { return uintptr(ole.S_OK) }
+func retSOK4(_, _, _, _ uintptr) uintptr      { return uintptr(ole.S_OK) }
+func retSFalse3(_, _, _ uintptr) uintptr      { return 1 }
+func retENotImpl1(_ uintptr) uintptr          { return uintptr(ole.E_NOTIMPL) }
+func retENotImpl2(_, _ uintptr) uintptr       { return uintptr(ole.E_NOTIMPL) }
+func retENotImpl3(_, _, _ uintptr) uintptr    { return uintptr(ole.E_NOTIMPL) }
+func retENotImpl4(_, _, _, _ uintptr) uintptr { return uintptr(ole.E_NOTIMPL) }

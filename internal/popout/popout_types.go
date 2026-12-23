@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -79,7 +78,7 @@ type PopoutInfo struct {
 	StartedAt   string `json:"started_at"`
 }
 
-// PopoutEvent is broadcast via SSE when a native popout window or tab opens, updates, focuses, or closes.
+// PopoutEvent is broadcast via Wails events when a native popout window or tab opens, updates, focuses, or closes.
 type PopoutEvent struct {
 	Type        string `json:"type"`
 	PanelID     string `json:"panel_id"`
@@ -95,20 +94,10 @@ type PopoutEvent struct {
 	Dispose     bool   `json:"dispose,omitempty"`
 }
 
-// RuntimeInjectConfig carries loopback API credentials and runtime metadata injected into popout WebView2.
-type RuntimeInjectConfig struct {
-	APIBaseURL string
-	Token      string
-	DataDir    string
-	IsPortable bool
-	Version    string
-	WebViewDir string
-}
-
 // Backend abstracts platform-specific native popout window creation and lifecycle.
 type Backend interface {
 	Supported() bool
-	Open(req OpenRequest, popoutURL string, runtimeCfg RuntimeInjectConfig, onOpened func(hwnd uintptr), onCloseRequested func(), onClosed func()) error
+	Open(req OpenRequest, popoutURL string, onOpened func(hwnd uintptr), onCloseRequested func(), onClosed func()) error
 	Focus(windowID string) error
 	SetTitle(windowID string, title string)
 	InspectCursor() (CursorTarget, error)
@@ -128,11 +117,10 @@ type popoutSession struct {
 	pendingDispose bool
 }
 
-// Manager coordinates native popout windows, multi-tab SSH grouping, xRDP HWND attachment, and SSE lifecycle events.
+// Manager coordinates native popout windows, multi-tab SSH grouping, xRDP HWND attachment, and Wails event lifecycle.
 type Manager struct {
 	backend     Backend
 	embedRdpMgr *rdp.EmbedManager
-	runtimeCfg  RuntimeInjectConfig
 	logger      *slog.Logger
 
 	mu            sync.Mutex
@@ -144,20 +132,15 @@ type Manager struct {
 	nextSubID     uint64
 }
 
-// NewManager constructs a Manager using the native platform backend.
-func NewManager(embedRdpMgr *rdp.EmbedManager, runtimeCfg RuntimeInjectConfig, logger *slog.Logger) *Manager {
-	return NewManagerWithBackend(newPlatformBackend(embedRdpMgr, logger), embedRdpMgr, runtimeCfg, logger)
-}
-
-// NewManagerWithBackend constructs a Manager with a custom backend (intended for testing).
-func NewManagerWithBackend(backend Backend, embedRdpMgr *rdp.EmbedManager, runtimeCfg RuntimeInjectConfig, logger *slog.Logger) *Manager {
+// NewManagerWithBackend constructs a Manager with a backend. The desktop entry
+// point supplies the Wails v3 window backend; tests supply a fake.
+func NewManagerWithBackend(backend Backend, embedRdpMgr *rdp.EmbedManager, logger *slog.Logger) *Manager {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Manager{
 		backend:     backend,
 		embedRdpMgr: embedRdpMgr,
-		runtimeCfg:  runtimeCfg,
 		logger:      logger,
 		windows:     make(map[string]*popoutWindowEntry),
 		panels:      make(map[string]*popoutSession),
@@ -323,7 +306,7 @@ func (m *Manager) Open(_ context.Context, req OpenRequest) (PopoutInfo, error) {
 	m.panels[req.PanelID] = sess
 	m.mu.Unlock()
 
-	popoutURL := buildPopoutURL(m.runtimeCfg.APIBaseURL, req)
+	popoutURL := buildPopoutURL(req)
 
 	onOpened := func(hwnd uintptr) {
 		if req.Kind == KindXRDP && m.embedRdpMgr != nil && hwnd != 0 {
@@ -368,7 +351,7 @@ func (m *Manager) Open(_ context.Context, req OpenRequest) (PopoutInfo, error) {
 		}
 	}
 
-	if err := m.backend.Open(req, popoutURL, m.runtimeCfg, onOpened, onCloseRequested, onClosed); err != nil {
+	if err := m.backend.Open(req, popoutURL, onOpened, onCloseRequested, onClosed); err != nil {
 		m.mu.Lock()
 		if cur, ok := m.windows[windowID]; ok && cur == win {
 			delete(m.windows, windowID)
@@ -709,8 +692,7 @@ func (m *Manager) broadcast(ev PopoutEvent) {
 	}
 }
 
-func buildPopoutURL(apiBaseURL string, req OpenRequest) string {
-	base := strings.TrimRight(apiBaseURL, "/")
+func buildPopoutURL(req OpenRequest) string {
 	q := url.Values{}
 	q.Set("popout", "1")
 	q.Set("kind", string(req.Kind))
@@ -726,5 +708,5 @@ func buildPopoutURL(apiBaseURL string, req OpenRequest) string {
 	if req.SessionID != "" {
 		q.Set("sessionId", req.SessionID)
 	}
-	return base + "/?" + q.Encode()
+	return "/?" + q.Encode()
 }

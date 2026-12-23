@@ -70,7 +70,7 @@ type EmbedSessionInfo struct {
 	StartedAt      string     `json:"started_at"`
 }
 
-// EmbedStatusEvent is broadcast via SSE when an embedded RDP panel changes state.
+// EmbedStatusEvent is broadcast via Wails events when an embedded RDP panel changes state.
 type EmbedStatusEvent struct {
 	PanelID        string     `json:"panel_id"`
 	HostID         string     `json:"host_id"`
@@ -120,7 +120,7 @@ type embedSession struct {
 	openErr    string
 }
 
-// EmbedManager coordinates embedded mstscax.dll panels with SSH jump forwarding and live SSE status updates.
+// EmbedManager coordinates embedded mstscax.dll panels with SSH jump forwarding and Wails status updates.
 type EmbedManager struct {
 	store   *store.Store
 	cipher  *crypto.Cipher
@@ -164,6 +164,23 @@ func NewEmbedManagerWithBackend(
 		panelLocks: make(map[string]*sync.Mutex),
 		sessions:   make(map[string]*embedSession),
 		subs:       make(map[uint64]chan EmbedStatusEvent),
+	}
+}
+
+// mainWindowHWNDSetter is implemented by platform backends that embed their
+// views into a Wails-managed main window HWND.
+type mainWindowHWNDSetter interface {
+	SetMainWindowHWND(hwnd uintptr)
+}
+
+// SetMainWindowHWND supplies the explicit main window handle discovered from
+// Wails v3 (Window.NativeWindow) instead of guessing it from window titles.
+func (m *EmbedManager) SetMainWindowHWND(hwnd uintptr) {
+	if m == nil || hwnd == 0 {
+		return
+	}
+	if setter, ok := m.backend.(mainWindowHWNDSetter); ok {
+		setter.SetMainWindowHWND(hwnd)
 	}
 }
 

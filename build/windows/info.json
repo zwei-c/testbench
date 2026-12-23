@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "0.4.0.0",
+		"product_version": "0.4.0.0"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "0.4.0",
+			"ProductVersion": "0.4.0",
+			"CompanyName": "Testbench",
+			"FileDescription": "Testbench SSH, SFTP, RDP and VNC Workbench",
+			"LegalCopyright": "© 2026, Testbench",
+			"ProductName": "Testbench",
+			"Comments": "Cross-platform lab connection workbench"
+		}
+	}
+}

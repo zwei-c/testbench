@@ -4,7 +4,33 @@
 
 ---
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
+
+### 重大變更（Wails v3 Clean Cut 遷移）
+- **桌面框架由 Wails v2 升級至 Wails v3.1.0**：改用 `application.New`、Wails Services + generated TypeScript bindings、Wails Events、GoStreams、Wails Dialogs/Clipboard/Browser 與 Wails Updater；移除 `cmd/desktop` 舊入口與 `github.com/wailsapp/wails/v2`。
+- **移除 loopback HTTP/SSE/WebSocket 伺服器**：刪除 `internal/server`、認證 token、CORS/Origin 白名單與所有 `/api/*`、`/ws/*` 路徑；前端不再使用 `fetch`、`EventSource` 或 `new WebSocket`，也不再有 `window.go`、Popout runtime injection 或瀏覽器 fallback。
+- **SSH 與 xRDP Popout 改為 Wails v3 原生視窗**：刪除自訂 Win32 + `go-webview2` 的 WebView2 Popout backend、restore guard 與外部連結 bridge；改由 `PopoutService` 建立/焦點/關閉 `WebviewWindow`，以 Wails 視窗事件同步 xRDP 疊加視窗（RDP native popout 仍由 `mstscax` ActiveX host 提供原生獨立視窗）。
+- **RDP 主視窗 HWND 明確注入**：移除以視窗標題/class 搜尋主視窗的 `findMainWindowHWND()`；主視窗 HWND 於 Wails runtime ready 後由 `NativeWindow()` 注入。
+- **Updater 改為 Wails v3 `app.Updater`**：刪除自訂 `internal/updater`、`--apply-update` helper 與 updater SSE；Release 資產改為標準命名 `testbench-windows-amd64.exe` + `SHA256SUMS.txt`，使用 GitHub provider 預設 AssetMatcher。
+- **建置與 CI 改為 Wails v3 Taskfile**：新增 `scripts/wails3.sh`（固定 v3.1.0）、`scripts/wails3-bindings.sh`、`build/` 設定與 Clean Cut grep gate；`make build-windows` 以 Wails v3 流程產出 `bin/testbench.exe`。
+- **終端與 VNC 串流改接 GoStream**：終端使用 `terminal-<sessionID>` binary stream（frame type + payload）；noVNC 透過 `vnc-<sessionID>` stream 的 WebSocket-like adapter 連線。
+- **前端 transport 重寫**：`api/client.ts` 改為 generated bindings façade；`eventHub.ts` 改為 Wails Events + `EventService.Snapshot`；移除 `isDesktop()`/`hasDesktopBindings()` runtime 雙模式。
+
+### 其他
+- **SFTP 上傳改走原生路徑**：檔案／資料夾選擇與 OS 拖放改用 Wails native dialog / `WindowFilesDropped`；Go 端以 `UploadLocalFile` 串流讀取本機檔案並發送進度事件，移除瀏覽器 File/base64 上傳流程。
+- **GoStream 固定 stream 握手**：terminal / VNC 各自使用固定 stream name，以 attach/ready 控制框帶入 session id；VNC RFB frame 傳送前複製緩衝區並在遠端斷線時主動關閉串流。
+- **關閉與更新狀態機**：主視窗關閉、Popout 關閉、Updater 重啟共用 `shuttingDown` 狀態；Updater 重啟不跳關閉確認、SSH Popout 取消關閉可再次觸發、xRDP Popout 同步回收。
+- **Windows 對話框取消與高 DPI**：取消檔案對話框不再顯示 500 錯誤；Popout 拖出位置由實體像素換算為 DIP。
+- **CI 與工具鏈**：修正 Wails CLI 安裝受 `GOOS=windows` 污染、加入 bindings drift 檢查、以腳本戳記 Windows 資源版本並鎖定 `ARCH=amd64`。
+
+### 修正
+- **TUI 文字無法複製**：當終端程式啟用滑鼠回報（`1000`／`1002`／`1003`）時，xterm.js 會停用文字選取，導致拖曳、`Ctrl+Shift+C` 與右鍵複製都失效。新增工具列「選取文字」模式可暫時抑制程式的滑鼠回報（保留原本請求的協定，之後可還原），並在失敗的複製操作顯示 `Shift` 拖曳提示；關閉程式滑鼠回報時亦會自動退出此模式。
+- **終端連結改由預設瀏覽器開啟**：終端機的一般 URL 與 OSC 8 超連結統一透過 Wails 服務交給 Windows 預設瀏覽器。
+- **RDP 連線初期 bounds 更新**：`rdpStore.updateEmbeddedBounds` 僅在 `open()` 尚未完成（`embedLaunchingPanels`）時略過 `updateBounds`，並持續同步可見性狀態；`RdpPanel` 於 launching 結束及 session 進入 connected/active 時重新同步，避免 Wails binding 出現 `not found`，也避免連線期間切換分頁或縮放造成 stale bounds 與 occlusion 追蹤失效。
+
+### Windows 實機驗證（2026-12-22）
+- 於 Windows Server 2022 Datacenter（Build 20348，WebView2 159.0.4402.78）以 v0.4.0 實測：Wails v3 啟動與 UI、SSH 終端輸入/5000 行輸出/最大化還原 resize、SFTP 列表/搜尋/原生上傳對話框/原生儲存對話框下載、內嵌 RDP、RDP native popout、xRDP Wails Web Popout（HWND 疊加與關閉後回收）、SSH Popout（終端/SFTP/close_requested 取消後重試/收回）、VNC noVNC 畫面更新、Wails Updater GitHub 檢查、同工作階段單一實例、Portable 模式與主視窗關閉時同步關閉 Popout。
+- 主要路徑通過；尚未涵蓋 Wails Updater 真實 Release 替換（本次未發布新 Release）、Linux xrdp 實機、DPI 125%/150% 與多螢幕、多 Popout 同時開啟、TUI 複製貼上、SFTP ZIP/OS 拖放/遠端互傳、Backup 匯入與外部編輯器完整流程，詳見 `docs/wails-v3-migration-plan.md` 5.4。
 
 ---
 

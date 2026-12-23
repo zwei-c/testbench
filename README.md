@@ -1,6 +1,6 @@
 # Testbench
 
-**Testbench** 是一款針對工程與實驗室環境打造的 **Windows 單一可執行檔桌面連線工作台（`testbench.exe`）**，以 Go（Wails v2 + 內嵌 Loopback HTTP/WS 伺服器 + SQLite）與 React 19（Dockview + xterm.js + noVNC）建構，全程維持純 Go `CGO_ENABLED=0`，可於 Linux 端直接交叉編譯產出免安裝執行檔。
+**Testbench** 是一款針對工程與實驗室環境打造的 **Windows 單一可執行檔桌面連線工作台（`testbench.exe`）**，以 Go（Wails v3 + SQLite）與 React 19（Dockview + xterm.js + noVNC）建構，所有桌面 API、事件與串流均走 Wails v3 Services / Events / GoStreams，不再啟動 loopback HTTP/WS 伺服器；全程維持純 Go `CGO_ENABLED=0`，可於 Linux 端直接交叉編譯產出免安裝執行檔。
 
 ---
 
@@ -21,7 +21,7 @@
   - 支援 **Windows 外部編輯器安全同步**（預設 Confirm 確認上傳，含遠端雜湊衝突偵測、編輯器關閉／檔案鎖追蹤自動清理與選用自動同步）。
   - 支援 **雙欄 SFTP 與主機間遠端傳輸**：可於雙欄窗格瀏覽兩台主機並發起遠端傳輸，自動規劃直連／跳板中繼／串流路由與 `rsync`／`tar` 引擎，提供傳輸計畫預估、佇列進度與衝突策略。
 - **純內嵌 Windows RDP（`mstscax.dll`）**
-  - 以 Windows 原生 ActiveX 內嵌於 Dockview 分頁或彈出為 Win32 + `go-webview2` 原生獨立視窗，支援動態解析度調整（Dynamic Resize）、鍵盤攔截模式設定（`remote` / `local` / `fullscreen`）與 `Ctrl+Alt+Home` 焦點釋放，純記憶體 `IMsTscNonScriptable` 傳遞密碼（不寫入 `.rdp` 暫存檔、不碰觸 Credential Manager）。
+  - 以 Windows 原生 ActiveX 內嵌於 Dockview 分頁，或彈出為原生獨立視窗（xRDP 模式的 Popout 使用 Wails v3 視窗），支援動態解析度調整（Dynamic Resize）、鍵盤攔截模式設定（`remote` / `local` / `fullscreen`）與 `Ctrl+Alt+Home` 焦點釋放，純記憶體 `IMsTscNonScriptable` 傳遞密碼（不寫入 `.rdp` 暫存檔、不碰觸 Credential Manager）。
   - 支援為 xRDP 等目標設定獨立 SSH／SFTP 後端（`SupportsSFTP`）以連動側邊欄與 Popout 視窗的 SFTP 檔案管理；經跳板機連線時嚴格綁定 `127.0.0.1` 隨機埠轉發，相容企業防火牆環境。
 - **純內嵌 Linux VNC（`@novnc/novnc` + 純 Go RFB 代理）**
   - 預設透過目標 Linux 主機的 SSH 隧道加密連至遠端 `127.0.0.1:<vnc_port>`，同時自動帶起側邊欄 SFTP 窗格並可一鍵另開 SSH 終端。
@@ -32,7 +32,7 @@
   - 支援 **純結構備份** 與 **Argon2id + AES-GCM 含機密加密備份** 的匯出與合併／覆蓋還原。
 - **無邊框工作列、自訂快捷鍵與自動更新**
   - 頂部整合 `[Logo ▾]` 系統選單、置中快速切換搜尋列與視窗控制按鈕；偏好設定（外部編輯器、斷線自動重連、自訂快捷鍵、自動更新開關）存於 SQLite 並跨主視窗與 Popout 視窗同步。
-  - 支援對接 GitHub Releases 的版本檢查、`SHA256SUMS.txt` 驗證下載與 Windows 自我替換重啟更新。
+  - 支援對接 GitHub Releases 的版本檢查、`SHA256SUMS.txt` 驗證下載與 Windows 自我替換重啟更新（Wails v3 Updater）。
 
 ---
 
@@ -62,6 +62,10 @@
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | 調整終端字體大小／重設 |
 | `R` | 於斷線的 SSH / RDP / VNC 分頁（含獨立視窗）內一鍵重新連線 |
 
+> **TUI 程式的文字選取**：若終端內的程式（例如 vim、tmux、htop 或全螢幕 CLI）啟用滑鼠回報，一般拖曳會被送往該程式而無法選取文字。此時可 **按住 `Shift` 再拖曳**，或點擊工具列的「選取文字」暫時停用程式的滑鼠回報後再拖曳選取，接著以 `Ctrl+Shift+C` 或右鍵複製。
+>
+> 終端內的連結一律以 Windows 預設瀏覽器開啟，不會在應用程式內嵌的 WebView 開啟。
+
 ---
 
 ## 資料目錄與 Portable 模式
@@ -77,7 +81,7 @@
 
 ### 環境需求
 - **Go**：依 `go.mod` 版本（無須 CGO）
-- **Node.js**：22+（用於建置 `web/` 前端靜態資源，產物將內嵌進 Go binary）
+- **Node.js**：22+（用於建置 `frontend/` 前端靜態資源，產物將內嵌進 Go binary）
 
 ### 常用指令（Makefile）
 
@@ -92,10 +96,13 @@ make vet-windows
 # 建置前端（tsc -b + vite build）
 make build-web
 
-# 執行前端工具單元測試
-node --test web/src/utils/*.test.ts
+# 執行前端工具單元測試（Node 需啟用 TS transform 以載入 generated enums）
+cd frontend && npm test
 
-# 交叉編譯產出 Windows 單一桌面可執行檔（bin/testbench.exe）
+# 重新產生 Wails v3 TypeScript bindings
+make bindings
+
+# 以 Wails v3 Taskfile 交叉編譯 Windows 桌面執行檔（bin/testbench.exe；首次會下載 Wails CLI）
 make build-windows
 
 # 前端獨立開發預覽伺服器
@@ -103,7 +110,9 @@ make dev-web
 ```
 
 ### CI / Release
-推送符合 `v*` 規則的 Git Tag（例如 `v0.3.6`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查、交叉編譯 `bin/testbench.exe` 與 `SHA256SUMS.txt` 並發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+推送符合 `v*` 規則的 Git Tag（例如 `v0.4.0`）將觸發 `.github/workflows/build.yml` 自動執行測試、靜態檢查，透過 Wails v3 Taskfile 建置 `bin/testbench.exe`，再以標準資產名稱 `testbench-windows-amd64.exe` 與 `SHA256SUMS.txt` 發布 GitHub Release；版本異動記錄請見 [CHANGELOG.md](CHANGELOG.md)。
+
+> Wails v3 Updater 依平台與架構比對資產，因此 `v0.3.x` 以 `testbench.exe` 命名的舊 Release 不會被新版自動更新流程選取；請手動下載一次 `v0.4.0` 起的 `testbench-windows-amd64.exe`。
 
 ---
 

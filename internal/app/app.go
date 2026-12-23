@@ -11,24 +11,19 @@ import (
 	"testbench/internal/crypto"
 	"testbench/internal/edit"
 	"testbench/internal/rdp"
-	"testbench/internal/server"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
-	"testbench/internal/updater"
-	"testbench/internal/version"
 	"testbench/internal/vnc"
 )
 
 // CoreConfig configures the shared Testbench backend lifecycle.
 type CoreConfig struct {
-	DBPath        string
-	KeyFile       string
-	MasterKeyHex  string
-	TempDir       string
-	DetachTTL     time.Duration
-	SFTPIdleTTL   time.Duration
-	UpdaterConfig updater.Config
-	ServerOptions server.Options
+	DBPath       string
+	KeyFile      string
+	MasterKeyHex string
+	TempDir      string
+	DetachTTL    time.Duration
+	SFTPIdleTTL  time.Duration
 }
 
 // Core owns the shared Testbench backend subsystems and coordinates ordered shutdown.
@@ -42,14 +37,12 @@ type Core struct {
 	EditMgr     *edit.Manager
 	EmbedRDPMgr *rdp.EmbedManager
 	VNCMgr      *vnc.Manager
-	UpdaterMgr  *updater.Manager
-	Server      *server.Server
 	Logger      *slog.Logger
 
 	closeOnce sync.Once
 }
 
-// NewCore initializes encryption, SQLite store, SSH/Session/SFTP managers, and the HTTP server.
+// NewCore initializes encryption, SQLite store, and the shared SSH/Session/SFTP/RDP/VNC/Edit managers.
 func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -81,29 +74,6 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	editMgr := edit.NewManager(st, sftpMgr, tempDir, logger)
 	embedRdpMgr := rdp.NewEmbedManager(st, cipher, sshMgr, logger)
 	vncMgr := vnc.NewManager(st, cipher, sshMgr, logger)
-	updCfg := cfg.UpdaterConfig
-	if updCfg.CurrentVersion == "" {
-		updCfg.CurrentVersion = version.Version
-	}
-	updaterMgr := updater.NewManager(updCfg, logger)
-
-	srvOpts := cfg.ServerOptions
-	if srvOpts.EditManager == nil {
-		srvOpts.EditManager = editMgr
-	}
-	if srvOpts.EmbedRDPManager == nil {
-		srvOpts.EmbedRDPManager = embedRdpMgr
-	}
-	if srvOpts.VNCManager == nil {
-		srvOpts.VNCManager = vncMgr
-	}
-	if srvOpts.UpdaterManager == nil {
-		srvOpts.UpdaterManager = updaterMgr
-	}
-	if srvOpts.TransferManager == nil {
-		srvOpts.TransferManager = transferMgr
-	}
-	srv := server.NewWithOptions(st, cipher, sshMgr, sesMgr, sftpMgr, logger, srvOpts)
 
 	return &Core{
 		Store:       st,
@@ -115,8 +85,6 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 		EditMgr:     editMgr,
 		EmbedRDPMgr: embedRdpMgr,
 		VNCMgr:      vncMgr,
-		UpdaterMgr:  updaterMgr,
-		Server:      srv,
 		Logger:      logger,
 	}, nil
 }
@@ -127,9 +95,6 @@ func (c *Core) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
-		if c.UpdaterMgr != nil {
-			c.UpdaterMgr.Close()
-		}
 		if c.EmbedRDPMgr != nil {
 			c.EmbedRDPMgr.CloseAll()
 		}
@@ -138,9 +103,6 @@ func (c *Core) Close() {
 		}
 		if c.EditMgr != nil {
 			c.EditMgr.CloseAll()
-		}
-		if c.Server != nil {
-			c.Server.BeginClose()
 		}
 		if c.TransferMgr != nil {
 			c.TransferMgr.CloseAll()
@@ -153,9 +115,6 @@ func (c *Core) Close() {
 		}
 		if c.SSHMgr != nil {
 			c.SSHMgr.CloseAll()
-		}
-		if c.Server != nil {
-			c.Server.WaitClose()
 		}
 		if c.Store != nil {
 			if err := c.Store.Close(); err != nil && c.Logger != nil {

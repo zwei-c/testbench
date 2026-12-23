@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
-	"strings"
 	"sync"
 	"testing"
 
@@ -13,30 +12,28 @@ import (
 )
 
 type fakePopoutBackend struct {
-	mu       sync.Mutex
-	opened   map[string]OpenRequest
-	urls     map[string]string
-	cfgs     map[string]RuntimeInjectConfig
-	titles   map[string][]string
-	focused  []string
-	closed   []string
-	closeAll int
-	cursor   CursorTarget
-	cursorEr error
+	mu               sync.Mutex
+	opened           map[string]OpenRequest
+	urls             map[string]string
+	titles           map[string][]string
+	focused          []string
+	closed           []string
+	closeAll         int
+	cursor           CursorTarget
+	cursorEr         error
 	onCloseRequested map[string]func()
-	onClosed map[string]func()
-	onOpened map[string]func(uintptr)
+	onClosed         map[string]func()
+	onOpened         map[string]func(uintptr)
 }
 
 func newFakePopoutBackend() *fakePopoutBackend {
 	return &fakePopoutBackend{
-		opened:   make(map[string]OpenRequest),
-		urls:     make(map[string]string),
-		cfgs:     make(map[string]RuntimeInjectConfig),
-		titles:   make(map[string][]string),
+		opened:           make(map[string]OpenRequest),
+		urls:             make(map[string]string),
+		titles:           make(map[string][]string),
 		onCloseRequested: make(map[string]func()),
-		onClosed: make(map[string]func()),
-		onOpened: make(map[string]func(uintptr)),
+		onClosed:         make(map[string]func()),
+		onOpened:         make(map[string]func(uintptr)),
 	}
 }
 
@@ -45,7 +42,6 @@ func (f *fakePopoutBackend) Supported() bool { return true }
 func (f *fakePopoutBackend) Open(
 	req OpenRequest,
 	popoutURL string,
-	runtimeCfg RuntimeInjectConfig,
 	onOpened func(hwnd uintptr),
 	onCloseRequested func(),
 	onClosed func(),
@@ -57,7 +53,6 @@ func (f *fakePopoutBackend) Open(
 	f.mu.Lock()
 	f.opened[windowID] = req
 	f.urls[windowID] = popoutURL
-	f.cfgs[windowID] = runtimeCfg
 	f.onCloseRequested[windowID] = onCloseRequested
 	f.onClosed[windowID] = onClosed
 	f.onOpened[windowID] = onOpened
@@ -122,14 +117,7 @@ func (f *fakePopoutBackend) CloseAll() {
 func TestManagerLifecycleAndValidation(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	cfg := RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "super-secret-token",
-		DataDir:    `C:\Testbench`,
-		IsPortable: true,
-		Version:    "0.3.0",
-	}
-	mgr := NewManagerWithBackend(backend, nil, cfg, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	evCh, unsub := mgr.Subscribe()
@@ -168,9 +156,6 @@ func TestManagerLifecycleAndValidation(t *testing.T) {
 	backend.mu.Lock()
 	gotURL := backend.urls["ssh-panel-1"]
 	backend.mu.Unlock()
-	if strings.Contains(gotURL, cfg.Token) {
-		t.Fatalf("popout URL must never contain token: %s", gotURL)
-	}
 	parsed, err := url.Parse(gotURL)
 	if err != nil {
 		t.Fatalf("parse popout URL: %v", err)
@@ -225,10 +210,7 @@ func TestManagerLifecycleAndValidation(t *testing.T) {
 func TestManagerCloseHost(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	mgr := NewManagerWithBackend(backend, nil, RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "tok",
-	}, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	evCh, unsub := mgr.Subscribe()
@@ -274,10 +256,7 @@ func TestManagerCloseHost(t *testing.T) {
 func TestManagerMultiTabSSHPopoutLifecycle(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	mgr := NewManagerWithBackend(backend, nil, RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "tok",
-	}, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	evCh, unsub := mgr.Subscribe()
@@ -426,10 +405,7 @@ func TestManagerMultiTabSSHPopoutLifecycle(t *testing.T) {
 func TestManagerCloseHostMixedSSHWindow(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	mgr := NewManagerWithBackend(backend, nil, RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "tok",
-	}, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	evCh, unsub := mgr.Subscribe()
@@ -463,10 +439,7 @@ func TestManagerCloseHostMixedSSHWindow(t *testing.T) {
 func TestManagerDropAtCursor(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	mgr := NewManagerWithBackend(backend, nil, RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "tok",
-	}, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	baseReq := OpenRequest{
@@ -542,10 +515,7 @@ func TestManagerDropAtCursor(t *testing.T) {
 func TestManagerCloseRequestedAndQueryHelpers(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakePopoutBackend()
-	mgr := NewManagerWithBackend(backend, nil, RuntimeInjectConfig{
-		APIBaseURL: "http://127.0.0.1:45678",
-		Token:      "tok",
-	}, slog.New(slog.DiscardHandler))
+	mgr := NewManagerWithBackend(backend, nil, slog.New(slog.DiscardHandler))
 	defer mgr.CloseAll()
 
 	evCh, unsub := mgr.Subscribe()

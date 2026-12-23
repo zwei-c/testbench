@@ -1,8 +1,7 @@
 data/
 bin/
-web/node_modules/
-web/dist/
-cmd/desktop/*.syso
+frontend/node_modules/
+frontend/dist/
 .DS_Store
 *.db
 *.db-shm
@@ -11,3 +10,8 @@ cmd/desktop/*.syso
 .agents/
 skills-lock.json
 *.tsbuildinfo
+.spike/
+.tools/
+.task/
+
+testbench.exe

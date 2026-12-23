@@ -1,40 +1,42 @@
 GO ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
-VERSION ?= 0.3.6
+WAILS3 ?= ./scripts/wails3.sh
+VERSION ?= 0.4.0
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
-WIN_LDFLAGS := -s -w -H windowsgui -X testbench/internal/version.Version=$(CLEAN_VERSION)
 
-.PHONY: all build build-web build-winres build-windows-bin build-windows vet vet-windows test test-web dev-web clean
+.PHONY: all build build-web build-windows-bin build-windows bindings vet vet-windows test test-web dev dev-web clean
 
 all: build
 
 build-web:
-	cd web && npm run build
+	cd frontend && npm run build
 
 build: build-windows
 
-build-winres:
-	cd cmd/desktop && $(GO) run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --product-version $(CLEAN_VERSION) --file-version $(CLEAN_VERSION)
+bindings:
+	./scripts/wails3-bindings.sh
 
-build-windows-bin: build-winres
-	mkdir -p bin
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -tags desktop,production -ldflags "$(WIN_LDFLAGS)" -o bin/testbench.exe ./cmd/desktop
+build-windows-bin:
+	$(WAILS3) task build BUILD_VERSION=$(CLEAN_VERSION) ARCH=amd64
 
-build-windows: build-web build-windows-bin
+build-windows: build-windows-bin
 
 vet:
 	$(GO) vet ./...
 
 vet-windows:
-	GOOS=windows GOARCH=amd64 $(GO) vet -tags desktop ./cmd/desktop ./internal/...
+	GOOS=windows GOARCH=amd64 $(GO) vet -tags production ./...
 
 test:
 	$(GO) test -race -count=1 ./...
 
 test-web:
-	cd web && npm test
+	cd frontend && npm test
+
+dev:
+	$(WAILS3) dev -config ./build/config.yml
 
 dev-web:
-	cd web && npm run dev
+	cd frontend && npm run dev
 
 clean:
-	rm -rf bin web/dist cmd/desktop/*.syso
+	rm -rf bin frontend/dist *.syso
