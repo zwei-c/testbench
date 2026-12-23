@@ -86,10 +86,28 @@ func (s *PopoutService) Close(panelID string, dispose bool) error {
 	if err := s.deps.Popout.ClosePanel(panelID, dispose); err != nil {
 		return popoutError(err)
 	}
-	if dispose && hasInfo && disposedInfo.Kind == popout.KindSSH && disposedInfo.SessionID != "" && s.deps.Sessions != nil {
-		_ = s.deps.Sessions.Delete(disposedInfo.SessionID)
+	if dispose && hasInfo && disposedInfo.Kind == popout.KindSSH && disposedInfo.SessionID != "" {
+		s.terminateTerminalSession(disposedInfo.SessionID)
 	}
 	return nil
+}
+
+// terminateTerminalSession stops either an SSH or a local terminal session
+// when a popped-out tab is discarded. Local sessions are not stored in SQLite
+// and live in a separate manager, so they must be routed explicitly.
+func (s *PopoutService) terminateTerminalSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	if s.deps.LocalTerm != nil {
+		if _, ok := s.deps.LocalTerm.Get(sessionID); ok {
+			_ = s.deps.LocalTerm.Delete(sessionID)
+			return
+		}
+	}
+	if s.deps.Sessions != nil {
+		_ = s.deps.Sessions.Delete(sessionID)
+	}
 }
 
 func (s *PopoutService) CloseWindow(windowID string, dispose bool) error {
@@ -103,10 +121,10 @@ func (s *PopoutService) CloseWindow(windowID string, dispose bool) error {
 	if err := s.deps.Popout.CloseWindow(windowID, dispose); err != nil {
 		return popoutError(err)
 	}
-	if dispose && s.deps.Sessions != nil {
+	if dispose {
 		for _, tab := range disposedTabs {
 			if tab.Kind == popout.KindSSH && tab.SessionID != "" {
-				_ = s.deps.Sessions.Delete(tab.SessionID)
+				s.terminateTerminalSession(tab.SessionID)
 			}
 		}
 	}

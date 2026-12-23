@@ -173,6 +173,13 @@ export const api = {
     call<CreateSessionResponse>(
       SessionsSvc.CreateSession(host_id, cols, rows)
     ) as Promise<CreateSessionResponse>,
+  createLocalSession: (
+    cols: number,
+    rows: number
+  ): Promise<CreateSessionResponse> =>
+    call<CreateSessionResponse>(
+      SessionsSvc.CreateLocalSession(cols, rows)
+    ) as Promise<CreateSessionResponse>,
   deleteSession: (sessionId: string): Promise<void> =>
     call<void>(SessionsSvc.DeleteSession(sessionId)),
 

@@ -47,6 +47,11 @@ import {
   PopoutTerminalPanel,
   type PopoutTerminalPanelParams,
 } from "./PopoutTerminalPanel";
+import {
+  isLocalTerminalHostId,
+  terminalPopoutTitle,
+} from "../../utils/localTerminal";
+
 
 export interface PopoutActiveTabInfo {
   panelId: string;
@@ -107,7 +112,8 @@ function PopoutTerminalTab({
   const groupId = useBroadcastStore((s) => s.panelGroups[params.panelId]);
   const broadcastMode = useBroadcastStore((s) => s.mode);
   const status = meta?.status ?? "connecting";
-  const groupMeta = getBroadcastGroupMeta(groupId);
+  const localTerminal = isLocalTerminalHostId(params.hostId);
+  const groupMeta = localTerminal ? null : getBroadcastGroupMeta(groupId);
 
   const dotClass =
     status === "active"
@@ -137,17 +143,23 @@ function PopoutTerminalTab({
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        // Local terminal tabs have no popout/group actions; avoid opening an
+        // empty context menu.
+        if (isLocalTerminalHostId(params.hostId)) return;
         openBroadcastMenu({
           x: e.clientX,
           y: e.clientY,
           panelIds: [panelApi.id],
           title: params.hostName,
+          hideBroadcastOptions: false,
         });
       }}
       title={
         meta?.banner
-          ? `${params.hostName} (${params.hostAddress})\n${meta.banner}`
-          : `${params.hostName} (${params.hostAddress})`
+          ? `${params.hostAddress ? `${params.hostName} (${params.hostAddress})` : params.hostName}\n${meta.banner}`
+          : params.hostAddress
+            ? `${params.hostName} (${params.hostAddress})`
+            : params.hostName
       }
     >
       <span
@@ -170,7 +182,8 @@ function PopoutTerminalTab({
           {groupMeta.shortLabel}
         </span>
       ) : (
-        broadcastMode === "all" && (
+        broadcastMode === "all" &&
+        !localTerminal && (
           <Radio
             aria-label="本分頁已納入同步輸入"
             className="h-3 w-3 shrink-0 text-[var(--status-warn)]"
@@ -217,6 +230,11 @@ function PopoutGroupHeaderActions({
     (s) => s.keybindings.terminalSearch
   );
   const panelIds = panels.map((p) => p.id);
+  const termPanels = useTerminalStore((s) => s.panels);
+  const broadcastPanelIds = panelIds.filter((id) => {
+    const meta = termPanels[id];
+    return Boolean(meta) && !isLocalTerminalHostId(meta?.hostId);
+  });
   return (
     <div className="flex h-full items-center gap-0.5 pr-1.5">
       {activePanel && (
@@ -236,7 +254,7 @@ function PopoutGroupHeaderActions({
           </button>
         </>
       )}
-      {panelIds.length > 0 && (
+      {broadcastPanelIds.length > 0 && (
         <button
           type="button"
           onClick={(e) => {
@@ -244,8 +262,8 @@ function PopoutGroupHeaderActions({
             openBroadcastMenu({
               x: rect.right - 220,
               y: rect.bottom + 4,
-              panelIds,
-              title: `分頁群組 (${panelIds.length} 個 SSH)`,
+              panelIds: broadcastPanelIds,
+              title: `分頁群組 (${broadcastPanelIds.length} 個分頁)`,
               isGroupAction: true,
             });
           }}
@@ -367,7 +385,7 @@ export const PopoutSshWorkspace = forwardRef<
           host_name: params.hostName,
           host_address: params.hostAddress,
           session_id: sessionId,
-          title: `${params.hostName} — SSH — Testbench`,
+          title: terminalPopoutTitle(params.hostName, params.hostId),
           origin: "popout",
         })
         .then(() => {
@@ -524,7 +542,7 @@ export const PopoutSshWorkspace = forwardRef<
             host_name: host.name,
             host_address: host.address,
             session_id: sessionId,
-            title: `${host.name} — SSH — Testbench`,
+            title: terminalPopoutTitle(host.name, host.id),
             origin: "popout",
           });
           registeredIdsRef.current.add(panelId);
@@ -653,7 +671,7 @@ export const PopoutSshWorkspace = forwardRef<
             host_name: payload.hostName,
             host_address: payload.hostAddress,
             session_id: payload.sessionId,
-            title: `${payload.hostName} — SSH — Testbench`,
+            title: terminalPopoutTitle(payload.hostName, payload.hostId),
             origin: "main",
           })
           .catch((err) => {

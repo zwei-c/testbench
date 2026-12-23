@@ -11,7 +11,7 @@ info:
   description: "Testbench SSH, SFTP, RDP and VNC Workbench"
   copyright: "© 2026, Testbench"
   comments: "Cross-platform lab connection workbench"
-  version: "0.4.0"
+  version: "0.4.1"
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension
   #                               # If not set and Assets.car exists, defaults to "appicon"

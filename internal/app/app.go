@@ -10,6 +10,7 @@ import (
 
 	"testbench/internal/crypto"
 	"testbench/internal/edit"
+	"testbench/internal/localterm"
 	"testbench/internal/rdp"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
@@ -28,16 +29,17 @@ type CoreConfig struct {
 
 // Core owns the shared Testbench backend subsystems and coordinates ordered shutdown.
 type Core struct {
-	Store       *store.Store
-	Cipher      *crypto.Cipher
-	SSHMgr      *ssh.ConnectionManager
-	SesMgr      *ssh.SessionManager
-	SFTPMgr     *ssh.SFTPManager
-	TransferMgr *ssh.RemoteTransferManager
-	EditMgr     *edit.Manager
-	EmbedRDPMgr *rdp.EmbedManager
-	VNCMgr      *vnc.Manager
-	Logger      *slog.Logger
+	Store        *store.Store
+	Cipher       *crypto.Cipher
+	SSHMgr       *ssh.ConnectionManager
+	SesMgr       *ssh.SessionManager
+	LocalTermMgr *localterm.Manager
+	SFTPMgr      *ssh.SFTPManager
+	TransferMgr  *ssh.RemoteTransferManager
+	EditMgr      *edit.Manager
+	EmbedRDPMgr  *rdp.EmbedManager
+	VNCMgr       *vnc.Manager
+	Logger       *slog.Logger
 
 	closeOnce sync.Once
 }
@@ -69,6 +71,7 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 
 	sshMgr := ssh.NewConnectionManager(st, cipher, logger)
 	sesMgr := ssh.NewSessionManager(st, sshMgr, cfg.DetachTTL, logger)
+	localTermMgr := localterm.NewManager(logger)
 	sftpMgr := ssh.NewSFTPManager(sshMgr, cfg.SFTPIdleTTL, logger)
 	transferMgr := ssh.NewRemoteTransferManager(st, sshMgr, sftpMgr, logger)
 	editMgr := edit.NewManager(st, sftpMgr, tempDir, logger)
@@ -76,16 +79,17 @@ func NewCore(ctx context.Context, cfg CoreConfig, logger *slog.Logger) (*Core, e
 	vncMgr := vnc.NewManager(st, cipher, sshMgr, logger)
 
 	return &Core{
-		Store:       st,
-		Cipher:      cipher,
-		SSHMgr:      sshMgr,
-		SesMgr:      sesMgr,
-		SFTPMgr:     sftpMgr,
-		TransferMgr: transferMgr,
-		EditMgr:     editMgr,
-		EmbedRDPMgr: embedRdpMgr,
-		VNCMgr:      vncMgr,
-		Logger:      logger,
+		Store:        st,
+		Cipher:       cipher,
+		SSHMgr:       sshMgr,
+		SesMgr:       sesMgr,
+		LocalTermMgr: localTermMgr,
+		SFTPMgr:      sftpMgr,
+		TransferMgr:  transferMgr,
+		EditMgr:      editMgr,
+		EmbedRDPMgr:  embedRdpMgr,
+		VNCMgr:       vncMgr,
+		Logger:       logger,
 	}, nil
 }
 
@@ -109,6 +113,9 @@ func (c *Core) Close() {
 		}
 		if c.SFTPMgr != nil {
 			c.SFTPMgr.CloseAll()
+		}
+		if c.LocalTermMgr != nil {
+			c.LocalTermMgr.CloseAll()
 		}
 		if c.SesMgr != nil {
 			c.SesMgr.CloseAll()

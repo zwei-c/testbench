@@ -1185,3 +1185,34 @@ func TestTestConnectionXRDP(t *testing.T) {
 		t.Fatalf("expected Reachable=false with RDP error source, got %+v", res)
 	}
 }
+
+func TestTOTPReplayKeyScopedPerJumpAccount(t *testing.T) {
+	hostA := store.SSHHost{ID: "host-a", Address: "10.0.0.10", Port: 22, Username: "ops", CredentialID: "shared-cred"}
+	hostB := store.SSHHost{ID: "host-b", Address: "10.0.0.11", Port: 22, Username: "ops", CredentialID: "shared-cred"}
+	if got, want := totpReplayKey(hostA), "10.0.0.10:22|ops"; got != want {
+		t.Fatalf("hostA key = %q, want %q", got, want)
+	}
+	if got := totpReplayKey(hostB); got == totpReplayKey(hostA) {
+		t.Fatalf("different jump hosts sharing a credential must get distinct replay keys, both got %q", got)
+	}
+
+	// Editing the credential binding for the same server/account must not reset
+	// replay protection.
+	sameAccount := hostA
+	sameAccount.CredentialID = "another-cred"
+	if got := totpReplayKey(sameAccount); got != totpReplayKey(hostA) {
+		t.Fatalf("same jump account with changed credential got key %q, want %q", got, totpReplayKey(hostA))
+	}
+
+	// Hostnames are normalized, and a different account on the same host is a
+	// separate replay scope.
+	upper := store.SSHHost{ID: "host-c", Address: " JUMP.Example.COM ", Port: 2222, Username: "admin"}
+	if got, want := totpReplayKey(upper), "jump.example.com:2222|admin"; got != want {
+		t.Fatalf("normalized key = %q, want %q", got, want)
+	}
+	otherUser := upper
+	otherUser.Username = "ops"
+	if totpReplayKey(otherUser) == totpReplayKey(upper) {
+		t.Fatal("different accounts on the same jump host must get distinct replay keys")
+	}
+}

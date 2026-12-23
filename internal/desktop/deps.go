@@ -6,6 +6,7 @@ import (
 
 	"testbench/internal/crypto"
 	"testbench/internal/edit"
+	"testbench/internal/localterm"
 	"testbench/internal/popout"
 	"testbench/internal/rdp"
 	"testbench/internal/sftpdownloads"
@@ -27,6 +28,7 @@ type Deps struct {
 	Cipher          *crypto.Cipher
 	SSH             *ssh.ConnectionManager
 	Sessions        *ssh.SessionManager
+	LocalTerm       *localterm.Manager
 	SFTP            *ssh.SFTPManager
 	Transfers       *ssh.RemoteTransferManager
 	Edit            *edit.Manager

@@ -169,6 +169,7 @@ func (f *LocalForwarder) acceptLoop() {
 func (f *LocalForwarder) handleConn(localConn net.Conn) {
 	defer f.wg.Done()
 
+	dialStart := time.Now()
 	dialCtx, cancel := context.WithTimeout(f.ctx, f.timeout)
 	remoteConn, err := f.dial(dialCtx, "tcp", f.remoteAddr)
 	cancel()
@@ -178,6 +179,9 @@ func (f *LocalForwarder) handleConn(localConn net.Conn) {
 		}
 		_ = localConn.Close()
 		return
+	}
+	if f.logger != nil && f.ctx.Err() == nil {
+		f.logger.Info("rdp forwarder tunnel dial finished", "local", f.LocalAddr(), "remote", f.remoteAddr, "elapsed_ms", time.Since(dialStart).Milliseconds())
 	}
 
 	if f.ctx.Err() != nil {

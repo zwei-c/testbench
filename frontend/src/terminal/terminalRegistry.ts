@@ -7,6 +7,7 @@ import { openExternalURL, readClipboardText } from "../runtime/desktop";
 import { useBroadcastStore } from "../stores/broadcastStore";
 import { usePopoutStore } from "../stores/popoutStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { isLocalTerminalHostId } from "../utils/localTerminal";
 import { useSftpStore } from "../stores/sftpStore";
 import { useTerminalStore } from "../stores/terminalStore";
 import {
@@ -896,9 +897,18 @@ class TerminalRegistry {
   private resolveTargets(sourcePanelId: string): TerminalInstance[] {
     const { mode, visibleOnly, panelGroups } = useBroadcastStore.getState();
     const popouts = usePopoutStore.getState().popouts;
+
+    // Local terminals are never broadcast targets. Input typed/pasted into a
+    // local terminal must only reach that terminal, even when broadcast is on.
+    const source = this.instances.get(sourcePanelId);
+    if (source && isLocalTerminalHostId(source.hostId)) {
+      return source.ws && source.ws.readyState === WebSocket.OPEN ? [source] : [];
+    }
+
     const panels: BroadcastCandidatePanel[] = [];
 
     for (const [id, cur] of this.instances) {
+      if (isLocalTerminalHostId(cur.hostId)) continue;
       panels.push({
         panelId: id,
         active: Boolean(cur.ws && cur.ws.readyState === WebSocket.OPEN),
@@ -1089,7 +1099,9 @@ class TerminalRegistry {
         : 40;
 
     try {
-      const res = await api.createSession(hostId, cols, rows);
+      const res = isLocalTerminalHostId(hostId)
+        ? await api.createLocalSession(cols, rows)
+        : await api.createSession(hostId, cols, rows);
       if (
         inst.intentionalClose ||
         this.instances.get(panelId) !== inst ||
@@ -1118,7 +1130,7 @@ class TerminalRegistry {
       }
       const msg = err instanceof Error ? err.message : "建立連線失敗";
       inst.serverTerminated = true;
-      if (isRetryableSessionError(err)) {
+      if (!isLocalTerminalHostId(hostId) && isRetryableSessionError(err)) {
         this.scheduleRemoteAutoReconnect(inst, "error", msg);
       } else {
         useTerminalStore.getState().updatePanel(panelId, {
@@ -1364,7 +1376,9 @@ class TerminalRegistry {
         : 40;
 
     try {
-      const res = await api.createSession(inst.hostId, cols, rows);
+      const res = isLocalTerminalHostId(inst.hostId)
+        ? await api.createLocalSession(cols, rows)
+        : await api.createSession(inst.hostId, cols, rows);
       if (
         this.instances.get(panelId) !== inst ||
         inst.connectSeq !== expectedSeq ||
@@ -1514,14 +1528,19 @@ class TerminalRegistry {
             autoReconnectAttempt: 0,
             autoReconnectNextAt: null,
           });
-          if (useTerminalStore.getState().activePanelId === inst.panelId) {
+          if (
+            useTerminalStore.getState().activePanelId === inst.panelId &&
+            !isLocalTerminalHostId(inst.hostId)
+          ) {
             useSftpStore.getState().onTerminalConnected(inst.hostId);
           }
         } else if (msg.state === "disconnected") {
           inst.serverTerminated = true;
           this.stopPing(inst);
           this.closeSocketOnly(inst);
-          const discMsg = "遠端終端連線已結束";
+          const discMsg = isLocalTerminalHostId(inst.hostId)
+            ? "本機終端已結束"
+            : "遠端終端連線已結束";
           if (
             isRetryableSshDisconnect(msg.reason, msg.retryable, "disconnected")
           ) {
@@ -1539,7 +1558,9 @@ class TerminalRegistry {
         inst.serverTerminated = true;
         this.stopPing(inst);
         this.closeSocketOnly(inst);
-        const errMsg = msg.message || "SSH 連線中斷";
+        const errMsg =
+          msg.message ||
+          (isLocalTerminalHostId(inst.hostId) ? "本機終端已結束" : "SSH 連線中斷");
         if (isRetryableSshDisconnect(msg.reason, msg.retryable, "error")) {
           this.scheduleRemoteAutoReconnect(inst, "error", errMsg);
         } else {

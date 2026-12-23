@@ -1068,6 +1068,12 @@ func (b *windowsEmbedBackend) CloseAll() {
 
 func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 	b := w.backend
+	openStart := time.Now()
+	stage := func(name string) {
+		if b.logger != nil {
+			b.logger.Info("embedded rdp open stage", "panel_id", params.PanelID, "stage", name, "elapsed_ms", time.Since(openStart).Milliseconds())
+		}
+	}
 	className, err := ensureWindowClass()
 	if err != nil {
 		return err
@@ -1104,6 +1110,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		_, _, _ = procCoTaskMemFree.Call(comBlock)
 		return fmt.Errorf("create embedded RDP host window: %w", createErr)
 	}
+	stage("host_window_created")
 
 	v := &embeddedView{
 		backend:        b,
@@ -1160,6 +1167,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		return fmt.Errorf("create MsRdpClient ActiveX control: %w", err)
 	}
 	v.unk = unk
+	stage("com_instance_created")
 
 	oleObj, err := queryRawInterface(unk, iidIOleObject)
 	if err != nil {
@@ -1185,6 +1193,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 			b.logger.Warn("attach RDP ActiveX event sink failed", "err", err)
 		}
 	}
+	stage("event_sink_attached")
 
 	deskW, deskH := clampDesktopSize(width, height)
 	v.lastDeskW = deskW
@@ -1193,9 +1202,11 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		cleanupFailure()
 		return err
 	}
+	stage("dispatch_configured")
 
 	clientRect := winRECT{Left: 0, Top: 0, Right: width, Bottom: height}
 	verbInPlace := int32(oleiVerbInPlaceActivate)
+	stage("doverb_calling")
 	if err := callComHR(
 		vtblSlot(oleObj, 11), // DoVerb
 		uintptr(unsafe.Pointer(oleObj)),
@@ -1209,6 +1220,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		cleanupFailure()
 		return fmt.Errorf("IOleObject.DoVerb(InPlaceActivate): %w", err)
 	}
+	stage("doverb_done")
 
 	inPlaceObj, err := queryRawInterface(unk, iidIOleInPlaceObject)
 	if err == nil && inPlaceObj != nil {
@@ -1221,6 +1233,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		)
 	}
 
+	stage("connect_calling")
 	res, err := oleutil.CallMethod(disp, "Connect")
 	if res != nil {
 		_ = res.Clear()
@@ -1229,6 +1242,7 @@ func (w *viewWorker) openOnSTA(params EmbedViewParams) error {
 		cleanupFailure()
 		return fmt.Errorf("MsRdpClient.Connect: %w", err)
 	}
+	stage("connect_returned")
 	if b.logger != nil {
 		b.logger.Info("embedded rdp connect initiated", "panel_id", params.PanelID)
 	}
@@ -2416,6 +2430,23 @@ func sinkInvoke(
 			}
 		}
 		return uintptr(ole.S_OK)
+	}
+
+	if b := v.backend; b != nil && b.logger != nil {
+		eventName := "unknown"
+		switch dispID {
+		case 1:
+			eventName = "connecting"
+		case 2:
+			eventName = "connected"
+		case 3:
+			eventName = "login_complete"
+		case 4:
+			eventName = "disconnected"
+		}
+		if eventName != "unknown" {
+			b.logger.Info("embedded rdp event", "panel_id", v.params.PanelID, "event", eventName, "state", v.state)
+		}
 	}
 
 	switch dispID {

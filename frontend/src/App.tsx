@@ -19,6 +19,10 @@ import {
   type DockWorkspaceHandle,
 } from "./components/Workspace/DockWorkspace";
 import type { TerminalPanelParams } from "./components/Workspace/TerminalPanel";
+import {
+  LOCAL_TERMINAL_HOST_ID,
+  LOCAL_TERMINAL_NAME,
+} from "./utils/localTerminal";
 import type { RdpPanelParams } from "./components/Workspace/RdpPanel";
 import type { VncPanelParams } from "./components/Workspace/VncPanel";
 import type { DualSftpPanelParams } from "./components/Workspace/DualSftpPanel";
@@ -411,6 +415,37 @@ export default function App() {
     useSftpStore.getState().openStandalone(host.id);
   }, []);
 
+  const handleOpenLocalTerminal = useCallback(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+
+    const panelId = `term-local-${crypto.randomUUID().slice(0, 8)}`;
+    void terminalRegistry.startNewSession(
+      panelId,
+      LOCAL_TERMINAL_HOST_ID,
+      LOCAL_TERMINAL_NAME,
+      "",
+      false
+    );
+
+    const targetGroup = resolveTargetGroupForNewPanel(api);
+    api.addPanel<TerminalPanelParams>({
+      id: panelId,
+      component: "terminal",
+      tabComponent: "terminalTab",
+      title: LOCAL_TERMINAL_NAME,
+      ...(targetGroup
+        ? { position: { referenceGroup: targetGroup.id, direction: "within" } }
+        : {}),
+      params: {
+        panelId,
+        hostId: LOCAL_TERMINAL_HOST_ID,
+        hostName: LOCAL_TERMINAL_NAME,
+        hostAddress: "",
+      },
+    });
+  }, []);
+
   const handleOpenDualSftp = useCallback((initialLeftHostId?: string) => {
     const api = dockApiRef.current;
     if (!api) return;
@@ -453,6 +488,7 @@ export default function App() {
         onOpenAbout={() => setAboutOpen(true)}
         onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
         onOpenDualSftp={() => handleOpenDualSftp()}
+        onOpenLocalTerminal={handleOpenLocalTerminal}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">

@@ -17,6 +17,10 @@ import { useInventoryStore } from "../../stores/inventoryStore";
 import { nextPanelSeq, useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useSftpStore } from "../../stores/sftpStore";
+import {
+  isLocalTerminalHostId,
+  terminalPopoutTitle,
+} from "../../utils/localTerminal";
 import { useSnippetStore } from "../../stores/snippetStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
@@ -114,6 +118,11 @@ export function PopoutApp() {
     kind === "ssh" ? (activeSshTab?.hostName ?? hostName) : hostName;
   const effectiveHostAddress =
     kind === "ssh" ? (activeSshTab?.hostAddress ?? hostAddress) : hostAddress;
+  // Local terminal popouts have no SSH/SFTP host. If the user adds an SSH tab
+  // to this window, the SFTP pane appears only while an SSH tab is active.
+  const activeIsLocalTerminal = isLocalTerminalHostId(effectiveHostId || hostId);
+  const showSftp =
+    kind === "xrdp" || (kind === "ssh" && !activeIsLocalTerminal);
 
   const termMeta = useTerminalStore((s) =>
     effectivePanelId ? s.panels[effectivePanelId] : undefined
@@ -136,6 +145,7 @@ export function PopoutApp() {
 
   const [sftpWidth, setSftpWidth] = useState(DEFAULT_SFTP_WIDTH);
   const [sftpCollapsed, setSftpCollapsed] = useState(false);
+  const effectiveSftpCollapsed = !showSftp || sftpCollapsed;
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [closing, setClosing] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
@@ -578,7 +588,7 @@ export function PopoutApp() {
             host_name: payload.hostName,
             host_address: payload.hostAddress,
             session_id: payload.sessionId,
-            title: `${payload.hostName} — SSH — Testbench`,
+            title: terminalPopoutTitle(payload.hostName, payload.hostId),
             origin: "main",
           })
           .catch((err) => {
@@ -609,6 +619,11 @@ export function PopoutApp() {
               <span className="truncate font-medium text-[var(--text-primary)]">
                 {effectiveHostName || "SSH"}
               </span>
+              {activeIsLocalTerminal && (
+                <span className="shrink-0 rounded border border-[var(--protocol-ssh)]/35 bg-[var(--protocol-ssh)]/10 px-1.5 py-0 text-[11px] text-[var(--protocol-ssh)]">
+                  本機
+                </span>
+              )}
               {effectiveHostAddress && (
                 <span className="font-mono-tech hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
                   {effectiveHostAddress}
@@ -663,7 +678,7 @@ export function PopoutApp() {
         <div className="flex shrink-0 items-center gap-1.5">
           {kind === "ssh" && (
             <>
-              <BroadcastControl variant="topbar" />
+              {!activeIsLocalTerminal && <BroadcastControl variant="topbar" />}
               <button
                 type="button"
                 onClick={() => {
@@ -683,20 +698,22 @@ export function PopoutApp() {
               </button>
             </>
           )}
-          <button
-            type="button"
-            onClick={() => setSftpCollapsed((v) => !v)}
-            title={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
-            aria-label={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
-            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {sftpCollapsed ? (
-              <PanelRightOpen aria-hidden="true" className="h-3 w-3" />
-            ) : (
-              <PanelRightClose aria-hidden="true" className="h-3 w-3" />
-            )}
-            SFTP
-          </button>
+          {showSftp && (
+            <button
+              type="button"
+              onClick={() => setSftpCollapsed((v) => !v)}
+              title={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
+              aria-label={sftpCollapsed ? "展開 SFTP 面板" : "收合 SFTP 面板"}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {sftpCollapsed ? (
+                <PanelRightOpen aria-hidden="true" className="h-3 w-3" />
+              ) : (
+                <PanelRightClose aria-hidden="true" className="h-3 w-3" />
+              )}
+              SFTP
+            </button>
+          )}
           {kind === "ssh" && sshTabCount > 1 && (
             <button
               type="button"
@@ -796,7 +813,7 @@ export function PopoutApp() {
         )}
 
         {/* Draggable Splitter & Right SFTP Pane */}
-        {!sftpCollapsed && (
+        {showSftp && !sftpCollapsed && (
           <>
             <div
               role="separator"
@@ -876,7 +893,7 @@ export function PopoutApp() {
       <SnippetEditorModal />
       <SnippetRunModal />
       <EditSyncToast
-        sidebarCollapsed={sftpCollapsed}
+        sidebarCollapsed={effectiveSftpCollapsed}
         isPopout
         rdpPanelId={kind === "xrdp" ? panelId : undefined}
       />

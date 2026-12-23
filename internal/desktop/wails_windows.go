@@ -54,7 +54,10 @@ func (h *WailsHost) RegisterTerminalStream() {
 		return
 	}
 	h.app.HandleStream("terminal", func(c *application.StreamConn) {
-		ServeTerminalHandshake(c, h.deps.Sessions)
+		ServeTerminalHandshakeWithResolver(c, terminalSessionResolver{
+			local: h.deps.LocalTerm,
+			ssh:   h.deps.Sessions,
+		})
 	})
 }
 

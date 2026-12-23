@@ -5,11 +5,12 @@ import (
 	"errors"
 	"net/http"
 
+	"testbench/internal/localterm"
 	"testbench/internal/ssh"
 	"testbench/internal/store"
 )
 
-// SessionsService exposes interactive SSH terminal session lifecycle.
+// SessionsService exposes interactive SSH and local terminal session lifecycle.
 type SessionsService struct {
 	deps *Deps
 }
@@ -39,6 +40,14 @@ func (s *SessionsService) CreateSession(ctx context.Context, hostID string, cols
 }
 
 func (s *SessionsService) DeleteSession(sessionID string) error {
+	if s.deps.LocalTerm != nil {
+		if _, ok := s.deps.LocalTerm.Get(sessionID); ok {
+			if err := s.deps.LocalTerm.Delete(sessionID); err != nil {
+				return StoreError(err)
+			}
+			return nil
+		}
+	}
 	if s.deps.Sessions == nil {
 		return NewError(http.StatusServiceUnavailable, "session manager unavailable")
 	}
@@ -48,8 +57,33 @@ func (s *SessionsService) DeleteSession(sessionID string) error {
 	return nil
 }
 
+// CreateLocalSession starts an in-app local shell session backed by ConPTY.
+func (s *SessionsService) CreateLocalSession(cols, rows int) (ssh.SessionInfo, error) {
+	if s.deps.LocalTerm == nil {
+		return ssh.SessionInfo{}, NewError(http.StatusServiceUnavailable, "local terminal unavailable")
+	}
+	info, err := s.deps.LocalTerm.Create(cols, rows)
+	if err != nil {
+		return ssh.SessionInfo{}, NewError(http.StatusBadGateway, err.Error())
+	}
+	return ssh.SessionInfo{
+		SessionID:    info.SessionID,
+		HostID:       localterm.HostID,
+		Status:       info.Status,
+		RemoteBanner: info.RemoteBanner,
+	}, nil
+}
+
 // ResizeSession forwards a terminal resize to the remote PTY.
 func (s *SessionsService) ResizeSession(sessionID string, cols, rows int) error {
+	if s.deps.LocalTerm != nil {
+		if sess, ok := s.deps.LocalTerm.Get(sessionID); ok {
+			if err := sess.Resize(cols, rows); err != nil {
+				return NewError(http.StatusBadGateway, err.Error())
+			}
+			return nil
+		}
+	}
 	if s.deps.Sessions == nil {
 		return NewError(http.StatusServiceUnavailable, "session manager unavailable")
 	}

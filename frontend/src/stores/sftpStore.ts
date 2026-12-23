@@ -31,6 +31,7 @@ import {
 } from "../utils/sftpHelpers";
 import { capUploadHistory } from "../utils/uploadQueueHelpers";
 import { useInventoryStore } from "./inventoryStore";
+import { isLocalTerminalHostId } from "../utils/localTerminal";
 
 export type SidebarMode = "hosts" | "sftp" | "snippets";
 export type SFTPSortBy = "name" | "size" | "mod_time";
@@ -362,6 +363,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   },
 
   onTerminalConnected: (hostId) => {
+    if (isLocalTerminalHostId(hostId)) return;
     const state = get();
     const host = useInventoryStore.getState().hosts.find((h) => h.id === hostId);
     if (host && !hostSupportsSftp(host)) {
@@ -406,7 +408,7 @@ export const useSftpStore = create<SFTPStoreState>((set, get) => ({
   },
 
   onActiveTerminalChanged: (hostId) => {
-    if (!hostId) return;
+    if (!hostId || isLocalTerminalHostId(hostId)) return;
     const state = get();
     if (state.pinned) return;
 

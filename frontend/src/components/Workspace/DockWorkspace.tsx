@@ -42,6 +42,10 @@ import {
 import { useVncStore } from "../../stores/vncStore";
 import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
+import {
+  isLocalTerminalHostId,
+  terminalPopoutTitle,
+} from "../../utils/localTerminal";
 import { getBroadcastGroupMeta } from "../../utils/broadcast";
 import {
   movePanelToNextGroup,
@@ -98,7 +102,8 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
   const broadcastMode = useBroadcastStore((s) => s.mode);
   const isPoppedOut = usePopoutStore((s) => Boolean(s.popouts[params.panelId]));
   const status = meta?.status ?? "connecting";
-  const groupMeta = getBroadcastGroupMeta(groupId);
+  const localTerminal = isLocalTerminalHostId(params.hostId);
+  const groupMeta = localTerminal ? null : getBroadcastGroupMeta(groupId);
 
   const dotClass =
     status === "active"
@@ -135,11 +140,19 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
           Boolean(meta?.sessionId) &&
           !meta?.autoReconnectActive &&
           (status === "active" || status === "connecting");
+        if (
+          isLocalTerminalHostId(params.hostId) &&
+          !canPop &&
+          !canMoveNext
+        ) {
+          return;
+        }
         openBroadcastMenu({
           x: e.clientX,
           y: e.clientY,
           panelIds: [params.panelId],
           title: params.hostName,
+          hideBroadcastOptions: isLocalTerminalHostId(params.hostId),
           ...(canPop
             ? {
                 onPopout: () => {
@@ -155,7 +168,7 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
                       host_name: params.hostName,
                       host_address: params.hostAddress,
                       session_id: latest.sessionId,
-                      title: `${params.hostName} — SSH — Testbench`,
+                      title: terminalPopoutTitle(params.hostName, params.hostId),
                       origin: "main",
                     })
                     .catch((err) => {
@@ -180,8 +193,10 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
       }}
       title={
         meta?.banner
-          ? `${params.hostName} (${params.hostAddress})\n${meta.banner}`
-          : `${params.hostName} (${params.hostAddress})`
+          ? `${params.hostAddress ? `${params.hostName} (${params.hostAddress})` : params.hostName}\n${meta.banner}`
+          : params.hostAddress
+            ? `${params.hostName} (${params.hostAddress})`
+            : params.hostName
       }
     >
       <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
@@ -202,7 +217,8 @@ function TerminalTab({ api, params }: IDockviewPanelHeaderProps<TerminalPanelPar
         </span>
       ) : (
         broadcastMode === "all" &&
-        !isPoppedOut && (
+        !isPoppedOut &&
+        !localTerminal && (
           <Radio
             aria-label="本分頁已納入同步輸入"
             className="h-3 w-3 shrink-0 text-[var(--status-warn)]"
@@ -555,7 +571,12 @@ function MainGroupHeaderActions({
     () =>
       panels
         .map((p) => p.id)
-        .filter((id) => Boolean(termPanels[id]) && !popouts[id]),
+        .filter(
+          (id) =>
+            Boolean(termPanels[id]) &&
+            !popouts[id] &&
+            !isLocalTerminalHostId(termPanels[id]?.hostId)
+        ),
     [panels, popouts, termPanels]
   );
 
@@ -926,7 +947,11 @@ export const DockWorkspace = forwardRef<DockWorkspaceHandle, DockWorkspaceProps>
         useTerminalStore.getState().setActivePanel(nextId);
         if (nextId) {
           const termMeta = useTerminalStore.getState().panels[nextId];
-          if (termMeta?.hostId && termMeta.status === "active") {
+          if (
+            termMeta?.hostId &&
+            termMeta.status === "active" &&
+            !isLocalTerminalHostId(termMeta.hostId)
+          ) {
             useSftpStore.getState().onActiveTerminalChanged(termMeta.hostId);
             return;
           }

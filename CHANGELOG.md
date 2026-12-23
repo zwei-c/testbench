@@ -4,6 +4,30 @@
 
 ---
 
+## [0.4.1] - 2026-12-23
+
+### 新增
+- **本機終端（In-app Local Terminal）**：工具列「本機終端」按鈕（位於「雙欄傳輸」旁）可在 App 內開啟本地 shell 分頁。Windows 以 ConPTY 提供真正 PTY（支援 resize、`Ctrl+C`、ANSI/TUI），自動依序嘗試 `pwsh.exe` → `powershell.exe` → `%COMSPEC%`（cmd.exe），不依賴 `sh`；非 Windows 建置以 pipe fallback 供測試。
+- **本機終端整合**：支援多分頁、Popout 獨立視窗（不顯示 SFTP 側欄、不顯示廣播控制）、重新連線、常用指令快選（Snippet）；不觸發 SFTP 自動連線，也不納入同步輸入（廣播）群組。
+- **RDP 連線階段 timing log**：記錄跳板鏈取得、forwarder 建立、ActiveX 建立／DoVerb／`Connect()` 前後、`OnConnecting`/`OnConnected`/`OnLoginComplete` 等時間戳，便於診斷慢速連線。
+
+### 改善與修正
+- **雙欄傳輸不再自動建立 SFTP 連線**：開啟分頁時只預選主機（A/B 側），各側顯示「尚未連線」與「連線」按鈕，使用者明確按下後才建立 SFTP 並載入目錄；變更主機選擇亦不會自動連線。
+- **跳板 TOTP 防重放追蹤範圍修正**：`lastTOTPStep` 由僅以 `CredentialID` 為 key 改為依「跳板主機位址＋port＋帳號」區分；不同跳板主機共用同一張 TOTP 憑證時可共用同一 30 秒窗口，同一台跳板／帳號仍保留防重放等待。
+- **Popout 關閉時回收本機終端**：`PopoutService` 丟棄本機終端分頁時會終止 `internal/localterm` session，修正關閉本機終端 Popout 後 shell 程序殘留的問題。
+- **本機終端文案與隔離**：斷線顯示「本機終端已結束」；Popout 標題與標記顯示「本機」；分頁右鍵選單對本機終端隱藏廣播群組選項；SFTP 與廣播目標皆排除保留的 `__local_terminal__` host ID。
+- **RDP 端點／跳板 timeout 診斷**：本機診斷版已用於確認 1 分鐘慢連線事件中 TOTP 未等待、`Connect()` 阻塞為主要時間來源；相關階段 log 保留供後續排查。
+- **本機終端廣播隔離**：廣播派發核心（含鍵盤輸入、貼上、Snippet）與 UI 群組入口全面排除 `__local_terminal__`；在本機終端輸入只會送到該分頁，不會送到 SSH，反之亦然；分頁群組標題與廣播橫幅也不再將本機終端計入。
+- **xRDP Popout SFTP 回歸修正**：修正本機終端 Popout 的 SFTP 隱藏條件誤傷 `kind === "xrdp"` 的問題，xRDP Popout 恢復顯示 SFTP 側欄與按鈕。
+- **ConPTY 關閉與並發安全**：為 `HPCON`、輸入／輸出與程序 handle 加入互斥保護與關閉順序調整，避免 resize／write／terminate 與 close 併發造成 use-after-close；本機終端未附加時加入 10 分鐘 detach TTL，降低 Popout 交接失敗時殘留 shell 的風險。
+- **雙欄傳輸切換競態**：切換主機或交換左右時遞增請求序號，避免慢速 `sftp.list` 回傳覆寫新主機；未連線時不可編輯路徑。
+
+### Windows 實機驗證（2026-12-23）
+- 以 Windows Server 2022 實測本機終端：Windows PowerShell ConPTY 開啟與輸入輸出、`Ctrl+C` 中斷長指令、視窗最大化／還原 resize（88×41 → 86×40）、`exit` 後斷線提示與重新連線、Popout（標題／標記／無 SFTP、輸入續用、收回主視窗、關閉並結束後 shell 程序已終止）、Snippet 對本機終端執行、關閉分頁與關閉 App 後 PowerShell 程序回收。
+- 實測雙欄傳輸：開啟分頁不建立 SFTP 連線、主機預選顯示「尚未連線」、按「連線並載入目錄」後才載入；主機與憑證 CRUD 正常。
+
+---
+
 ## [0.4.0] - 2026-12-23
 
 ### 重大變更（Wails v3 Clean Cut 遷移）
@@ -13,7 +37,7 @@
 - **RDP 主視窗 HWND 明確注入**：移除以視窗標題/class 搜尋主視窗的 `findMainWindowHWND()`；主視窗 HWND 於 Wails runtime ready 後由 `NativeWindow()` 注入。
 - **Updater 改為 Wails v3 `app.Updater`**：刪除自訂 `internal/updater`、`--apply-update` helper 與 updater SSE；Release 資產改為標準命名 `testbench-windows-amd64.exe` + `SHA256SUMS.txt`，使用 GitHub provider 預設 AssetMatcher。
 - **建置與 CI 改為 Wails v3 Taskfile**：新增 `scripts/wails3.sh`（固定 v3.1.0）、`scripts/wails3-bindings.sh`、`build/` 設定與 Clean Cut grep gate；`make build-windows` 以 Wails v3 流程產出 `bin/testbench.exe`。
-- **終端與 VNC 串流改接 GoStream**：終端使用 `terminal-<sessionID>` binary stream（frame type + payload）；noVNC 透過 `vnc-<sessionID>` stream 的 WebSocket-like adapter 連線。
+- **終端與 VNC 串流改接 GoStream**：終端使用固定 `terminal` binary stream（attach 控制框帶 session ID、frame type + payload）；noVNC 透過固定 `vnc` stream 的 WebSocket-like adapter 連線。
 - **前端 transport 重寫**：`api/client.ts` 改為 generated bindings façade；`eventHub.ts` 改為 Wails Events + `EventService.Snapshot`；移除 `isDesktop()`/`hasDesktopBindings()` runtime 雙模式。
 
 ### 其他

@@ -10,6 +10,8 @@ import {
 } from "../../utils/broadcast";
 import { formatKeyCombo } from "../../utils/keybindings";
 import { buildBroadcastCandidates } from "./BroadcastControl";
+import { isLocalTerminalHostId } from "../../utils/localTerminal";
+
 
 export function BroadcastBanner() {
   const mode = useBroadcastStore((s) => s.mode);
@@ -45,7 +47,11 @@ export function BroadcastBanner() {
   if (mode === "off") return null;
 
   const activeTermMeta =
-    activePanelId && !popouts[activePanelId] ? panels[activePanelId] : undefined;
+    activePanelId &&
+    !popouts[activePanelId] &&
+    !isLocalTerminalHostId(panels[activePanelId]?.hostId)
+      ? panels[activePanelId]
+      : undefined;
   const activeGroupMeta = getBroadcastGroupMeta(highlight.activeGroupId);
 
   const isArmed = mode === "all" || activeGroupMeta !== null;

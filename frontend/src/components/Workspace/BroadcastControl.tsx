@@ -17,17 +17,21 @@ import {
   type BroadcastMode,
 } from "../../utils/broadcast";
 import { formatKeyCombo } from "../../utils/keybindings";
+import { isLocalTerminalHostId } from "../../utils/localTerminal";
+
 
 export function buildBroadcastCandidates(
   panels: Record<string, TerminalPanelMeta>,
   popouts: Record<string, PopoutInfo>
 ): BroadcastCandidatePanel[] {
-  return Object.values(panels).map((p) => ({
-    panelId: p.panelId,
-    active: p.status === "active" && Boolean(p.sessionId),
-    poppedOut: Boolean(popouts[p.panelId]),
-    visible: terminalRegistry.isPanelVisible(p.panelId),
-  }));
+  return Object.values(panels)
+    .filter((p) => !isLocalTerminalHostId(p.hostId))
+    .map((p) => ({
+      panelId: p.panelId,
+      active: p.status === "active" && Boolean(p.sessionId),
+      poppedOut: Boolean(popouts[p.panelId]),
+      visible: terminalRegistry.isPanelVisible(p.panelId),
+    }));
 }
 
 interface BroadcastControlProps {
@@ -117,7 +121,11 @@ export function BroadcastControl({
   );
 
   const activeTermMeta =
-    activePanelId && !popouts[activePanelId] ? panels[activePanelId] : undefined;
+    activePanelId &&
+    !popouts[activePanelId] &&
+    !isLocalTerminalHostId(panels[activePanelId]?.hostId)
+      ? panels[activePanelId]
+      : undefined;
   const activeGroupId = activeTermMeta
     ? (panelGroups[activeTermMeta.panelId] ?? null)
     : null;

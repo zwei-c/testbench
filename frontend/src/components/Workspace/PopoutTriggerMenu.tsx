@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import type { IDockviewHeaderActionsProps } from "dockview-react";
 import { AppWindow, ExternalLink, Layers, PlusSquare } from "lucide-react";
 import { usePopoutStore } from "../../stores/popoutStore";
+import { terminalPopoutTitle } from "../../utils/localTerminal";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import { groupSshPopoutWindows } from "../../utils/popoutGroups";
@@ -145,7 +146,7 @@ export function PopoutTriggerMenu({
         host_name: curMeta.hostName,
         host_address: curMeta.hostAddress,
         session_id: detached.sessionId,
-        title: `${curMeta.hostName} — SSH — Testbench`,
+        title: terminalPopoutTitle(curMeta.hostName, curMeta.hostId),
         origin: "main",
       });
     } catch (err) {
@@ -178,7 +179,7 @@ export function PopoutTriggerMenu({
         host_name: first.hostName,
         host_address: first.hostAddress,
         session_id: first.sessionId,
-        title: `${first.hostName} — SSH — Testbench`,
+        title: terminalPopoutTitle(first.hostName, first.hostId),
         origin: "main",
       });
       targetWindowId = firstInfo.window_id || first.panelId;
@@ -202,7 +203,7 @@ export function PopoutTriggerMenu({
           host_name: item.hostName,
           host_address: item.hostAddress,
           session_id: item.sessionId,
-          title: `${item.hostName} — SSH — Testbench`,
+          title: terminalPopoutTitle(item.hostName, item.hostId),
           origin: "main",
         });
       } catch (err) {
@@ -254,7 +255,7 @@ export function PopoutTriggerMenu({
         onClick={handleTriggerClick}
         aria-haspopup={sshPopoutWindows.length > 0 ? "menu" : undefined}
         aria-expanded={open ? true : undefined}
-        title="彈出獨立視窗或加入現有 SSH 獨立視窗"
+        title="彈出獨立視窗或加入現有終端獨立視窗"
         aria-label="彈出獨立視窗"
         className={`rounded p-1 transition-colors disabled:opacity-40 ${
           open

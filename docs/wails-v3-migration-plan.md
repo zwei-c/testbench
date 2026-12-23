@@ -434,6 +434,7 @@ make build-windows
 - 2026-12-22：Windows 實機驗證（v0.4.0）完成上述主要桌面路徑（詳見 5.4）；修正 RDP 連線初期 `updateBounds` 造成的 `not found` binding 錯誤，並於新版本確認不再出現；另確認原生效檔案對話框附掛作用中視窗後可正常顯示於 topmost 上方。仍待補驗：Updater 真實 Release 替換、Linux xrdp 實機、DPI/多螢幕與多 Popout、TUI/SFTP/Backup/Edit 未列於 5.4 的細項。
 - 2026-12-22：Windows 驗證後 `agy -p` 複審發現 1 個 High（`connecting` 期間跳過 bounds 且刪除 `embedVisiblePanels`，可能造成 RDP 蓋頁/錯位與 occlusion 失效）；已改為僅在 `embedLaunchingPanels` 期間略過 RPC、持續同步 visible，並於 launching 結束及 `connected`/`active` 時重新同步；修正後 agy 複審確認 High 已解決、無新 Critical/High（僅提出上述非阻斷的 1 幀時序細項），並於 Windows 以「RDP 連線期間最大化/還原」複測對齊與日誌無錯誤。
 - 2026-12-23：提交 `499900c`、推送 `main` 與 lightweight tag `v0.4.0`；GitHub Actions `Build Testbench Desktop`（run 51216003599）build/release jobs 全數成功，發布 [v0.4.0](https://github.com/zwei-c/testbench/releases/tag/v0.4.0)，資產為 `testbench-windows-amd64.exe`（20,652,544 bytes）與 `SHA256SUMS.txt`，SHA-256 為 `88668d12b00645776d246b5e201db60dd9143162e9fe726ef4b8012dd36f30af`（與本地 `bin/testbench.exe` 相同）。另以 Wails GitHub provider 對真實 Release 驗證檢查、下載與 digest 比對通過。
+- 2026-12-23：新增本機終端功能（`internal/localterm` ConPTY、`SessionsService.CreateLocalSession`、固定 `terminal` GoStream resolver、Popout/Snippet 整合、關閉回收）；雙欄傳輸改為開啟不自動建立 SFTP 連線；修正跳板 TOTP replay key 為 per-host/account；修正 Popout dispose 時本機終端 session 未回收。已於 Windows Server 2022 實機驗證本機終端、Popout、Snippet、雙欄延遲連線與 shell 回收。
 
 ---
 

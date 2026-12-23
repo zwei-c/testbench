@@ -1,6 +1,6 @@
 GO ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
 WAILS3 ?= ./scripts/wails3.sh
-VERSION ?= 0.4.0
+VERSION ?= 0.4.1
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 
 .PHONY: all build build-web build-windows-bin build-windows bindings vet vet-windows test test-web dev dev-web clean

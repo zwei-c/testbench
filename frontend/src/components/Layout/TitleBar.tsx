@@ -13,6 +13,7 @@ import {
   Search,
   Settings,
   Square,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import {
@@ -29,6 +30,7 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
 import { useUpdaterStore } from "../../stores/updaterStore";
 import { formatKeyCombo } from "../../utils/keybindings";
+import { isLocalTerminalHostId } from "../../utils/localTerminal";
 import type { SettingsTab } from "../Modals/SettingsModal";
 import { BroadcastControl } from "../Workspace/BroadcastControl";
 import { WorkspaceLayoutMenu } from "../Workspace/WorkspaceLayoutMenu";
@@ -38,6 +40,7 @@ interface TitleBarProps {
   onOpenAbout: () => void;
   onOpenQuickSwitcher: () => void;
   onOpenDualSftp?: () => void;
+  onOpenLocalTerminal?: () => void;
 }
 
 export function TestbenchLogo({ className = "h-4 w-4" }: { className?: string }) {
@@ -80,6 +83,7 @@ export function TitleBar({
   onOpenAbout,
   onOpenQuickSwitcher,
   onOpenDualSftp,
+  onOpenLocalTerminal,
 }: TitleBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -95,7 +99,9 @@ export function TitleBar({
   const showBroadcast = useMemo(
     () =>
       broadcastMode !== "off" ||
-      Object.keys(termPanels).some((id) => !popouts[id]),
+      Object.values(termPanels).some(
+        (p) => !popouts[p.panelId] && !isLocalTerminalHostId(p.hostId)
+      ),
     [broadcastMode, popouts, termPanels]
   );
 
@@ -360,6 +366,20 @@ export function TitleBar({
           >
             <ArrowLeftRight aria-hidden="true" className="h-3 w-3 text-[var(--accent)]" />
             <span>雙欄傳輸</span>
+          </button>
+        )}
+        {onOpenLocalTerminal && (
+          <button
+            type="button"
+            onClick={onOpenLocalTerminal}
+            title="開啟本機終端分頁"
+            className="wails-no-drag flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--bg-canvas)] hover:text-[var(--text-primary)]"
+          >
+            <SquareTerminal
+              aria-hidden="true"
+              className="h-3 w-3 text-[var(--protocol-ssh)]"
+            />
+            <span>本機終端</span>
           </button>
         )}
         {showBroadcast && (

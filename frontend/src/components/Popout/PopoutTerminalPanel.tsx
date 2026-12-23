@@ -5,6 +5,7 @@ import { useBroadcastStore } from "../../stores/broadcastStore";
 import { usePopoutStore } from "../../stores/popoutStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useTerminalStore } from "../../stores/terminalStore";
+import { isLocalTerminalHostId } from "../../utils/localTerminal";
 import { terminalRegistry } from "../../terminal/terminalRegistry";
 import {
   getBroadcastGroupMeta,
@@ -206,7 +207,11 @@ export function PopoutTerminalPanel({
                       meta?.errorMessage ? `（${meta.errorMessage}）` : ""
                     }`
                 : meta?.errorMessage ||
-                  (isDetached ? "連線暫時中斷，正在嘗試重連…" : "SSH 連線已結束")}
+                  (isDetached
+                    ? "連線暫時中斷，正在嘗試重連…"
+                    : isLocalTerminalHostId(params.hostId)
+                      ? "本機終端已結束"
+                      : "SSH 連線已結束")}
             </span>
           </div>
           {isAutoReconnecting ? (

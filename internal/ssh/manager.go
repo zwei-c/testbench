@@ -206,6 +206,18 @@ func NewConnectionManager(st *store.Store, cipher *crypto.Cipher, logger *slog.L
 	}
 }
 
+// totpReplayKey scopes TOTP step tracking to the target jump account rather
+// than only the credential. Different servers sharing one TOTP credential may
+// legitimately accept the same code within one 30s window, while replaying a
+// code against the same server/account must still wait for a fresh window.
+func totpReplayKey(hop store.SSHHost) string {
+	address := strings.ToLower(strings.TrimSpace(hop.Address))
+	if address == "" {
+		address = hop.ID
+	}
+	return fmt.Sprintf("%s:%d|%s", address, hop.EffectiveSSHPort(), strings.TrimSpace(hop.Username))
+}
+
 func (m *ConnectionManager) reserveTOTPStep(ctx context.Context, key string, extendDeadline func(time.Duration)) (time.Time, error) {
 	for {
 		now := time.Now()
@@ -1259,10 +1271,7 @@ func (m *ConnectionManager) buildKeyboardInteractiveHandler(
 					on2FA()
 				}
 				if totpSecret != "" && totpAttempts.Load() == 0 {
-					totpKey := hop.CredentialID
-					if totpKey == "" {
-						totpKey = hop.ID
-					}
+					totpKey := totpReplayKey(hop)
 					totpAt, waitErr := m.reserveTOTPStep(ctx, totpKey, extendDeadline)
 					if waitErr != nil {
 						return nil, waitErr

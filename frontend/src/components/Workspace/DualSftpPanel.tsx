@@ -18,6 +18,7 @@ import {
   Link2,
   Loader2,
   Pencil,
+  Plug,
   RefreshCw,
   Search,
   Square,
@@ -71,6 +72,7 @@ export interface DualSftpPanelParams {
 
 interface PaneBrowserState {
   hostId: string;
+  connected: boolean;
   currentPath: string;
   homeDir: string;
   entries: SFTPEntry[];
@@ -82,6 +84,7 @@ interface PaneBrowserState {
 
 const EMPTY_PANE_STATE: PaneBrowserState = {
   hostId: "",
+  connected: false,
   currentPath: "",
   homeDir: "",
   entries: [],
@@ -193,6 +196,17 @@ function DualSftpBrowserPane({
     () => visibleEntries.filter((e) => selectedPaths.has(e.path)),
     [visibleEntries, selectedPaths]
   );
+
+  const selectedHost = useMemo(
+    () => [...connectedHosts, ...otherHosts].find((h) => h.id === state.hostId),
+    [connectedHosts, otherHosts, state.hostId]
+  );
+  const showConnectPrompt =
+    Boolean(state.hostId) &&
+    !state.connected &&
+    !state.loading &&
+    !state.error &&
+    !state.unsupported;
 
   const breadcrumbs = useMemo(() => {
     if (!state.currentPath || state.currentPath === "/") {
@@ -417,7 +431,7 @@ function DualSftpBrowserPane({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            disabled={!state.hostId}
+            disabled={!state.hostId || !state.connected}
             onClick={() => onNavigate(state.homeDir || undefined)}
             title="回到家目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -426,7 +440,12 @@ function DualSftpBrowserPane({
           </button>
           <button
             type="button"
-            disabled={!state.hostId || !state.currentPath || state.currentPath === "/"}
+            disabled={
+              !state.hostId ||
+              !state.connected ||
+              !state.currentPath ||
+              state.currentPath === "/"
+            }
             onClick={() => onNavigate(parentPosixPath(state.currentPath))}
             title="上一層目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -460,7 +479,7 @@ function DualSftpBrowserPane({
             <div className="flex min-w-0 flex-1 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5">
               <div
                 onClick={() => {
-                  if (!state.hostId) return;
+                  if (!state.hostId || !state.connected) return;
                   setPathDraft(state.currentPath || "/");
                   setEditingPath(true);
                 }}
@@ -468,6 +487,8 @@ function DualSftpBrowserPane({
               >
                 {!state.hostId ? (
                   <span className="text-[var(--text-muted)]">尚未選擇主機</span>
+                ) : !state.connected ? (
+                  <span className="text-[var(--text-muted)]">尚未連線</span>
                 ) : (
                   breadcrumbs.map((bc, idx) => (
                     <span key={bc.path} className="flex shrink-0 items-center">
@@ -486,7 +507,7 @@ function DualSftpBrowserPane({
                   ))
                 )}
               </div>
-              {state.hostId && (
+              {state.hostId && state.connected && (
                 <button
                   type="button"
                   onClick={() => {
@@ -512,7 +533,7 @@ function DualSftpBrowserPane({
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
               placeholder="過濾檔案…"
-              disabled={!state.hostId}
+              disabled={!state.hostId || !state.connected}
               className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-0.5 pr-5 pl-6 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:border-[var(--accent)] focus-visible:outline-none disabled:opacity-40"
             />
             {filterQuery && (
@@ -526,11 +547,23 @@ function DualSftpBrowserPane({
             )}
           </div>
 
+          {!state.connected && (
+            <button
+              type="button"
+              disabled={!state.hostId || state.loading}
+              onClick={onRefresh}
+              title="連線並載入目錄"
+              className="flex items-center gap-1 rounded border border-[var(--accent)]/50 bg-[var(--accent)]/10 px-1.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/20 disabled:opacity-40"
+            >
+              <Plug className="h-3 w-3" />
+              連線
+            </button>
+          )}
           <button
             type="button"
             disabled={!state.hostId || state.loading}
             onClick={onRefresh}
-            title="重新整理"
+            title={state.connected ? "重新整理" : "連線並載入目錄"}
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${state.loading ? "animate-spin" : ""}`} />
@@ -549,7 +582,7 @@ function DualSftpBrowserPane({
           </button>
           <button
             type="button"
-            disabled={!state.hostId || !state.currentPath}
+            disabled={!state.hostId || !state.connected || !state.currentPath}
             onClick={() => void handlePickUploadFiles()}
             title="上傳檔案至此目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -558,7 +591,7 @@ function DualSftpBrowserPane({
           </button>
           <button
             type="button"
-            disabled={!state.hostId || !state.currentPath}
+            disabled={!state.hostId || !state.connected || !state.currentPath}
             onClick={() => void handlePickUploadFolder()}
             title="上傳資料夾至此目錄"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -567,7 +600,7 @@ function DualSftpBrowserPane({
           </button>
           <button
             type="button"
-            disabled={!state.hostId || !state.currentPath}
+            disabled={!state.hostId || !state.connected || !state.currentPath}
             onClick={() => state.hostId && state.currentPath && onRequestMkdir(state.hostId, state.currentPath)}
             title="新建資料夾"
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
@@ -633,6 +666,24 @@ function DualSftpBrowserPane({
               className="rounded border border-[var(--status-error)]/50 px-2 py-0.5 text-[11px]"
             >
               重試
+            </button>
+          </div>
+        ) : showConnectPrompt ? (
+          <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-[var(--text-muted)]">
+            <div>
+              已選擇{" "}
+              <span className="text-[var(--text-secondary)]">
+                {selectedHost?.name || "主機"}
+              </span>
+              ，尚未連線
+            </div>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="flex items-center gap-1 rounded border border-[var(--accent)]/50 bg-[var(--accent)]/10 px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/20"
+            >
+              <Plug className="h-3 w-3" />
+              連線並載入目錄
             </button>
           </div>
         ) : state.loading && state.entries.length === 0 ? (
@@ -905,6 +956,7 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
       setState((prev) => ({
         ...prev,
         hostId,
+        connected: prev.hostId === hostId ? prev.connected : false,
         loading: true,
         error: null,
         unsupported: false,
@@ -919,6 +971,7 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
           setState((prev) => ({
             ...prev,
             hostId,
+            connected: false,
             loading: false,
             entries: [],
             unsupported: true,
@@ -928,6 +981,7 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
         }
         setState({
           hostId,
+          connected: true,
           currentPath: res.path,
           homeDir: res.home_dir || res.path,
           entries: res.entries ?? [],
@@ -947,6 +1001,7 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
         setState((prev) => ({
           ...prev,
           hostId,
+          connected: false,
           loading: false,
           error: err instanceof Error ? err.message : "無法載入目錄",
         }));
@@ -975,15 +1030,13 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
           sftpHosts.find((h) => h.id !== initLeft)?.id ||
           "");
 
+    // Opening the dual-pane tab must not create SFTP/SSH connections.
+    // Preselect hosts only; each pane connects after an explicit user action.
     if (initLeft) {
-      const cachedLeft = useSftpStore.getState().viewsByHost[initLeft]?.currentPath;
-      void fetchSideDir("left", initLeft, cachedLeft || undefined);
+      setLeft((prev) => ({ ...prev, hostId: initLeft }));
     }
     if (initRight) {
-      const cachedRight =
-        (lastTransferTarget?.destHostId === initRight ? lastTransferTarget.destDir : "") ||
-        useSftpStore.getState().viewsByHost[initRight]?.currentPath;
-      void fetchSideDir("right", initRight, cachedRight || undefined);
+      setRight((prev) => ({ ...prev, hostId: initRight }));
     }
   }, [
     sftpHosts,
@@ -998,13 +1051,13 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
   useEffect(() => {
     if (!lastCompletedTransfer) return;
     const { hostId, destDir } = lastCompletedTransfer;
-    if (left.hostId === hostId && left.currentPath === destDir) {
+    if (left.connected && left.hostId === hostId && left.currentPath === destDir) {
       void fetchSideDir("left", left.hostId, left.currentPath);
     }
-    if (right.hostId === hostId && right.currentPath === destDir) {
+    if (right.connected && right.hostId === hostId && right.currentPath === destDir) {
       void fetchSideDir("right", right.hostId, right.currentPath);
     }
-  }, [lastCompletedTransfer, left.hostId, left.currentPath, right.hostId, right.currentPath, fetchSideDir]);
+  }, [lastCompletedTransfer, left.connected, left.hostId, left.currentPath, right.connected, right.hostId, right.currentPath, fetchSideDir]);
 
   // Live jump-host route preview between Left and Right.
   useEffect(() => {
@@ -1101,10 +1154,14 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
   }
 
   function handleSwapSides() {
+    // Invalidate any in-flight directory requests for both panes before
+    // swapping their state so a slow response cannot overwrite the new host.
+    leftSeqRef.current += 1;
+    rightSeqRef.current += 1;
     const prevLeft = left;
     const prevRight = right;
-    setLeft(prevRight);
-    setRight(prevLeft);
+    setLeft({ ...prevRight, loading: false });
+    setRight({ ...prevLeft, loading: false });
     setLeftSel(new Set());
     setLeftAnchor(null);
     setRightSel(new Set());
@@ -1267,13 +1324,30 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
           selectedPaths={leftSel}
           anchorPath={leftAnchor}
           onSelectHost={(hostId) => {
+            leftSeqRef.current += 1;
+            setLeft((prev) => ({
+              ...prev,
+              hostId,
+              connected: false,
+              currentPath: "",
+              homeDir: "",
+              entries: [],
+              loading: false,
+              error: null,
+              unsupported: false,
+              unsupportedReason: null,
+            }));
             setLeftSel(new Set());
             setLeftAnchor(null);
-            void fetchSideDir("left", hostId);
           }}
           onNavigate={(p) => left.hostId && void fetchSideDir("left", left.hostId, p)}
           onRefresh={() =>
-            left.hostId && void fetchSideDir("left", left.hostId, left.currentPath || undefined)
+            left.hostId &&
+            void fetchSideDir(
+              "left",
+              left.hostId,
+              left.connected ? left.currentPath || undefined : undefined
+            )
           }
           onToggleHidden={() => setShowHidden((v) => !v)}
           onSelectionChange={(next, anchor) => {
@@ -1383,14 +1457,30 @@ export function DualSftpPanel({ params }: IDockviewPanelProps<DualSftpPanelParam
           selectedPaths={rightSel}
           anchorPath={rightAnchor}
           onSelectHost={(hostId) => {
+            rightSeqRef.current += 1;
+            setRight((prev) => ({
+              ...prev,
+              hostId,
+              connected: false,
+              currentPath: "",
+              homeDir: "",
+              entries: [],
+              loading: false,
+              error: null,
+              unsupported: false,
+              unsupportedReason: null,
+            }));
             setRightSel(new Set());
             setRightAnchor(null);
-            void fetchSideDir("right", hostId);
           }}
           onNavigate={(p) => right.hostId && void fetchSideDir("right", right.hostId, p)}
           onRefresh={() =>
             right.hostId &&
-            void fetchSideDir("right", right.hostId, right.currentPath || undefined)
+            void fetchSideDir(
+              "right",
+              right.hostId,
+              right.connected ? right.currentPath || undefined : undefined
+            )
           }
           onToggleHidden={() => setShowHidden((v) => !v)}
           onSelectionChange={(next, anchor) => {

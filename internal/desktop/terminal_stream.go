@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"testbench/internal/localterm"
 	"testbench/internal/ssh"
 )
 
@@ -20,6 +21,50 @@ type BinaryStreamConn interface {
 	Receive() ([]byte, error)
 	Send([]byte) error
 	Close() error
+}
+
+// TerminalSessionOps is the transport-independent terminal surface shared by
+// SSH and local shell sessions.
+type TerminalSessionOps interface {
+	Attach(*ssh.WSSubscriber) ([]byte, error)
+	Detach(*ssh.WSSubscriber)
+	WriteInput([]byte) error
+	Resize(cols, rows int) error
+}
+
+// TerminalSessionResolver looks up a live terminal session by ID.
+type TerminalSessionResolver interface {
+	ResolveTerminalSession(sessionID string) (session TerminalSessionOps, banner string, ok bool)
+}
+
+type sshTerminalResolver struct {
+	sessions *ssh.SessionManager
+}
+
+func (r sshTerminalResolver) ResolveTerminalSession(sessionID string) (TerminalSessionOps, string, bool) {
+	if r.sessions == nil {
+		return nil, "", false
+	}
+	ts, ok := r.sessions.Get(sessionID)
+	if !ok {
+		return nil, "", false
+	}
+	return ts, ts.RemoteBanner, true
+}
+
+// terminalSessionResolver resolves both local shells and SSH terminals.
+type terminalSessionResolver struct {
+	local *localterm.Manager
+	ssh   *ssh.SessionManager
+}
+
+func (r terminalSessionResolver) ResolveTerminalSession(sessionID string) (TerminalSessionOps, string, bool) {
+	if r.local != nil {
+		if sess, ok := r.local.Get(sessionID); ok {
+			return sess, sess.RemoteBanner, true
+		}
+	}
+	return sshTerminalResolver{sessions: r.ssh}.ResolveTerminalSession(sessionID)
 }
 
 func terminalDataFrame(data []byte) []byte {
@@ -40,7 +85,13 @@ func terminalControlFrame(payload []byte) []byte {
 // serves the session. The stream name is fixed ("terminal"), so the handler
 // map never grows with session IDs.
 func ServeTerminalHandshake(conn BinaryStreamConn, sessions *ssh.SessionManager) {
-	if conn == nil || sessions == nil {
+	ServeTerminalHandshakeWithResolver(conn, sshTerminalResolver{sessions: sessions})
+}
+
+// ServeTerminalHandshakeWithResolver reads the initial attach control frame and
+// routes the fixed "terminal" stream to either a local shell or an SSH session.
+func ServeTerminalHandshakeWithResolver(conn BinaryStreamConn, resolver TerminalSessionResolver) {
+	if conn == nil || resolver == nil {
 		return
 	}
 	frame, err := conn.Receive()
@@ -68,18 +119,24 @@ func ServeTerminalHandshake(conn BinaryStreamConn, sessions *ssh.SessionManager)
 		_ = conn.Close()
 		return
 	}
-	ServeTerminalStream(conn, sessions, attach.SessionID)
+	ServeTerminalStreamWithResolver(conn, resolver, attach.SessionID)
 }
 
 // ServeTerminalStream attaches a Wails v3 GoStream to a live SSH terminal
 // session. Framing: first byte 0 = PTY bytes, 1 = JSON control frame.
 func ServeTerminalStream(conn BinaryStreamConn, sessions *ssh.SessionManager, sessionID string) {
-	if conn == nil || sessions == nil {
+	ServeTerminalStreamWithResolver(conn, sshTerminalResolver{sessions: sessions}, sessionID)
+}
+
+// ServeTerminalStreamWithResolver attaches the stream to a live SSH or local
+// terminal session. Framing: first byte 0 = PTY bytes, 1 = JSON control frame.
+func ServeTerminalStreamWithResolver(conn BinaryStreamConn, resolver TerminalSessionResolver, sessionID string) {
+	if conn == nil || resolver == nil {
 		return
 	}
 	// Ensure the Wails stream closes with the handler, including error paths.
 	defer func() { _ = conn.Close() }()
-	ts, ok := sessions.Get(sessionID)
+	ts, banner, ok := resolver.ResolveTerminalSession(sessionID)
 	if !ok {
 		_ = conn.Send(terminalControlFrame(mustJSON(map[string]any{
 			"type":    "error",
@@ -106,7 +163,7 @@ func ServeTerminalStream(conn BinaryStreamConn, sessions *ssh.SessionManager, se
 	if err := conn.Send(terminalControlFrame(mustJSON(map[string]any{
 		"type":   "status",
 		"state":  "active",
-		"banner": ts.RemoteBanner,
+		"banner": banner,
 	}))); err != nil {
 		return
 	}

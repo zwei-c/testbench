@@ -150,6 +150,7 @@ func main() {
 		Cipher:    core.Cipher,
 		SSH:       core.SSHMgr,
 		Sessions:  core.SesMgr,
+		LocalTerm: core.LocalTermMgr,
 		SFTP:      core.SFTPMgr,
 		Transfers: core.TransferMgr,
 		Edit:      core.EditMgr,

@@ -341,7 +341,7 @@ export const useSnippetStore = create<SnippetStoreState>((set, get) => ({
         get().showNotice(
           "error",
           "尚未連線至 SSH 終端機",
-          "請先開啟並點選目標 SSH 分頁再執行指令"
+          "請先開啟並點選目標終端分頁再執行指令"
         );
         return { action: "none" };
       }

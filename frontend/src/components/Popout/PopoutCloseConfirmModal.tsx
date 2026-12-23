@@ -54,7 +54,7 @@ export function PopoutCloseConfirmModal({
             className="flex items-center gap-2 text-sm font-medium text-[var(--status-warn)]"
           >
             <AlertTriangle aria-hidden="true" className="h-4 w-4" />
-            <span>關閉 SSH 獨立視窗？</span>
+            <span>關閉獨立視窗？</span>
           </h2>
           <button
             type="button"
@@ -73,7 +73,7 @@ export function PopoutCloseConfirmModal({
             <span className="font-semibold text-[var(--text-primary)]">
               {tabCount}
             </span>{" "}
-            個 SSH 分頁。直接關閉視窗將會中斷這些 SSH 連線；若要保持連線不中斷，請改用「收回主視窗」。
+            個分頁。直接關閉視窗將會中斷 SSH 連線或結束本機終端；若要保持連線／終端不中斷，請改用「收回主視窗」。
           </p>
 
           <div className="flex flex-wrap justify-end gap-2 pt-1">
@@ -102,7 +102,7 @@ export function PopoutCloseConfirmModal({
               className="flex items-center gap-1 rounded bg-[var(--status-error)] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
             >
               <PowerOff aria-hidden="true" className="h-3.5 w-3.5" />
-              {submitting ? "關閉中…" : "關閉並中斷連線"}
+              {submitting ? "關閉中…" : "關閉並結束"}
             </button>
           </div>
         </div>

@@ -22,6 +22,7 @@ import { useRdpStore } from "../../stores/rdpStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useSnippetStore } from "../../stores/snippetStore";
 import { useTerminalStore } from "../../stores/terminalStore";
+import { isLocalTerminalHostId } from "../../utils/localTerminal";
 import { useVncStore } from "../../stores/vncStore";
 import { formatKeyCombo } from "../../utils/keybindings";
 import { hostSupportsSftp } from "../../utils/sftpHelpers";
@@ -156,14 +157,17 @@ export function QuickSwitcherModal({
 
     // 1. Open Dockview tabs
     for (const p of Object.values(termPanels)) {
-      const searchText = `${p.hostName} ${p.hostAddress} ssh tab 分頁`.toLowerCase();
+      const local = isLocalTerminalHostId(p.hostId);
+      const searchText = `${p.hostName} ${p.hostAddress} ${local ? "local 本機 terminal" : "ssh"} tab 分頁`.toLowerCase();
       if (!q || searchText.includes(q)) {
         list.push({
           kind: "tab",
           id: `tab:${p.panelId}`,
           panelId: p.panelId,
           title: p.hostName,
-          subtitle: `已開啟 SSH 分頁 · ${p.hostAddress}`,
+          subtitle: local
+            ? "已開啟本機終端"
+            : `已開啟 SSH 分頁 · ${p.hostAddress}`,
           protocol: "ssh",
           searchText,
         });

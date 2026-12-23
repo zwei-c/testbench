@@ -21,6 +21,7 @@ internal/vnc/         純 Go RFB 3.x 握手驗證（含 VeNCrypt X509 TLS）與 
 internal/edit/        Windows 外部編輯器下載、檔案監控、雜湊衝突偵測與安全同步
 internal/popout/      Popout 狀態機與 Backend 介面（Wails v3 視窗實作位於 internal/desktop）
 internal/sftpdownloads/ 不依賴 HTTP 的背景 SFTP 下載管理器
+internal/localterm/   App 內本機終端（Windows ConPTY 與非 Windows pipe fallback）
 internal/desktop/     Wails v3 Services、WailsHost、Events、GoStreams、Popout/Updater/Dialog adapters
 internal/version/     編譯期注入的語意化版本常數
 frontend/             React 19 + TypeScript + Tailwind CSS v4 + Dockview + xterm.js + @novnc/novnc
@@ -55,13 +56,14 @@ scripts/              Wails v3 CLI 固定版本 wrapper 與 bindings 產生腳�
    - 僅 `protocol == "ssh"` 的主機可作為 Jump Host；禁止把已被跳板鏈引用的 SSH 主機改成 `rdp` 或 `vnc`（回傳 `ErrConflict`）。
    - **RDP**：僅維持純內嵌 `mstscax.dll`（嚴格 `127.0.0.1` loopback 轉發、純記憶體傳遞密碼）；支援原生獨立彈出視窗、動態解析度調整與獨立 SSH／SFTP 後端設定（`SupportsSFTP` 連動 `EmbedSessionInfo.sftp_available`）。主視窗與 Popout 的 HWND 由 Wails v3 `NativeWindow()` 明確注入（`EmbedManager.SetMainWindowHWND` / `SetWindowModeWithHWND`）。前端新增任何蓋過工作區的 Modal／選單時須呼叫 `useRdpStore.getState().setOcclusionReason(...)` 避讓原生視窗。
    - **Popout**：Wails v3 `WebviewWindow` 實作於 `internal/desktop/wails_popout_windows.go`；xRDP 需在 move/resize/minimise/restore/DPI 事件通知 `NotifyPopoutMoved`，關閉前切回 `WindowModeEmbedded`；SSH Popout 手動關閉前由 `close_requested` 事件確認。主視窗關閉等於整個 App 結束，必須先同步關閉所有 Popout 並避免被其 close hook 擋住。
-   - **VNC**：`SSHHost.Port` 為 VNC 埠（預設 `5901`），SSH 埠存於 `vnc_options.ssh_port`（預設 `22`，由 `EffectiveSSHPort()` 統一取得）；後端執行 RFB 驗證與 X509 TLS 升級後再對本機 noVNC 執行 `SecurityType=None` 橋接；前端 VNC 透過 Wails GoStream（`vnc-<sessionID>`）餵給 noVNC `_rawChannel`，連通後須與 `useSftpStore` 同步連動，且 `.vnc-canvas-root` 焦點時不應被全域 `Ctrl+K` 搶走。
+   - **VNC**：`SSHHost.Port` 為 VNC 埠（預設 `5901`），SSH 埠存於 `vnc_options.ssh_port`（預設 `22`，由 `EffectiveSSHPort()` 統一取得）；後端執行 RFB 驗證與 X509 TLS 升級後再對本機 noVNC 執行 `SecurityType=None` 橋接；前端 VNC 透過固定 `vnc` Wails GoStream 餵給 noVNC `_rawChannel`，連通後須與 `useSftpStore` 同步連動，且 `.vnc-canvas-root` 焦點時不應被全域 `Ctrl+K` 搶走。
+   - **本機終端**：`internal/localterm` 以 ConPTY（Windows）或 pipe（非 Windows 測試）提供本地 shell，經 `SessionsService.CreateLocalSession` 與既有固定 `terminal` GoStream resolver 接入；前端以保留的 `HostID = "__local_terminal__"` 表示本機分頁，不得寫入主機清單或觸發 SFTP／廣播；關閉分頁、Popout（`dispose=true`）或 App 結束時須終止 shell 程序。Shell 依 `pwsh.exe` → `powershell.exe` → `%COMSPEC%` 自動偵測，不依賴 `sh`。開啟雙欄傳輸分頁不得自動建立 SFTP 連線，須待使用者於各側按「連線」。
    - **Updater**：使用 Wails v3 `app.Updater` 與 `github` provider；Release 資產必須符合預設 matcher 的平台／架構命名（目前為 `testbench-windows-amd64.exe`）並附 `SHA256SUMS.txt`。不得以自訂 `AssetMatcher` 遷就舊命名；不得另寫下載或自我替換流程。
    - **資源生命週期**：刪除主機、取代還原備份或關閉 `app.Core` 時，須同步釋放對應的 RDP、Popout、VNC、Edit、SFTP、Session 與 SSH 連線池資源，避免 goroutine 或 socket 洩漏；Wails `OnShutdown` 需停止事件 pump、關閉下載管理器與 Popout，再關閉 Core。
 6. **前端 transport 與型別**
    - `frontend/src/api/client.ts` 為 Wails generated bindings 的 façade；UI/store 不直接 `fetch` 或開 WebSocket。
    - `frontend/src/api/eventHub.ts` 以 Wails `Events.On(topic)` + `EventService.Snapshot(topic)` 維持 `{topic,type,data}` envelope。
-   - 終端 stream 名稱為 `terminal-<sessionID>`，第一 byte 為 frame type（`0` = PTY bytes、`1` = JSON control）；VNC 為 `vnc-<sessionID>`。
+   - 終端使用固定 `terminal` GoStream、VNC 使用固定 `vnc` GoStream，連線後以 attach 控制框帶入 session ID；終端第一 byte 為 frame type（`0` = PTY bytes、`1` = JSON control）。
    - `frontend/bindings` 由 `make bindings` 產生，修改 service 簽章後必須重新產生；不要手改 generated 檔。
 
 ---
@@ -98,4 +100,4 @@ make build-windows
 - **主題樣式**：沿用 `frontend/src/styles/tokens.css` 的硬體實驗室深色主題 CSS 變數（`--protocol-ssh` 藍、`--protocol-rdp` 青綠、`--protocol-vnc` 紫），避免硬編碼亮色或孤立色值。
 - **前端狀態與組件**：全域狀態使用 Zustand（`frontend/src/stores/`）；所有 Dialog 須套用 `useDialogA11y` 以確保焦點管理與無障礙操作；拖曳更新主機順序（`inventoryStore.moveHost`）時須完整保留 `rdp_options` 與 `vnc_options`。
 - **發版與 Git**：`.github/workflows/build.yml` 監聽 `v*` tag 自動建置並將 `testbench-windows-amd64.exe`、`SHA256SUMS.txt` 發布 GitHub Release；未經使用者明確要求請勿主動執行 `git push`。
-- **Windows 實機驗證**：2026-12-22 已於 Windows Server 2022 以 v0.4.0 驗證啟動/UI、SSH 終端吞吐與 resize、SFTP 原生上傳/下載、內嵌 RDP 與 RDP native popout、xRDP Wails Web Popout 與 HWND 回收、SSH Popout/關閉確認、VNC noVNC 畫面更新、Updater 檢查、單一實例（同工作階段）與 Portable 模式；結果與尚未涵蓋項目見 `docs/wails-v3-migration-plan.md` 5.4。Linux 交叉編譯通過不等於完成實機驗收，剩餘項目（Updater 真實 Release 替換、Linux xrdp 實機、DPI/多螢幕、TUI/SFTP/Backup/Edit 細項）於發布前仍須補驗。
+- **Windows 實機驗證**：2026-12-22 已於 Windows Server 2022 以 v0.4.0 驗證啟動/UI、SSH 終端吞吐與 resize、SFTP 原生上傳/下載、內嵌 RDP 與 RDP native popout、xRDP Wails Web Popout 與 HWND 回收、SSH Popout/關閉確認、VNC noVNC 畫面更新、Updater 檢查、單一實例（同工作階段）與 Portable 模式；2026-12-23 另驗證本機終端（Windows PowerShell ConPTY、輸入輸出、`Ctrl+C`、resize、exit/reconnect、Popout、Snippet、關閉回收）、雙欄傳輸延遲連線與 Popout 本機 session 清理。結果與尚未涵蓋項目見 `docs/wails-v3-migration-plan.md` 5.4。Linux 交叉編譯通過不等於完成實機驗收，剩餘項目（Updater 真實 Release 替換、Linux xrdp 實機、DPI/多螢幕、TUI/SFTP/Backup/Edit 細項）於發布前仍須補驗。

@@ -267,6 +267,15 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 	connectHost := target.Address
 	connectPort := target.Port
 	localAddr := ""
+	openStart := time.Now()
+	if m.logger != nil {
+		m.logger.Info("embedded rdp open start",
+			"panel_id", req.PanelID,
+			"host", target.Name,
+			"target", targetAddr,
+			"jump_hops", len(jumpHops),
+		)
+	}
 
 	if len(jumpHops) > 0 {
 		jumpHandle, err = m.sshMgr.AcquireChain(ctx, jumpHops, func(discErr error) {
@@ -281,6 +290,9 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		})
 		if err != nil {
 			return EmbedSessionInfo{}, fmt.Errorf("dial RDP jump chain: %w", err)
+		}
+		if m.logger != nil {
+			m.logger.Info("embedded rdp jump chain acquired", "panel_id", req.PanelID, "elapsed_ms", time.Since(openStart).Milliseconds())
 		}
 
 		dialTimeout := time.Duration(target.TimeoutSec) * time.Second
@@ -304,6 +316,9 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		connectHost = forwarder.LocalHost()
 		connectPort = forwarder.LocalPort()
 		localAddr = forwarder.LocalAddr()
+		if m.logger != nil {
+			m.logger.Info("embedded rdp forwarder ready", "panel_id", req.PanelID, "local_addr", localAddr, "elapsed_ms", time.Since(openStart).Milliseconds())
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -376,6 +391,10 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		}
 	}
 
+	if m.logger != nil {
+		m.logger.Info("embedded rdp open view calling", "panel_id", req.PanelID, "elapsed_ms", time.Since(openStart).Milliseconds())
+	}
+	openViewStart := time.Now()
 	err = m.backend.OpenView(EmbedViewParams{
 		PanelID:           req.PanelID,
 		ConnectHost:       connectHost,
@@ -405,6 +424,9 @@ func (m *EmbedManager) Open(ctx context.Context, req EmbedOpenRequest) (EmbedSes
 		pmu.Unlock()
 		rollback()
 		return EmbedSessionInfo{}, err
+	}
+	if m.logger != nil {
+		m.logger.Info("embedded rdp open view returned", "panel_id", req.PanelID, "view_elapsed_ms", time.Since(openViewStart).Milliseconds(), "total_elapsed_ms", time.Since(openStart).Milliseconds())
 	}
 
 	m.mu.Lock()

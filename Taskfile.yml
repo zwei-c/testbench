@@ -6,7 +6,7 @@ vars:
   PACKAGE_MANAGER: '{{.PACKAGE_MANAGER | default "npm"}}'
   VITE_PORT: '{{.WAILS_VITE_PORT | default 5173}}'
   # Set with `wails3 task build BUILD_VERSION=1.2.3`.
-  BUILD_VERSION: '{{.VERSION | default "0.4.0"}}'
+  BUILD_VERSION: '{{.VERSION | default "0.4.1"}}'
   # Target OS for build/package/run. Defaults to the host OS, and is overridden
   # by `wails3 build GOOS=...` (or the GOOS env var) for cross-compilation. The
   # tasks below dispatch to the matching platform Taskfile via this variable.
