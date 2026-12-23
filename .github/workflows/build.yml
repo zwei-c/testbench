@@ -42,7 +42,20 @@ jobs:
           make build-web
 
       - name: Run Go tests
-        run: make test
+        run: |
+          set +e
+          make test 2>&1 | tee /tmp/go-test.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Surface failing test names as check-run annotations so failures can
+            # be diagnosed without access to the raw Actions log.
+            if grep -E '^(--- FAIL|FAIL|panic:|[[:space:]]+.*_test\.go:[0-9]+:)' /tmp/go-test.log > /tmp/go-test-failures.txt; then
+              head -80 /tmp/go-test-failures.txt | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+            fi
+          fi
+          exit "$rc"
 
       - name: Run Go vet (Linux & Windows)
         run: |
