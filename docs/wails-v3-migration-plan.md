@@ -342,12 +342,12 @@ make build-windows
 - **RDP / xRDP**：以 `rdptest` 內嵌 Windows RDP 成功顯示遠端桌面；native popout 可切出並自動回到 embedded；xRDP 模式使用 Wails v3 Web Popout，RDP host 以 `NativeWindow()` HWND 疊加、popout 內 SFTP 側邊欄可用；關閉 popout 後 RDP host 回到主視窗 embedded 且 App 持續運作；主視窗最大化/還原時 RDP 疊加區域同步，日誌無新錯誤。
 - **Popout**：SSH Popout 終端可輸入、SFTP 側邊欄可用；close_requested 確認可取消後再次關閉；收回主視窗後面板回主視窗；主視窗關閉（WM_CLOSE）會同步關閉已開啟的 SSH Popout 並結束行程（無殘留）。
 - **VNC**：VNC 憑證帶入、RFB 握手成功、noVNC 固定 stream 連線，以 Xvnc 背景色變更確認畫面即時更新。
-- **Updater**：Wails `app.Updater` + GitHub provider 檢查成功（顯示 v0.4.0 已是最新、上次檢查時間與自動檢查設定）。
+- **Updater**：Wails `app.Updater` + GitHub provider 檢查成功（顯示 v0.4.0 已是最新、上次檢查時間與自動檢查設定）。發布 v0.4.0 後另以 Wails GitHub provider 對真實 Release 驗證：`CurrentVersion=0.3.9` 可選中 `v0.4.0` 的 `testbench-windows-amd64.exe`，`SHA256SUMS.txt` digest 與下載檔 SHA-256 相符。
 - **生命週期**：同一互動工作階段啟動第二實例，第二實例退出且僅保留原行程與單一主視窗；Portable 模式以 `<exe>/data` 建立 DB/log/WebView2 資料並顯示 `Portable · v0.4.0`；原生檔案對話框附掛作用中視窗，能顯示於 topmost 上方；RDP 連線初期不再對 `updateBounds` 產生 `not found` binding 錯誤。
 - **bounds 競態修正後複測**：修正 `embedLaunchingPanels` 期間的 bounds 同步與 `connected/active` 補同步後，於 RDP 連線期間立即最大化/還原主視窗，連線完成後 RDP 疊加區域仍正確對齊面板，日誌無新錯誤。
 
 尚未涵蓋（後續或發布前補驗）：
-- Wails Updater 真實下載、SHA-256、helper 替換與重啟（本次未發布比 0.4.0 新的 Release）。
+- Wails Updater helper 替換與重啟（已以 Wails GitHub provider 對真實 v0.4.0 Release 驗證檢查、下載與 SHA-256 比對；Windows helper 自我替換與重啟流程未實測）。
 - Linux xrdp 實際伺服器（本次以 Windows 目標強制 xrdp 模式驗證 popout/HWND 路徑）；RDP 遠端鍵盤/滑鼠、`Ctrl+Alt+Home` 與遠端剪貼簿。
 - VNC 滑鼠/鍵盤/剪貼簿與延遲、App 內建 SSH tunnel 路徑、VNC Popout。
 - DPI 125%/150% 與多螢幕、Popout 拖曳/縮放/最小化/還原與多 Popout 同時開啟。
@@ -433,6 +433,7 @@ make build-windows
 - 2026-12-22：`agy -p` 小型複審確認 C-1（resize 控制框前綴）、C-2（VNC Send 複製與斷線死鎖）、C-3（Updater/Popout/main 關閉狀態機）、H-1（固定 stream + attach/ready 握手）、H-2（終端關閉與前端停 ping/close）均已修正；另發現 WailsSocket 在 CONNECTING 時 `send()` 會拋錯，已將 terminal/VNC attach 改至 `onopen` 送出並補前端測試。複審結論：無新 Critical/High。
 - 2026-12-22：Windows 實機驗證（v0.4.0）完成上述主要桌面路徑（詳見 5.4）；修正 RDP 連線初期 `updateBounds` 造成的 `not found` binding 錯誤，並於新版本確認不再出現；另確認原生效檔案對話框附掛作用中視窗後可正常顯示於 topmost 上方。仍待補驗：Updater 真實 Release 替換、Linux xrdp 實機、DPI/多螢幕與多 Popout、TUI/SFTP/Backup/Edit 未列於 5.4 的細項。
 - 2026-12-22：Windows 驗證後 `agy -p` 複審發現 1 個 High（`connecting` 期間跳過 bounds 且刪除 `embedVisiblePanels`，可能造成 RDP 蓋頁/錯位與 occlusion 失效）；已改為僅在 `embedLaunchingPanels` 期間略過 RPC、持續同步 visible，並於 launching 結束及 `connected`/`active` 時重新同步；修正後 agy 複審確認 High 已解決、無新 Critical/High（僅提出上述非阻斷的 1 幀時序細項），並於 Windows 以「RDP 連線期間最大化/還原」複測對齊與日誌無錯誤。
+- 2026-12-23：提交 `499900c`、推送 `main` 與 lightweight tag `v0.4.0`；GitHub Actions `Build Testbench Desktop`（run 51216003599）build/release jobs 全數成功，發布 [v0.4.0](https://github.com/zwei-c/testbench/releases/tag/v0.4.0)，資產為 `testbench-windows-amd64.exe`（20,652,544 bytes）與 `SHA256SUMS.txt`，SHA-256 為 `88668d12b00645776d246b5e201db60dd9143162e9fe726ef4b8012dd36f30af`（與本地 `bin/testbench.exe` 相同）。另以 Wails GitHub provider 對真實 Release 驗證檢查、下載與 digest 比對通過。
 
 ---
 
